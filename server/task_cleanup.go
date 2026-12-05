@@ -245,7 +245,7 @@ func (s *Server) taskCleanupStep(ctx context.Context, tx *sql.Tx, j *pgdb.TaskCl
 			next("database")
 			break
 		}
-		n, err := cleanupDeleteRows(ctx, tx, `DELETE FROM llm_records WHERE id IN (SELECT id FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id LIMIT $2)`, strconv.FormatInt(j.TaskID, 10), max(1, 100>>j.Attempts))
+		n, err := cleanupDeleteRows(ctx, tx, `DELETE FROM llm_records WHERE id IN (SELECT id FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id LIMIT $2)`, strconv.FormatInt(j.TaskID, 10), max(1, 500>>j.Attempts))
 		if err != nil {
 			return err
 		}

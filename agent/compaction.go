@@ -31,34 +31,49 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+type failedBlockEntry struct {
+	fails   int
+	retryAt time.Time
+}
+
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
-	prov     llm.Provider
-	model    string
-	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown time.Duration // min gap between compactions per task (§7 60s)
-	maxDur   time.Duration // hard cap on one background compaction
+	prov            llm.Provider
+	model           string
+	params          coldParams
+	n, m            int           // minor / major thresholds (§7 N=20, M=8 new minor digests)
+	cooldown        time.Duration // min gap between compactions per task (§7 60s)
+	majorCooldown   time.Duration // min gap between major reconciliations per task
+	maxDur          time.Duration // hard cap on one background compaction
+	maxBlocksPerRun int           // bound LLM calls per background run to avoid 5m deadline churn
 
-	mu           sync.Mutex
-	running      map[int64]bool
-	lastRun      map[int64]time.Time
-	minMaxTokens int // learned output budget floor for always-thinking models (0 = default)
+	mu              sync.Mutex
+	running         map[int64]bool
+	lastRun         map[int64]time.Time
+	lastMajorRun    map[int64]time.Time
+	minorSinceMajor map[int64]int
+	failedBlocks    map[string]failedBlockEntry // "<expID>:<sig>" -> backoff state
+	minMaxTokens    int                         // learned output budget floor for always-thinking models (0 = default)
 }
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		prov:            prov,
+		model:           model,
+		params:          defaultColdParams(),
+		n:               20,
+		m:               8,
+		cooldown:        60 * time.Second,
+		majorCooldown:   15 * time.Minute,
+		maxDur:          5 * time.Minute,
+		maxBlocksPerRun: 16,
+		running:         map[int64]bool{},
+		lastRun:         map[int64]time.Time{},
+		lastMajorRun:    map[int64]time.Time{},
+		minorSinceMajor: map[int64]int{},
+		failedBlocks:    map[string]failedBlockEntry{},
 	}
 }
 
@@ -76,7 +91,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		return
 	}
 	needMinor := uncompressed >= c.n
-	needMajor := activeDigests >= c.m
+	needMajor := c.shouldRunMajor(ts.ID(), activeDigests)
 	if !needMinor && !needMajor {
 		return
 	}
@@ -181,14 +196,22 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
+	doneCount := 0
 	for _, b := range blocks {
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() != nil || (c.maxBlocksPerRun > 0 && doneCount >= c.maxBlocksPerRun) {
+			break
 		}
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+		sig := blockSignature(b, cvers)
+		if c.isBlockQuarantined(ts.ID(), sig) {
+			continue
+		}
+		doneCount++
+		if c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil), nil) {
+			c.recordMinorDigest(ts.ID())
+		}
 	}
-	// A minor may have pushed the segment count over M → merge in the same run.
-	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
+	// Merge only after >= M new minor fragments accumulated and majorCooldown elapsed.
+	if ad, e := ts.ActiveDigests(); e == nil && c.shouldRunMajor(ts.ID(), len(ad)) {
 		c.major(ctx, ts)
 	}
 }
@@ -199,6 +222,7 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 // new/changed blocks are compressed afresh. This is where tiered fragments of one
 // direction merge and where "later became connected" blocks unify (§5.2).
 func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
+	c.markMajorStarted(ts.ID())
 	round, err := ts.RoundNo()
 	if err != nil {
 		return
@@ -232,6 +256,7 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	desired := map[string]bool{}
 	var toCreate []block
+	toCreateMembers := map[int64]bool{}
 	for _, b := range blocks {
 		sig := blockSignature(b, cvers)
 		desired[sig] = true
@@ -239,24 +264,64 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			continue // unchanged → reuse the existing digest, skip LLM (§5.3)
 		}
 		toCreate = append(toCreate, b)
+		for _, m := range b.Members {
+			toCreateMembers[m] = true
+		}
 	}
-	// Supersede stale digests FIRST (atomic drop of their covers edges) so a member
-	// is never covered by both an old and a new digest (§5.1 one-member-one-digest).
-	var stale []int64
+
+	// Partition stale digests: supersede orphan digests (whose members revived or
+	// dissolved below K) right away, while deferring stale digests that overlap a
+	// replacement block until that block's LLM compression actually succeeds.
+	var orphanStale []int64
+	staleByMember := map[int64][]int64{}
 	for _, d := range active {
 		sig, _ := digestSigGen(d)
-		if !desired[sig] {
-			stale = append(stale, d.ID)
+		if desired[sig] {
+			continue
+		}
+		overlapsReplacement := false
+		for _, m := range digestMemberIDs(d) {
+			if toCreateMembers[m] {
+				overlapsReplacement = true
+				staleByMember[m] = append(staleByMember[m], d.ID)
+			}
+		}
+		if !overlapsReplacement {
+			orphanStale = append(orphanStale, d.ID)
 		}
 	}
-	if err := ts.SupersedeDigests(stale); err != nil {
-		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
+	if len(orphanStale) > 0 {
+		if err := ts.SupersedeDigests(orphanStale); err != nil {
+			log.Printf("[compaction] supersede orphan exp=%d: %v", ts.ID(), err)
+		}
 	}
+
+	superseded := map[int64]bool{}
+	doneCount := 0
 	for _, b := range toCreate {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (c.maxBlocksPerRun > 0 && doneCount >= c.maxBlocksPerRun) {
 			return
 		}
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		sig := blockSignature(b, cvers)
+		if c.isBlockQuarantined(ts.ID(), sig) {
+			continue
+		}
+		doneCount++
+		var replaceIDs []int64
+		seen := map[int64]bool{}
+		for _, m := range b.Members {
+			for _, dID := range staleByMember[m] {
+				if !superseded[dID] && !seen[dID] {
+					seen[dID] = true
+					replaceIDs = append(replaceIDs, dID)
+				}
+			}
+		}
+		if c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active), replaceIDs) {
+			for _, dID := range replaceIDs {
+				superseded[dID] = true
+			}
+		}
 	}
 }
 
@@ -264,16 +329,21 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+// replaceDigests (if any) are superseded ONLY after compression succeeds, right
+// before AddDigest, so failed/WAF-blocked LLM calls never wipe existing digests.
+func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int, replaceDigests []int64) bool {
+	sig := blockSignature(b, cvers)
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return
+		until := c.recordBlockFailure(ts.ID(), sig, err)
+		log.Printf("[compaction] compress exp=%d block=%v (backoff until %s): %v", ts.ID(), b.Members, until.Format(time.TimeOnly), err)
+		return false
 	}
+	c.clearBlockFailure(ts.ID(), sig)
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return false
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -283,13 +353,21 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+		return false // block revived out from under us — leave those nodes hot, don't fold
+	}
+	if len(replaceDigests) > 0 {
+		if err := ts.SupersedeDigests(replaceDigests); err != nil {
+			log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
+			return false
+		}
 	}
 	final := block{Members: members, Anchors: b.Anchors}
 	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
 	if _, err := ts.AddDigest(payload, members); err != nil {
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		return false
 	}
+	return true
 }
 
 // generationFor computes a digest's重摘代次 (§1): 1 for a fresh fold; for a major
@@ -337,6 +415,93 @@ func (c *Compactor) finish(expID int64) {
 	defer c.mu.Unlock()
 	c.running[expID] = false
 	c.lastRun[expID] = time.Now()
+}
+
+func (c *Compactor) shouldRunMajor(expID int64, activeDigests int) bool {
+	if activeDigests < c.m {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.minorSinceMajor[expID] < c.m {
+		return false
+	}
+	if t, ok := c.lastMajorRun[expID]; ok && time.Since(t) < c.majorCooldown {
+		return false
+	}
+	return true
+}
+
+func (c *Compactor) recordMinorDigest(expID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.minorSinceMajor[expID]++
+}
+
+func (c *Compactor) markMajorStarted(expID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.minorSinceMajor[expID] = 0
+	c.lastMajorRun[expID] = time.Now()
+}
+
+func blockFailureKey(expID int64, sig string) string {
+	return fmt.Sprintf("%d:%s", expID, sig)
+}
+
+func (c *Compactor) isBlockQuarantined(expID int64, sig string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.failedBlocks[blockFailureKey(expID, sig)]
+	return ok && time.Now().Before(e.retryAt)
+}
+
+func isCompactionWAFBlock(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "403") && (strings.Contains(s, "waf block page") ||
+		strings.Contains(s, "upstream waf blocked") ||
+		strings.Contains(s, "block-pages/403") ||
+		strings.Contains(s, "<!doctype html") ||
+		strings.Contains(s, "<html"))
+}
+
+func (c *Compactor) recordBlockFailure(expID int64, sig string, err error) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := blockFailureKey(expID, sig)
+	e := c.failedBlocks[k]
+	e.fails++
+	var wait time.Duration
+	if isCompactionWAFBlock(err) {
+		wait = 6 * time.Hour
+	} else {
+		ladder := []time.Duration{2 * time.Minute, 10 * time.Minute, 30 * time.Minute, 2 * time.Hour}
+		idx := e.fails - 1
+		if idx >= len(ladder) {
+			idx = len(ladder) - 1
+		}
+		wait = ladder[idx]
+	}
+	e.retryAt = time.Now().Add(wait)
+	if len(c.failedBlocks) > 4096 {
+		now := time.Now()
+		for fk, fv := range c.failedBlocks {
+			if !now.Before(fv.retryAt) {
+				delete(c.failedBlocks, fk)
+			}
+		}
+	}
+	c.failedBlocks[k] = e
+	return e.retryAt
+}
+
+func (c *Compactor) clearBlockFailure(expID int64, sig string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.failedBlocks, blockFailureKey(expID, sig))
 }
 
 // --- helpers: db ↔ coldgraph ---

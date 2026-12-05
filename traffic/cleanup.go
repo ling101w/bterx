@@ -97,6 +97,13 @@ func (t *Traffic) CollectCleanupBlobsContext(ctx context.Context, limit int) (do
 	if _, err = t.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cleanup_blob_candidates(hash TEXT PRIMARY KEY)`); err != nil {
 		return
 	}
+	var hasCandidates bool
+	if err = t.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cleanup_blob_candidates)`).Scan(&hasCandidates); err != nil {
+		return false, false, err
+	}
+	if !hasCandidates {
+		return true, false, nil
+	}
 	if err = t.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exchanges WHERE path<>'')`).Scan(&legacy); err != nil {
 		return
 	}

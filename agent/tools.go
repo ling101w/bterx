@@ -1463,14 +1463,14 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
-		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
+	return writeTool("report_finding", "记录确认的新漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。注意：上报前先确认是否与已有漏洞同根因——低危同类面（如 404/网关调试页、SSO 回调错误页、常规 CORS）在确认代表宿主后勿反复新建重复漏洞，新增宿主扩面优先用 record_fact 记录关联即可。", obj(map[string]any{
+		"vulnclass": str("漏洞类别"), "name": str("简明漏洞标题（必填）"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "name", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
@@ -1499,6 +1499,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
+		a.Name = deriveFindingName(a.Name, a.Summary, a.VulnClass)
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
@@ -1541,6 +1542,31 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})
+}
+
+// deriveFindingName guarantees every recorded finding has a non-empty title
+// even if a model omits or blanks out the name argument.
+func deriveFindingName(name, summary, vulnClass string) string {
+	if n := strings.TrimSpace(name); n != "" {
+		return n
+	}
+	s := strings.TrimSpace(summary)
+	if s != "" {
+		if idx := strings.IndexAny(s, "\r\n"); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+		for _, sep := range []string{"。", "；", ". ", "; "} {
+			if idx := strings.Index(s, sep); idx > 0 && len([]rune(s[:idx])) >= 12 {
+				s = strings.TrimSpace(s[:idx])
+				break
+			}
+		}
+		return truncateRunes(s, 72)
+	}
+	if vc := strings.TrimSpace(vulnClass); vc != "" {
+		return truncateRunes(vc, 72)
+	}
+	return "未命名漏洞"
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a

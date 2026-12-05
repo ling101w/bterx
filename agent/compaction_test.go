@@ -6,6 +6,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -234,5 +235,46 @@ func TestCompactorCompressSplitsAndFallsBackOnExhaustedThinking(t *testing.T) {
 	}
 	if !strings.Contains(body, "#1,#2") || !strings.Contains(body, "#3") || !strings.Contains(body, "#4") {
 		t.Fatalf("unexpected merged body: %q", body)
+	}
+}
+
+func TestCompactorMajorRequiresNewMinorDigestsAndQuarantinesWAF(t *testing.T) {
+	c := NewCompactor(&fakeCompactionProvider{}, "test-model")
+
+	// Even with 500 existing active digests, major must NOT spin without >= M new minor digests.
+	if c.shouldRunMajor(6, 500) {
+		t.Fatal("shouldRunMajor returned true with 0 new minor digests")
+	}
+	for i := 0; i < 7; i++ {
+		c.recordMinorDigest(6)
+	}
+	if c.shouldRunMajor(6, 500) {
+		t.Fatal("shouldRunMajor returned true with only 7 new minor digests")
+	}
+	c.recordMinorDigest(6)
+	if !c.shouldRunMajor(6, 500) {
+		t.Fatal("shouldRunMajor should trigger once 8 new minor digests accumulated")
+	}
+	c.markMajorStarted(6)
+	for i := 0; i < 10; i++ {
+		c.recordMinorDigest(6)
+	}
+	// Cooldown prevents back-to-back major runs.
+	if c.shouldRunMajor(6, 500) {
+		t.Fatal("shouldRunMajor should honor majorCooldown")
+	}
+
+	// WAF 403 quarantines the block for hours; clearing unblocks it.
+	wafErr := errors.New(`openai: status 403: {"error":{"message":"upstream 403: <!DOCTYPE html><title>WAF Block Page</title>"}}`)
+	until := c.recordBlockFailure(6, "sig-waf", wafErr)
+	if time.Until(until) < 5*time.Hour {
+		t.Fatalf("expected >=5h quarantine on WAF 403, got %v", time.Until(until))
+	}
+	if !c.isBlockQuarantined(6, "sig-waf") {
+		t.Fatal("expected sig-waf to be quarantined")
+	}
+	c.clearBlockFailure(6, "sig-waf")
+	if c.isBlockQuarantined(6, "sig-waf") {
+		t.Fatal("expected sig-waf quarantine cleared")
 	}
 }

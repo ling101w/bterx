@@ -151,3 +151,37 @@ func TestCleanupLegacyStageRecoversCommittedDeletion(t *testing.T) {
 		t.Fatal("completed legacy stage retained", err)
 	}
 }
+
+func TestCollectCleanupBlobsUsesPartialIndexAndShortCircuitsEmpty(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	var idxSQL string
+	if err := tr.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_ex_legacy_path'`).Scan(&idxSQL); err != nil {
+		t.Fatalf("missing idx_ex_legacy_path: %v", err)
+	}
+	if !strings.Contains(idxSQL, "WHERE path <> ''") {
+		t.Fatalf("unexpected partial index SQL: %q", idxSQL)
+	}
+
+	// Even if a legacy exchange row exists, empty cleanup_blob_candidates must short-circuit cleanly.
+	if _, err := tr.db.Exec(`INSERT INTO exchanges(id,host,ts,path) VALUES('leg','legacy.test',1,'legacy.test/x')`); err != nil {
+		t.Fatal(err)
+	}
+	done, legacy, err := tr.CollectCleanupBlobsContext(t.Context(), 10)
+	if err != nil || !done || legacy {
+		t.Fatalf("expected short-circuit (done=true, legacy=false), got done=%v legacy=%v err=%v", done, legacy, err)
+	}
+
+	// With a candidate present, the partial index still detects legacy rows and defers collection.
+	if _, err := tr.db.Exec(`INSERT INTO cleanup_blob_candidates(hash) VALUES(?)`, strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	done, legacy, err = tr.CollectCleanupBlobsContext(t.Context(), 10)
+	if err != nil || !done || !legacy {
+		t.Fatalf("expected legacy defer (done=true, legacy=true), got done=%v legacy=%v err=%v", done, legacy, err)
+	}
+}

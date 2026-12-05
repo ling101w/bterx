@@ -177,3 +177,15 @@ func TestPlaybookUpdateToolRoundTrip(t *testing.T) {
 		t.Fatalf("expected nil-store safety error, got res=%+v err=%v", res, err)
 	}
 }
+
+func TestDeriveFindingNameFallback(t *testing.T) {
+	if got := deriveFindingName("明确标题", "摘要文本", "xss"); got != "明确标题" {
+		t.Fatalf("explicit name altered: %q", got)
+	}
+	if got := deriveFindingName("   ", "horn-hk.mykeeta.com 配置中心匿名泄露 18 个超管账号。后续补充说明。", "信息泄露"); got != "horn-hk.mykeeta.com 配置中心匿名泄露 18 个超管账号" {
+		t.Fatalf("unexpected fallback from summary: %q", got)
+	}
+	if got := deriveFindingName("", "", "CORS配置错误"); got != "CORS配置错误" {
+		t.Fatalf("unexpected fallback from vulnclass: %q", got)
+	}
+}

@@ -19,7 +19,7 @@ const (
 	playbookMaxBytes         = 4096 // strict 4KB serialized cap
 	playbookMaxRules         = 10
 	playbookMaxHypPerTarget  = 5
-	playbookMaxPhaseRunes    = 120
+	playbookMaxPhaseRunes    = 240
 	playbookMaxRuleRunes     = 240
 	playbookMaxTargetRunes   = 64
 	playbookMaxPathRunes     = 200
@@ -503,11 +503,11 @@ func applyPlaybookUpdate(pb *Playbook, in playbookUpdateInput) {
 func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 	return t.writeExpTool("update_playbook",
 		"维护本任务的 L0 强结构化战术剧本 PLAYBOOK.json（硬上限 4KB，禁止写流水账）。仅允许维护 3 个可写字段（第 4 个字段 shared_index 由运行时自动生成、只读）：\n"+
-			"1. phase（≤120 字）：当前阶段与调度节奏（如 sweep / deep_push / salvage）；\n"+
+			"1. phase（≤240 字）：当前阶段与调度节奏（如 sweep / deep_push / salvage）；\n"+
 			"2. global_rules（最多 10 条，单条 ≤240 字）：本场运行期热补丁规则（如故障渠道避让、范围红线、跨目标共性 WAF 规则；勿把历史封矿清单全塞进这里，善用图谱 digest/fact 编号）；\n"+
 			"3. hypotheses（每 target_id 最多 5 条，path ≤200 字）：跟踪未解高价值目标/题目的关键路径假设，严格区分 active / disproved / inconclusive；标 disproved 必须给确定性反证 evidence_ref（如 fact#ID / 代码拦截点），弱模型超时未果只能标 inconclusive；目标已解决/封矿/env_broken 请用 remove_targets 及时清理释放 4KB 配额。",
 		obj(map[string]any{
-			"phase":        str("可选：更新当前阶段与调度节奏（≤120 字），如 sweep / deep_push / salvage"),
+			"phase":        str("可选：更新当前阶段与调度节奏（≤240 字），如 sweep / deep_push / salvage"),
 			"global_rules": map[string]any{"type": "array", "maxItems": playbookMaxRules, "items": map[string]any{"type": "string"}, "description": "可选：整体替换全局热补丁规则（最多 10 条，单条 ≤240 字）"},
 			"add_rules":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：增量追加全局热补丁规则"},
 			"remove_rules": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：按精确文本移除过期规则"},
@@ -540,6 +540,12 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 				pb = Playbook{}
 			}
 			applyPlaybookUpdate(&pb, req)
+			var warnings []string
+			pb.Phase = strings.TrimSpace(pb.Phase)
+			if len([]rune(pb.Phase)) > playbookMaxPhaseRunes {
+				pb.Phase = truncateRunes(pb.Phase, playbookMaxPhaseRunes)
+				warnings = append(warnings, fmt.Sprintf("phase 超过 %d 字符已自动截断，请保持简明", playbookMaxPhaseRunes))
+			}
 			pb.SharedIndex = BuildSharedIndex(t.playbookWorkDir, t.playbookTaskDir)
 			if err := ValidatePlaybook(&pb); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -548,11 +554,15 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			raw, _ := json.Marshal(pb)
-			return jsonResult(map[string]any{
+			resp := map[string]any{
 				"ok":       true,
 				"bytes":    len(raw),
 				"cap":      playbookMaxBytes,
 				"playbook": pb,
-			})
+			}
+			if len(warnings) > 0 {
+				resp["warnings"] = warnings
+			}
+			return jsonResult(resp)
 		})
 }

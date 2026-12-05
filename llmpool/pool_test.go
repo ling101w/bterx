@@ -368,3 +368,61 @@ func TestExpiredWindowIsClosed(t *testing.T) {
 		t.Fatal("expired window should read as closed")
 	}
 }
+
+type wafMockProvider struct {
+	err   error
+	calls int
+}
+
+func (w *wafMockProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	w.calls++
+	return llm.Message{}, "", llm.Usage{}, w.err
+}
+
+func (w *wafMockProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	w.calls++
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{}, w.err)
+	}
+}
+
+func TestPoolWAFBlock403DoesNotTripBreaker(t *testing.T) {
+	wafErr := errors.New(`openai: status 403: {"error":{"message":"upstream 403: <!DOCTYPE html><html><title>WAF Block Page</title></html>","gateway_hint":"upstream WAF blocked the gateway"}}`)
+	p1 := &wafMockProvider{err: wafErr}
+	p2 := &wafMockProvider{err: wafErr}
+	reg := NewRegistry(nil, nil)
+	pool := New([]*Member{
+		{ID: 1, Name: "primary", Model: "m1", Rank: RankActive, Prov: p1},
+		{ID: 2, Name: "backup", Model: "m2", Rank: 10, Prov: p2},
+	}, reg)
+
+	if _, _, _, err := pool.Complete(context.Background(), llm.CompletionRequest{}); err == nil {
+		t.Fatal("expected WAF error from Complete")
+	}
+	if p1.calls != 1 || p2.calls != 0 {
+		t.Fatalf("WAF 403 should not cascade failover: p1=%d p2=%d", p1.calls, p2.calls)
+	}
+	if reg.IsOpen(1) || reg.Get(1).Trips != 0 {
+		t.Fatalf("WAF 403 must not trip breaker: %+v", reg.Get(1))
+	}
+
+	// Stream path must behave identically.
+	var streamErr error
+	for _, err := range pool.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			streamErr = err
+		}
+	}
+	if streamErr == nil {
+		t.Fatal("expected WAF error from Stream")
+	}
+	if p1.calls != 2 || p2.calls != 0 || reg.IsOpen(1) {
+		t.Fatalf("Stream WAF 403 should not failover or trip: p1=%d p2=%d state=%+v", p1.calls, p2.calls, reg.Get(1))
+	}
+
+	// Regular JSON 403 auth error must still hard-trip and failover.
+	authErr := errors.New(`openai: status 403: {"error":{"message":"invalid api key"}}`)
+	if isWAFOrContentBlock(authErr) || !isHardFailure(authErr) || !shouldFailover(context.Background(), authErr) {
+		t.Fatalf("regular 403 must remain a hard failover failure")
+	}
+}

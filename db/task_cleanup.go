@@ -170,4 +170,4 @@ func CleanupTrafficHosts(ctx context.Context, tx *sql.Tx, taskID, expID int64) (
 }
 
 // Export the batch cap for tests without depending on wall-clock performance.
-const TaskCleanupBatchTimeout = 5 * time.Second
+const TaskCleanupBatchTimeout = 30 * time.Second

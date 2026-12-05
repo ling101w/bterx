@@ -137,9 +137,13 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			return msg, sr, usage, nil
 		}
 		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
+			// Non-failover error (e.g. ctx cancel, deterministic 4xx, WAF content block):
+			// surface as-is without tripping health, matching Stream's non-failover path.
+			// Leave health untouched on WAF/content blocks so a blocked prompt neither
+			// trips nor falsely resets a degraded profile.
+			if !isWAFOrContentBlock(err) {
+				p.health.Pass(m.ID)
+			}
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
@@ -235,6 +239,9 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if isWAFOrContentBlock(err) {
+		return false
+	}
 	switch code := statusOf(err); {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
@@ -251,7 +258,35 @@ func shouldFailover(ctx context.Context, err error) bool {
 // isHardFailure reports whether the failure is deterministic (the profile will
 // keep failing until a human fixes it) rather than transient. Hard failures open
 // the breaker on the first occurrence.
+// isWAFOrContentBlock detects upstream WAF or content-moderation 403 responses
+// (such as HTML WAF block pages triggered by security-testing payloads in prompts).
+// These reject the specific request content rather than indicating an invalid API key,
+// so they must neither trip the process-wide circuit breaker nor cascade across backups.
+func isWAFOrContentBlock(err error) bool {
+	if err == nil || statusOf(err) != 403 {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"waf block page",
+		"upstream waf blocked",
+		"block-pages/403",
+		"<!doctype html",
+		"<html",
+		"content_filter",
+		"content_policy",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func isHardFailure(err error) bool {
+	if isWAFOrContentBlock(err) {
+		return false
+	}
 	switch statusOf(err) {
 	case 401, 402, 403, 404:
 		return true
