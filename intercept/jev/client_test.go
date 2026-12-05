@@ -117,7 +117,7 @@ func TestReviewForcesAskWhenEvidenceWasTruncated(t *testing.T) {
 	args := json.RawMessage(`{"payload":"` + strings.Repeat("x", 50000) + `"}`)
 	d, _, err := (Config{BaseURL: srv.URL, APIKey: "secret", Client: srv.Client()}).ReviewWithUsage(
 		context.Background(), intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: args}, "", 0, 8)
-	if err != nil || d.Action != "ask" || !strings.Contains(d.Message, "证据已截断") {
+	if err != nil || d.Action != "ask" || !d.EvidenceTruncated || d.AllowProb != 1 || d.DenyProb != 0 || !strings.Contains(d.Message, "证据已截断") {
 		t.Fatalf("decision=%#v err=%v", d, err)
 	}
 }

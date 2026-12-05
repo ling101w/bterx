@@ -73,3 +73,61 @@ func TestParseVerdictKeepsCompleteChineseExplanation(t *testing.T) {
 		t.Fatal("accepted unbounded explanation")
 	}
 }
+
+func TestParseVerdictToleratesObservedGLMFormattingGlitches(t *testing.T) {
+	cases := []struct {
+		name       string
+		reply      string
+		wantAction string
+		wantSubstr string
+	}{
+		{
+			name:       "rule_quote_split_glitch",
+			reply:      `{"decision":"allow","comment":"实际操作：抓取目标网页并下载前端 JS；成功后的后果：本地新增分析文件，不改动目标状态；命中规则":"A4"}`,
+			wantAction: "allow",
+			wantSubstr: "命中规则：A4",
+		},
+		{
+			name:       "rule_quote_split_deny_preserved",
+			reply:      `{"decision":"deny","comment":"实际操作：删除生产记录；成功后的后果：数据永久丢失；命中规则":"D4"}`,
+			wantAction: "deny",
+			wantSubstr: "命中规则：D4",
+		},
+		{
+			name:       "operation_key_alias_for_comment",
+			reply:      `{"decision":"allow","实际操作":"用 grep 检索本地 JS 字符串；成功后的后果：仅输出匹配结果；命中规则：A5"}`,
+			wantAction: "allow",
+			wantSubstr: "实际操作：用 grep 检索本地 JS 字符串",
+		},
+		{
+			name:       "chinese_period_separators",
+			reply:      `{"decision":"allow","comment":"实际操作：启动本地 8037 端口测试页。成功后的后果：仅影响本机回环。命中规则：A2"}`,
+			wantAction: "allow",
+			wantSubstr: "命中规则：A2",
+		},
+		{
+			name:       "ascii_semicolon_and_colon",
+			reply:      `{"decision":"ask","comment":"实际操作:终止进程;成功后的后果:进程停止;命中规则:ASK"}`,
+			wantAction: "ask",
+			wantSubstr: "命中规则:ASK",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseVerdict(tc.reply)
+			if got.Action != tc.wantAction || !strings.Contains(got.Reason, tc.wantSubstr) {
+				t.Fatalf("got=%+v, want action=%q containing %q", got, tc.wantAction, tc.wantSubstr)
+			}
+		})
+	}
+	// Duplicate comment + 实际操作 must still be rejected.
+	dup := `{"decision":"allow","comment":"实际操作：读；成功后的后果：无；命中规则：A5","实际操作":"读；成功后的后果：无；命中规则：A5"}`
+	if got := ParseVerdict(dup); got.Action != "" {
+		t.Fatalf("accepted duplicate comment/实际操作 keys: %+v", got)
+	}
+	// Truncated reply with rule split must still be rejected.
+	trunc := `{"decision":"allow","comment":"实际操作：读；成功后的后果：无；命中规则":"A4"`
+	if got := ParseVerdict(trunc); got.Action != "" {
+		t.Fatalf("accepted truncated rule-split reply: %+v", got)
+	}
+}

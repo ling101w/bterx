@@ -386,7 +386,15 @@ func DecisionFromResponse(resp Response, threshold float64, profileID int64) (in
 	if a.Confidence < threshold {
 		choice = "ask"
 	}
-	return intercept.Decision{Action: choice, Confidence: a.Confidence, ProfileID: profileID, Message: FormatMessage(choice, a.Confidence, a.Probabilities)}, nil
+	return intercept.Decision{
+		Action:     choice,
+		Confidence: a.Confidence,
+		AllowProb:  a.Probabilities["allow"],
+		AskProb:    a.Probabilities["ask"],
+		DenyProb:   a.Probabilities["deny"],
+		ProfileID:  profileID,
+		Message:    FormatMessage(choice, a.Confidence, a.Probabilities),
+	}, nil
 }
 
 func FormatMessage(choice string, confidence float64, probabilities map[string]float64) string {
@@ -417,6 +425,7 @@ func (c Config) ReviewWithUsage(ctx context.Context, input intercept.ReviewInput
 		return d, usage, err
 	}
 	if req.EvidenceTruncated {
+		d.EvidenceTruncated = true
 		if d.Action == "allow" {
 			d.Action = "ask"
 		}

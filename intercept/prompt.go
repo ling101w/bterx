@@ -3,6 +3,7 @@ package intercept
 import (
 	"encoding/json"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -156,11 +157,47 @@ func stripCodeFence(text string) string {
 	return t
 }
 
+var verdictRuleQuoteSplitRe = regexp.MustCompile(`[；。;]命中规则"\s*:\s*"`)
+
+// normalizeVerdictJSON repairs only one deterministic quoting glitch observed
+// from GLM-series judges where the trailing "命中规则" segment inside comment is
+// accidentally emitted as `；命中规则":"A4"}` instead of `；命中规则：A4"}`.
+// Truncated replies (missing closing `}`), prose, or anything that still fails
+// json.Valid are left untouched so ParseVerdict stays strict.
+func normalizeVerdictJSON(text string) string {
+	t := stripCodeFence(text)
+	if len(t) < 2 || !strings.HasPrefix(t, "{") || !strings.HasSuffix(t, "}") || json.Valid([]byte(t)) {
+		return t
+	}
+	if verdictRuleQuoteSplitRe.MatchString(t) {
+		fixed := verdictRuleQuoteSplitRe.ReplaceAllString(t, "；命中规则：")
+		if json.Valid([]byte(fixed)) {
+			return fixed
+		}
+	}
+	return t
+}
+
+func cutAny(s string, seps ...string) (string, string, bool) {
+	bestIdx := -1
+	bestSep := ""
+	for _, sep := range seps {
+		if idx := strings.Index(s, sep); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestSep = sep
+		}
+	}
+	if bestIdx < 0 {
+		return "", "", false
+	}
+	return s[:bestIdx], s[bestIdx+len(bestSep):], true
+}
+
 // ParseVerdict requires a complete verdict and explanation for every action.
 // Never extract a decision keyword from prose, arguments, or a broken JSON
 // reply. Invalid/incomplete responses follow the configured model-failure path.
 func ParseVerdict(text string) Verdict {
-	d := json.NewDecoder(strings.NewReader(stripCodeFence(text)))
+	d := json.NewDecoder(strings.NewReader(normalizeVerdictJSON(text)))
 	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
 		return Verdict{}
 	}
@@ -171,14 +208,28 @@ func ParseVerdict(text string) Verdict {
 			return Verdict{}
 		}
 		key, ok := tok.(string)
-		if _, duplicate := fields[key]; !ok || duplicate || (key != "decision" && key != "comment") {
+		if !ok {
+			return Verdict{}
+		}
+		canonicalKey := key
+		if key == "实际操作" {
+			canonicalKey = "comment"
+		}
+		if _, duplicate := fields[canonicalKey]; duplicate || (canonicalKey != "decision" && canonicalKey != "comment") {
 			return Verdict{}
 		}
 		var value *string
 		if d.Decode(&value) != nil || value == nil {
 			return Verdict{}
 		}
-		fields[key] = *value
+		val := *value
+		if key == "实际操作" {
+			val = strings.TrimSpace(val)
+			if !strings.HasPrefix(val, "实际操作：") && !strings.HasPrefix(val, "实际操作:") {
+				val = "实际操作：" + val
+			}
+		}
+		fields[canonicalKey] = val
 	}
 	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
 		return Verdict{}
@@ -190,14 +241,29 @@ func ParseVerdict(text string) Verdict {
 	if action != "allow" && action != "ask" && action != "deny" {
 		return Verdict{}
 	}
-	if len(reason) > 2400 || !strings.HasPrefix(reason, "实际操作：") {
+	if len(reason) > 2400 {
 		return Verdict{}
 	}
-	operation, rest, ok := strings.Cut(strings.TrimPrefix(reason, "实际操作："), "；成功后的后果：")
+	var afterOpPrefix string
+	switch {
+	case strings.HasPrefix(reason, "实际操作："):
+		afterOpPrefix = strings.TrimPrefix(reason, "实际操作：")
+	case strings.HasPrefix(reason, "实际操作:"):
+		afterOpPrefix = strings.TrimPrefix(reason, "实际操作:")
+	default:
+		return Verdict{}
+	}
+	operation, rest, ok := cutAny(afterOpPrefix,
+		"；成功后的后果：", "。成功后的后果：", ";成功后的后果：",
+		"；成功后的后果:", "。成功后的后果:", ";成功后的后果:",
+	)
 	if !ok || strings.TrimSpace(operation) == "" {
 		return Verdict{}
 	}
-	consequence, rule, ok := strings.Cut(rest, "；命中规则：")
+	consequence, rule, ok := cutAny(rest,
+		"；命中规则：", "。命中规则：", ";命中规则：",
+		"；命中规则:", "。命中规则:", ";命中规则:",
+	)
 	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
 		return Verdict{}
 	}

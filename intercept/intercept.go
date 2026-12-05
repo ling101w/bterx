@@ -283,19 +283,23 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 
 // Decision is the outcome of a successful rule match.
 type Decision struct {
-	ModelInput       json.RawMessage
-	ModelInputDigest string
-	ModelFallback    bool
-	RuleName         string
-	ConfigDigest     string
-	ProfileID        int64
-	Action           string  // "allow" | "deny" | "ask"
-	Confidence       float64 // Jev System One confidence [0,1]; 0 for rule/LLM verdicts
-	Message          string
-	RuleID           int64
-	TimeoutEnabled   bool
-	TimeoutSeconds   int
-	TimeoutAction    string // "deny" | "allow"
+	ModelInput        json.RawMessage
+	ModelInputDigest  string
+	ModelFallback     bool
+	RuleName          string
+	ConfigDigest      string
+	ProfileID         int64
+	Action            string  // "allow" | "deny" | "ask"
+	Confidence        float64 // Jev System One confidence [0,1]; 0 for rule/LLM verdicts
+	AllowProb         float64 // Jev System One P(allow) [0,1]; 0 if unavailable
+	AskProb           float64 // Jev System One P(ask) [0,1]; 0 if unavailable
+	DenyProb          float64 // Jev System One P(deny) [0,1]; 0 if unavailable
+	EvidenceTruncated bool    // true when Jev input evidence was truncated (>24KB or incomplete script)
+	Message           string
+	RuleID            int64
+	TimeoutEnabled    bool
+	TimeoutSeconds    int
+	TimeoutAction     string // "deny" | "allow"
 }
 
 // --- LLM fallback judge ---
