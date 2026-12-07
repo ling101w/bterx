@@ -132,6 +132,40 @@ func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int6
 	return s.company.ResolveCompanyWithICP(rootDomain, ipStr, icp)
 }
 
+// resolveScopeTaskID returns the natural-key dedup partition for taskID:
+//   - taskID (task-private partition) when taskID belongs to a live non-shared
+//     task that opted into isolation (isolate_assets = true or
+//     ARTEX_ISOLATE_TASK_ASSETS=1), preventing cross-task port/technology merge
+//     when ephemeral ranges reuse private IPs or URLs.
+//   - 0 (global shared pool) otherwise, preserving enterprise deduplication and
+//     global asset imports.
+func (s *AssetStore) resolveScopeTaskID(taskID int64) (int64, error) {
+	if taskID <= 0 {
+		return 0, nil
+	}
+	var shareGlobal, isolateAssets bool
+	var err error
+	const q = `SELECT share_global_assets, COALESCE(isolate_assets, false) FROM tasks WHERE id = $1 AND deleted_at IS NULL`
+	if s.tx != nil {
+		err = s.tx.QueryRow(q, taskID).Scan(&shareGlobal, &isolateAssets)
+	} else {
+		err = s.db.QueryRow(q, taskID).Scan(&shareGlobal, &isolateAssets)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if shareGlobal {
+		return 0, nil
+	}
+	if isolateAssets || envIsolateTaskAssets() {
+		return taskID, nil
+	}
+	return 0, nil
+}
+
 // =====================================================================
 // Helpers
 // =====================================================================
@@ -267,6 +301,10 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	var taskIDs string
 	if req.TaskID > 0 {
@@ -282,9 +320,9 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 
 	var id int64
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, task_ids)
-VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
-ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
+INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, scope_task_id, task_ids)
+VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4, $5::bigint[])
+ON CONFLICT (scope_task_id, domain) WHERE type = 'root_domain' DO UPDATE SET
     icp        = COALESCE(EXCLUDED.icp, assets.icp),
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
@@ -298,7 +336,7 @@ ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
-RETURNING id`, domain, icpVal, companyID, taskIDs).Scan(&id)
+RETURNING id`, domain, icpVal, companyID, scopeTaskID, taskIDs).Scan(&id)
 	return id, err
 }
 
@@ -353,6 +391,10 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	var taskIDs string
 	if req.TaskID > 0 {
@@ -374,9 +416,9 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 
 	var id int64
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids)
-VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[])
-ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
+INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, scope_task_id, task_ids)
+VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6, $7::bigint[])
+ON CONFLICT (scope_task_id, ip) WHERE type = 'ip' DO UPDATE SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(assets.bound_domains || EXCLUDED.bound_domains))),
     open_ports    = (
         SELECT ARRAY(
@@ -398,11 +440,11 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
     END,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
-RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
+RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, scopeTaskID, taskIDs).Scan(&id)
 	return id, err
 }
 
-// AppendIPPort appends a {port, service} entry to an existing IP asset's open_ports.
+// AppendIPPort appends a {port, service} entry to an existing global IP asset's open_ports.
 func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) error {
 	if ipStr == "" || port == 0 {
 		return nil
@@ -419,11 +461,11 @@ UPDATE assets SET
         )
     ),
     last_seen = now()
-WHERE type = 'ip' AND ip = $2`, string(entry), ipStr)
+WHERE type = 'ip' AND scope_task_id = 0 AND ip = $2`, string(entry), ipStr)
 	return err
 }
 
-// AppendIPBoundDomain appends a domain to an existing IP asset's bound_domains.
+// AppendIPBoundDomain appends a domain to an existing global IP asset's bound_domains.
 func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
 	if ipStr == "" || domain == "" {
 		return nil
@@ -432,7 +474,7 @@ func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
 UPDATE assets SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(bound_domains || ARRAY[$1::text]))),
     last_seen = now()
-WHERE type = 'ip' AND ip = $2`, domain, ipStr)
+WHERE type = 'ip' AND scope_task_id = 0 AND ip = $2`, domain, ipStr)
 	return err
 }
 
@@ -525,11 +567,15 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	}
 	recordType := req.RecordType
 	recordValueArr := marshalStringArray(req.RecordValue)
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids)
-VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
-ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
+INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, scope_task_id, task_ids)
+VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9, $10::bigint[])
+ON CONFLICT (scope_task_id, domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp          = COALESCE(EXCLUDED.icp, assets.icp),
@@ -546,7 +592,7 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
     last_seen    = now()
-RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, taskIDs).Scan(&id)
+RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, scopeTaskID, taskIDs).Scan(&id)
 	return id, err
 }
 
@@ -611,13 +657,16 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 	}
 
 	var id int64
-	var err error
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	if req.BundleID != "" {
 		err = s.tx.QueryRow(`
-INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
-VALUES ('app', $1, $2, $3, $4, $5, $6, $7, $8::bigint[])
-ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE SET
+INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, scope_task_id, task_ids)
+VALUES ('app', $1, $2, $3, $4, $5, $6, $7, $8, $9::bigint[])
+ON CONFLICT (scope_task_id, bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE SET
     app_name        = COALESCE(EXCLUDED.app_name, assets.app_name),
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
@@ -635,12 +684,12 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
     END,
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
-RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
+RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, scopeTaskID, taskIDs).Scan(&id)
 	} else {
 		err = s.tx.QueryRow(`
-INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
-VALUES ('app', NULL, $1, $2, $3, $4, $5, $6, $7::bigint[])
-ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
+INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, scope_task_id, task_ids)
+VALUES ('app', NULL, $1, $2, $3, $4, $5, $6, $7, $8::bigint[])
+ON CONFLICT (scope_task_id, app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
@@ -657,7 +706,7 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     END,
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
-RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
+RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, scopeTaskID, taskIDs).Scan(&id)
 	}
 	return id, err
 }
@@ -705,6 +754,10 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	var taskIDs string
 	if req.TaskID > 0 {
@@ -741,14 +794,14 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
     c_segment, favicon_mmh3, technologies, status_code, content_length, page_title,
-    auth, company_id, company_source, task_ids
+    auth, company_id, company_source, scope_task_id, task_ids
 )
 VALUES (
     'service', $1, 'http', $2, $3, $4, $5, $6,
     $7::cidr, $8, $9::text[], $10, $11, $12,
-    $13::jsonb[], $14, 'scope', $15::bigint[]
+    $13::jsonb[], $14, 'scope', $15, $16::bigint[]
 )
-ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
+ON CONFLICT (scope_task_id, url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     status_code    = COALESCE(EXCLUDED.status_code,    assets.status_code),
     content_length = COALESCE(EXCLUDED.content_length, assets.content_length),
     page_title     = COALESCE(EXCLUDED.page_title,     assets.page_title),
@@ -776,7 +829,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
 		csegVal, faviconVal, techsArr, req.StatusCode, req.ContentLength, titleVal,
-		authJSON, companyID, taskIDs,
+		authJSON, companyID, scopeTaskID, taskIDs,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -854,6 +907,10 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	if err != nil {
 		return 0, err
 	}
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	var taskIDs string
 	if req.TaskID > 0 {
@@ -885,10 +942,10 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
-    c_segment, auth, company_id, company_source, task_ids
+    c_segment, auth, company_id, company_source, scope_task_id, task_ids
 )
-VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9::bigint[])
-ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
+VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9, $10::bigint[])
+ON CONFLICT (scope_task_id, COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
@@ -911,7 +968,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
-		csegVal, authJSON, companyID, taskIDs,
+		csegVal, authJSON, companyID, scopeTaskID, taskIDs,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -989,6 +1046,10 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	scopeTaskID, err := s.resolveScopeTaskID(req.TaskID)
+	if err != nil {
+		return 0, err
+	}
 
 	var taskIDs string
 	if req.TaskID > 0 {
@@ -1020,10 +1081,10 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
-    params, company_id, company_source, task_ids, c_segment
+    params, company_id, company_source, scope_task_id, task_ids, c_segment
 )
-VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr)
-ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
+VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9, $10::bigint[], $11::cidr)
+ON CONFLICT (scope_task_id, url, method) WHERE type = 'endpoint' DO UPDATE SET
     params     = (
         SELECT ARRAY(
             SELECT DISTINCT ON ((elem->>'location'), (elem->>'name')) elem
@@ -1046,7 +1107,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
-		paramsJSON, companyID, taskIDs, csegVal,
+		paramsJSON, companyID, scopeTaskID, taskIDs, csegVal,
 	).Scan(&id)
 	if err != nil {
 		return 0, err

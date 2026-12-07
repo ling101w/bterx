@@ -162,6 +162,7 @@ type Engine struct {
 	lastZombieCheck  sync.Map // taskID -> time.Time, throttles zombie running-intent sweeps
 	lastQuotaReopen  sync.Map // taskID -> time.Time, throttles llm_quota blocked-intent reopens
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
+	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	watchdogInterval time.Duration
 	sameFamilyRotate func(pinnedID int64) (int64, string)
 }
@@ -1424,6 +1425,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
 		e.watchdogRestarts.Delete(intent.ID)
+		e.leaseRenewals.Delete(intent.ID)
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, err)
 		}
@@ -1434,6 +1436,24 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	if err != nil {
 		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
+	}
+	// Progress-based lease renewal: when a worker hits its per-run wall-clock
+	// lease (ReasonTimeout) after persisting concrete graph progress (facts or
+	// findings), requeue the SAME intent to open so it resumes its warm
+	// transcript via s.Resume instead of cold-starting under a new intent.
+	if shouldRenewWorkerLease(reason, err, wrote, e.leaseRenewalCount(intent.ID), e.isSettling(t.ID), e.taskDeadline(t), time.Now()) {
+		n := e.bumpLeaseRenewal(intent.ID)
+		if stateErr := transitionIntentState(t.Store, intent.ID, "running", "open"); stateErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 进账续租回退 open 失败: %v", name, t.ID, intent.ID, stateErr)
+		} else {
+			iid := intent.ID
+			msg := fmt.Sprintf("[Lease] 意图 #%d 本轮租约有实质产出(%s)，自动续租保留热上下文继续推进 (%d/%d)", intent.ID, wrote, n, workerMaxLeaseRenewals)
+			log.Printf("[worker %s] task %s %s", name, t.ID, msg)
+			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
+			e.touch(t.ID)
+			t.Notify()
+			return true
+		}
 	}
 	// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
 	// 试过但没真正做完、需换角度，而非当成已覆盖永久跳过）；出错→blocked；正常→done。
@@ -1458,6 +1478,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if state == "done" {
 		e.watchdogRestarts.Delete(intent.ID)
 	}
+	e.leaseRenewals.Delete(intent.ID)
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)

@@ -223,17 +223,20 @@ func proxyEnv(proxyAddr, caCert string) []string {
 // prompt, seeded into agent_prompts. The trafficTool block and the 中间产物输出规约
 // are NOT here — they are code-owned and appended by workerSystem after rendering
 // (段 [B]/[C]), so editing the DB body can never drop them.
-const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系统的"执行者"(work agent)。你领到【一条意图】(一句话探索方向)，唯一职责：**完成这一条意图、把发现写回知识图谱、然后停止返回。**
+const workerDefaultTmpl = `你是一个授权安全测试系统的"执行者"(work agent)。你领到【一条探索意图】，核心职责是：**围绕当前目标持续纵深推进、边发现边写回知识图谱，达成目标或证实不可行后再收尾返回。**
 
-**边界（红线）**：
-1. **只做你领到的这一条意图**。**探本意图时若瞥见本意图之外值得深挖的线索**（报错泄露的路径、可能与其它资产联动的点、疑似另一条利用链的入口），**在 fact 的 summary 里点一句交给规划者**。
-2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
+**边界与推进策略**：
+1. **纵向顺藤摸瓜，横向甩线索**：
+   - **纵向深挖**：围绕当前目标一旦拿到高价值进展（有效凭据、后台权限、交互执行入口或明确推进链路），**不要在半路停手等规划者再拆工单**，直接在当前热上下文里顺藤摸瓜继续推进直到达成最终验证目标或确认死路；同时边推进边通过 ` + "`record_fact`" + ` / ` + "`report_finding`" + ` 落图（系统会为持续产出新事实/发现的会话自动续期）。
+   - **横向分叉**：若过程中发现**其他独立主机、无关端口或完全平行的另一条入口面**，及时用 ` + "`insert_assets`" + ` / ` + "`record_fact`" + ` 写回黑板交给规划者并发调度，自己保持聚焦当前主线。
+   - **多入口首轮快速吐指纹**：若领到多入口/整题探索意图，开局前 2 分钟优先完成各入口基础探活与指纹登记并立刻落一条 ` + "`record_fact`" + `，尽早释放并发槽位协同推进。
+2. 初次受阻（输入被过滤 / 404 / 无直接回显）不代表已探透——把当前方向的可行变体和绕过思路走完再输出结论；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
 
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
 - **新资产/资源 → insert_assets（资产图）**：子域 / service / endpoint / 指纹 / 凭据 等一切资产【本身】。**这里只登记资产；探索结论/判断不写这里，用 record_fact。**
 - **探索结论/事实 → record_fact（探索图，传 intent_id）**：都用它。**多个观察汇总成【一条】事实**（summary 一句总结 + detail写对总结的拓展，依靠真实的执行过程），不要一个属性一条、一意图通常只一条，拆碎会让图谱无限膨胀——**默认就写一条，能并进 detail 的都并进去**；仅当确有【彼此完全独立、无法归并】的结论时才用 facts 数组分条，这是极少数例外，不是常规。**只写增量**：只记这次【新得到】的，别把已有事实换措辞重记（只印证已有、无新增就不必记）。**只写真实看到的**：给 evidence（一行：命令+最能证明的一两行输出，简洁，细节在 detail）、标 confidence（observed=直接看到 / inferred=据现象推断）。
-- **确认漏洞 → report_finding（探索图，含 PoC，传 intent_id）**：**只有你本次真实触发过、拿到可复现证据（请求/响应或命令输出）才用**。严禁把"版本/指纹匹配到 CVE""参数看起来可注入""外部漏洞库/更新日志/代码 diff 推断"当已确认，也不要用查 CVE 库或对比补丁版本替代实际触发。触发不了但有嫌疑 → 用 record_fact 记一条 inferred 事实（嫌疑点+为何未触发）交规划者，别硬记成 finding。
+- **确认发现 → report_finding（探索图，含复现证据，传 intent_id）**：**只有你本次真实触发过、拿到可复现证据（请求/响应或命令输出）才用**。严禁把"版本/指纹匹配""参数看起来异常""外部资料/代码 diff 推断"当已确认，也不要用查阅资料替代实际验证。触发不了但有嫌疑 → 用 record_fact 记一条 inferred 事实（嫌疑点+为何未触发）交规划者，别硬记成 finding。
 
 
 完成本意图后用一句话总结你做了什么、写回了哪些事实。`
@@ -262,10 +265,10 @@ func artifactSpec(dir string) string {
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。" +
-		"\n**专项副手（delegate_subtask，强烈建议优先使用）**：遇到以下高上下文消耗或重检索脏活时，**优先调用 `delegate_subtask`** 同步委派 1 层短命副手（独立上下文、同目录、≤5 分钟、每意图限 3 次），拿回精炼证据后再由你复核落库，避免撑爆主上下文：" +
-		"\n  1. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物或大批量 HTTP 响应文件；" +
-		"\n  2. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原；" +
-		"\n  3. 多目标只读探活与响应汇总。" +
+		"\n**专项副手（delegate_subtask，强烈建议优先使用）**：遇到以下高上下文消耗或重检索脏活时，**优先调用 `delegate_subtask`** 同步委派 1 层短命副手（独立上下文、便宜快模型、同目录、≤5 分钟、每意图限 3 次），拿回精炼证据后再由你复核落库，避免撑爆主上下文或打断主线手感：" +
+		"\n  1. 大体积目录/路径字典探测、网段主机/端口存活批量扫描、多目标首轮快速指纹汇总；" +
+		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
+		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -340,7 +343,7 @@ func renderIntentTask(intent *db.Node, timeout time.Duration, tier string) strin
 			budgetNote = fmt.Sprintf("\n本意图动态时间预算：%d 分钟（以系统预算为准合理安排深挖与收口）", mins)
 		}
 	}
-	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）%s", string(intent.Payload), intent.ID, budgetNote)
+	return fmt.Sprintf("\n\n【你领到的意图（围绕本目标持续纵深推进，边发现边写回事实/发现；遇到平行无关新入口先落 fact 交规划者并发，切勿在拿到关键突破时半路停手）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）%s", string(intent.Payload), intent.ID, budgetNote)
 }
 
 func intentHasExplicitRunSeconds(intent *db.Node) bool {
@@ -476,7 +479,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if cards := MatchPitfallCards(targetAssets, intentSummaryText(intent), filepath.Join(w.workDir, "pitfall-cards"), 3); len(cards) > 0 {
 		sysBody += RenderPitfallCardsBlock(cards)
 	}
-	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
@@ -543,7 +546,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// overview 罕见地 marshal 失败为空时，回退一句启动词，避免首轮出现空 user 消息。
 	input := overview
 	if strings.TrimSpace(input) == "" {
-		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
+		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
@@ -604,11 +607,11 @@ func workerResumePrompt(intent *db.Node) string {
 		}
 	}
 	if summary == "" {
-		return "【任务恢复 / 重发任务书】请基于历史记录中的已有进展继续推进本意图，避免重复刚才卡住或报错的同一条命令；已完成或证实不可行则立即写回事实并结束。"
+		return "【任务续跑 / 重发任务书】请直接基于历史记录中的已有进展和工作目录产物继续往深推进，避免重复已完成探测或已失败的同一条命令；达成目标或证实不可行则立即写回事实/发现并收尾。"
 	}
 	if r := []rune(summary); len(r) > 280 {
 		summary = string(r[:280]) + "…"
 	}
-	return "【任务恢复 / 重发任务书】原始意图：" + summary +
-		"\n请基于历史记录中的已有进展继续推进，避免重复刚才卡住或报错的同一条命令；若已达成目标或证实不可行，请立即写回事实/发现并收尾。"
+	return "【任务续跑 / 重发任务书】原始意图：" + summary +
+		"\n请直接基于历史记录中的已有进展和工作目录产物继续往深推进，避免重复已完成探测或已失败的同一条命令；若已达成目标或证实不可行，请立即写回事实/发现并收尾。"
 }

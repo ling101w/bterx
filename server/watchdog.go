@@ -9,6 +9,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
 )
 
 // Zero-policy Watchdog layer: owns purely mechanical liveness and recovery
@@ -22,9 +23,11 @@ const (
 	watchdogHardIdleThreshold    = 10 * time.Minute
 	watchdogHardLoopThreshold    = 10
 	watchdogHardErrorThreshold   = 10
-	watchdogPostNudgeGrace       = 90 * time.Second
-	watchdogMaxRestartsPerIntent = 2
-	watchdogQuotaReopenCooldown  = 60 * time.Second
+	watchdogPostNudgeGrace          = 90 * time.Second
+	watchdogMaxRestartsPerIntent    = 2
+	watchdogQuotaReopenCooldown     = 60 * time.Second
+	workerMaxLeaseRenewals          = 2
+	workerMinRemainingForLeaseRenew = 90 * time.Second
 )
 
 var plannerErrorRetryBackoffs = []time.Duration{
@@ -62,6 +65,55 @@ func (e *Engine) bumpWatchdogRestart(intentID int64) int {
 			return n + 1
 		}
 	}
+}
+
+func (e *Engine) leaseRenewalCount(intentID int64) int {
+	if cur, ok := e.leaseRenewals.Load(intentID); ok {
+		return cur.(int)
+	}
+	return 0
+}
+
+func (e *Engine) bumpLeaseRenewal(intentID int64) int {
+	for {
+		cur, loaded := e.leaseRenewals.LoadOrStore(intentID, 1)
+		if !loaded {
+			return 1
+		}
+		n := cur.(int)
+		if e.leaseRenewals.CompareAndSwap(intentID, n, n+1) {
+			return n + 1
+		}
+	}
+}
+
+// shouldRenewWorkerLease decides whether a worker intent that hit its per-run
+// wall-clock lease (ReasonTimeout) should automatically renew and resume its
+// warm transcript instead of ending as exhausted. Only intents that produced
+// concrete graph progress (facts or findings) during the lease qualify, and
+// renewals are bounded by workerMaxLeaseRenewals and remaining task deadline.
+func shouldRenewWorkerLease(
+	reason harness.TerminalReason,
+	err error,
+	wrote agent.WriteCounts,
+	renewalsUsed int,
+	settling bool,
+	deadlineUnix int64,
+	now time.Time,
+) bool {
+	if err != nil || reason != harness.ReasonTimeout || settling {
+		return false
+	}
+	if renewalsUsed >= workerMaxLeaseRenewals {
+		return false
+	}
+	if wrote.Facts <= 0 && wrote.Findings <= 0 {
+		return false
+	}
+	if deadlineUnix > 0 && time.Unix(deadlineUnix, 0).Sub(now) < workerMinRemainingForLeaseRenew {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) recycleWork(intentID int64) bool {

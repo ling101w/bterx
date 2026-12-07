@@ -436,6 +436,15 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 	if err != nil {
 		return nil, nil, err
 	}
+	var shareGlobal, isolateAssets bool
+	taskScopeID := int64(0)
+	if err := tx.QueryRow(`SELECT share_global_assets, COALESCE(isolate_assets, false) FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shareGlobal, &isolateAssets); err == nil {
+		if !shareGlobal && (isolateAssets || envIsolateTaskAssets()) {
+			taskScopeID = taskID
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, err
+	}
 	mapping := make(map[int64]int64, len(rows))
 	warnings := []string{}
 	for _, row := range rows {
@@ -443,12 +452,17 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		if !ok || oldID <= 0 {
 			return nil, nil, errors.New("archived asset has invalid id")
 		}
+		targetScope := taskScopeID
+		if origScope, hasScope := jsonInt64(row["scope_task_id"]); hasScope && origScope == 0 {
+			targetScope = 0
+		}
+		row["scope_task_id"] = targetScope
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
 			row["company_id"] = nil
 			row["company_source"] = "explicit"
 			warnings = append(warnings, fmt.Sprintf("资产 %d 的企业 %d 已删除，已恢复为未归属", oldID, companyID))
 		}
-		if existing, found, err := findArchiveAssetNaturalID(tx, row); err != nil {
+		if existing, found, err := findArchiveAssetNaturalID(tx, row, targetScope); err != nil {
 			return nil, nil, err
 		} else if found {
 			mapping[oldID] = existing
@@ -473,7 +487,7 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		}
 		inserted, _ := res.RowsAffected()
 		if inserted == 0 {
-			existing, found, findErr := findArchiveAssetNaturalID(tx, row)
+			existing, found, findErr := findArchiveAssetNaturalID(tx, row, targetScope)
 			if findErr != nil || !found {
 				return nil, nil, errors.Join(findErr, fmt.Errorf("could not restore asset %d", oldID))
 			}
@@ -504,7 +518,7 @@ func mergeJSONTaskID(value any, taskID int64) []int64 {
 	return out
 }
 
-func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, error) {
+func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any, scopeTaskID int64) (int64, bool, error) {
 	typeName, _ := row["type"].(string)
 	stringValue := func(key string) string {
 		value, _ := row[key].(string)
@@ -514,26 +528,26 @@ func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, err
 	var args []any
 	switch typeName {
 	case "root_domain":
-		query, args = `SELECT id FROM assets WHERE type='root_domain' AND domain=$1`, []any{stringValue("domain")}
+		query, args = `SELECT id FROM assets WHERE type='root_domain' AND scope_task_id=$1 AND domain=$2`, []any{scopeTaskID, stringValue("domain")}
 	case "ip":
-		query, args = `SELECT id FROM assets WHERE type='ip' AND ip=$1`, []any{stringValue("ip")}
+		query, args = `SELECT id FROM assets WHERE type='ip' AND scope_task_id=$1 AND ip=$2`, []any{scopeTaskID, stringValue("ip")}
 	case "subdomain":
-		query, args = `SELECT id FROM assets WHERE type='subdomain' AND domain=$1 AND COALESCE(record_type,'')=$2`, []any{stringValue("domain"), stringValue("record_type")}
+		query, args = `SELECT id FROM assets WHERE type='subdomain' AND scope_task_id=$1 AND domain=$2 AND COALESCE(record_type,'')=$3`, []any{scopeTaskID, stringValue("domain"), stringValue("record_type")}
 	case "app":
 		if bundle := stringValue("bundle_id"); bundle != "" {
-			query, args = `SELECT id FROM assets WHERE type='app' AND bundle_id=$1`, []any{bundle}
+			query, args = `SELECT id FROM assets WHERE type='app' AND scope_task_id=$1 AND bundle_id=$2`, []any{scopeTaskID, bundle}
 		} else {
-			query, args = `SELECT id FROM assets WHERE type='app' AND bundle_id IS NULL AND app_name=$1`, []any{stringValue("app_name")}
+			query, args = `SELECT id FROM assets WHERE type='app' AND scope_task_id=$1 AND bundle_id IS NULL AND app_name=$2`, []any{scopeTaskID, stringValue("app_name")}
 		}
 	case "service":
 		if stringValue("service_type") == "http" {
-			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='http' AND url=$1`, []any{stringValue("url")}
+			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='http' AND scope_task_id=$1 AND url=$2`, []any{scopeTaskID, stringValue("url")}
 		} else {
 			port, _ := jsonInt64(row["port"])
-			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='other' AND COALESCE(domain,'')=$1 AND COALESCE(ip,'')=$2 AND port=$3 AND service_name=$4`, []any{stringValue("domain"), stringValue("ip"), port, stringValue("service_name")}
+			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='other' AND scope_task_id=$1 AND COALESCE(domain,'')=$2 AND COALESCE(ip,'')=$3 AND port=$4 AND service_name=$5`, []any{scopeTaskID, stringValue("domain"), stringValue("ip"), port, stringValue("service_name")}
 		}
 	case "endpoint":
-		query, args = `SELECT id FROM assets WHERE type='endpoint' AND url=$1 AND method=$2`, []any{stringValue("url"), stringValue("method")}
+		query, args = `SELECT id FROM assets WHERE type='endpoint' AND scope_task_id=$1 AND url=$2 AND method=$3`, []any{scopeTaskID, stringValue("url"), stringValue("method")}
 	default:
 		return 0, false, fmt.Errorf("unsupported archived asset type %q", typeName)
 	}

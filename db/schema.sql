@@ -48,6 +48,12 @@ CREATE TABLE IF NOT EXISTS assets (
     -- rebuild can never erase a historical manual association.
     company_source  TEXT NOT NULL DEFAULT 'explicit'
                     CHECK (company_source IN ('explicit','scope')),
+    -- scope_task_id partitions natural-key deduplication:
+    --   0        = global shared asset pool (default enterprise tasks & imports)
+    --   <taskID> = task-private partition (tasks with isolate_assets=true or
+    --              ARTEX_ISOLATE_TASK_ASSETS=1), preventing cross-task port or
+    --              technology contamination when ephemeral ranges reuse IPs/URLs.
+    scope_task_id   BIGINT NOT NULL DEFAULT 0,
     task_ids        BIGINT[] NOT NULL DEFAULT '{}',
     domain          TEXT,
     root_domain     TEXT,
@@ -80,15 +86,6 @@ CREATE TABLE IF NOT EXISTS assets (
     last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_root_domain  ON assets(domain) WHERE type = 'root_domain';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_ip           ON assets(ip)     WHERE type = 'ip';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_subdomain    ON assets(domain, COALESCE(record_type,'')) WHERE type = 'subdomain';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_bundle   ON assets(bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_name     ON assets(app_name)  WHERE type = 'app' AND bundle_id IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_http ON assets(url) WHERE type = 'service' AND service_type = 'http';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_other
-    ON assets(COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_endpoint     ON assets(url, method) WHERE type = 'endpoint';
 CREATE INDEX IF NOT EXISTS idx_av2_company      ON assets(company_id)       WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_company_type ON assets(company_id, type) WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_task_ids     ON assets USING GIN(task_ids);
@@ -108,6 +105,39 @@ ALTER TABLE assets ALTER COLUMN company_source SET NOT NULL;
 ALTER TABLE assets DROP CONSTRAINT IF EXISTS assets_company_source_check;
 ALTER TABLE assets ADD CONSTRAINT assets_company_source_check
     CHECK (company_source IN ('explicit','scope'));
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS scope_task_id BIGINT;
+UPDATE assets SET scope_task_id = 0 WHERE scope_task_id IS NULL;
+ALTER TABLE assets ALTER COLUMN scope_task_id SET DEFAULT 0;
+ALTER TABLE assets ALTER COLUMN scope_task_id SET NOT NULL;
+DO $$
+DECLARE
+    idx TEXT;
+    def TEXT;
+BEGIN
+    FOREACH idx IN ARRAY ARRAY[
+        'uq_av2_root_domain','uq_av2_ip','uq_av2_subdomain',
+        'uq_av2_app_bundle','uq_av2_app_name','uq_av2_service_http',
+        'uq_av2_service_other','uq_av2_endpoint'
+    ] LOOP
+        SELECT pg_get_indexdef(c.oid) INTO def
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relkind = 'i' AND c.relname = idx;
+        IF def IS NOT NULL AND position('scope_task_id' in def) = 0 THEN
+            EXECUTE format('DROP INDEX IF EXISTS %I', idx);
+        END IF;
+    END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_root_domain  ON assets(scope_task_id, domain) WHERE type = 'root_domain';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_ip           ON assets(scope_task_id, ip)     WHERE type = 'ip';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_subdomain    ON assets(scope_task_id, domain, COALESCE(record_type,'')) WHERE type = 'subdomain';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_bundle   ON assets(scope_task_id, bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_name     ON assets(scope_task_id, app_name)  WHERE type = 'app' AND bundle_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_http ON assets(scope_task_id, url) WHERE type = 'service' AND service_type = 'http';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_other
+    ON assets(scope_task_id, COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_endpoint     ON assets(scope_task_id, url, method) WHERE type = 'endpoint';
+CREATE INDEX IF NOT EXISTS idx_av2_scope_task         ON assets(scope_task_id) WHERE scope_task_id <> 0;
 DROP TRIGGER IF EXISTS trg_av2_upd ON assets;
 CREATE TRIGGER trg_av2_upd BEFORE UPDATE ON assets
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -556,6 +586,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
 -- Global asset reuse is opt-in, including for pre-existing tasks.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_global_assets BOOLEAN NOT NULL DEFAULT false;
+-- Task-private asset dedup partition (opt-in per task or via ARTEX_ISOLATE_TASK_ASSETS=1).
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS isolate_assets BOOLEAN NOT NULL DEFAULT false;
 -- 任务级 Worker 运行数量;0=用全局默认(settings.workers)。补旧库。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker_count INTEGER NOT NULL DEFAULT 0;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
