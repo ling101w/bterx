@@ -91,6 +91,7 @@ type ToolSet struct {
 	// L0 Playbook storage roots (wired by Planner for update_playbook).
 	playbookWorkDir string
 	playbookTaskDir string
+	workpadRunDir   string
 	// Per-intent bounded 1-level sub-worker delegation (wired by Worker).
 	subtaskRunner SubtaskRunner
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
@@ -297,6 +298,9 @@ func obj(props map[string]any, required ...string) map[string]any {
 	return m
 }
 func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+func arrOf(items map[string]any) map[string]any {
+	return map[string]any{"type": "array", "items": items}
+}
 func intp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
@@ -485,6 +489,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			runningCompact[i]["facts_written"] = tm.FactsWritten
 			if len(tm.Alerts) > 0 {
 				runningCompact[i]["alerts"] = tm.Alerts
+			}
+		}
+		if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
+			if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {
+				runningCompact[i]["workpad_ready"] = true
+				runningCompact[i]["workpad_digest"] = WorkpadDigest(wp)
+				if wp.RelayCount > 0 {
+					runningCompact[i]["workpad_relay"] = wp.RelayCount
+				}
+			} else {
+				runningCompact[i]["workpad_ready"] = false
 			}
 		}
 	}
@@ -2078,6 +2093,12 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 			if err := t.steerWork(id, msg); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			workpadSuffix := ""
+			if wp, wpErr := RecordWorkpadSteer(t.playbookTaskDir, id, msg); wpErr == nil {
+				if dig := WorkpadDigest(wp); dig != "" {
+					workpadSuffix = " | 当前局部黑板：" + dig
+				}
+			}
 			if a.AlsoAssetNote {
 				aids := dedupInt64(pidList(a.AssetIDs))
 				if len(aids) == 0 {
@@ -2091,11 +2112,11 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 						"confidence": "observed",
 					}, 6, db.StateFactConfirmed, "planner", aids); noteErr == nil {
 						t.writes.Facts++
-						return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效），并同步登记资产共享备注 #%d", id, noteID)), nil
+						return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效并已写入 WORKPAD 防换班丢失），并同步登记资产共享备注 #%d%s", id, noteID, workpadSuffix)), nil
 					}
 				}
 			}
-			return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效）", id)), nil
+			return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效并已写入 WORKPAD 防换班丢失）%s", id, workpadSuffix)), nil
 		})
 }
 
@@ -2398,7 +2419,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),

@@ -217,7 +217,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "probe_alert":
-			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 请先 get_worker_trace 核查，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -493,7 +493,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
 	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
 	if len(triggers) == 0 {
-		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先看 chain_view 与 running_intents 中的探针告警（alerts），必要时 get_worker_trace 后 steer_work / kill_work 止损或换模型重派；再判定目标、决定是否补方向："
+		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先看 chain_view 与 running_intents 中的探针告警（alerts）及 workpad_digest：短跑/早期（workpad_ready=false）看 get_worker_trace，长跑（workpad_ready=true）先看 get_worker_workpad，必要时 steer_work / kill_work 止损或换模型重派；再判定目标、决定是否补方向："
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。优先补有效方向；若确因缺前提/无合理方向无法推进，调 planner_decision 如实说明，不硬凑废活。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {

@@ -567,6 +567,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerCommanderTools()
 	s.seedPlannerEvolutionTools()
 	s.seedWorkerSubtaskTool()
+	s.seedWorkpadAndSubtaskV2Tools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -643,6 +644,33 @@ func (s *Server) seedWorkerSubtaskTool() {
 	_ = s.m.pg.AddAgentToToolBinding("worker", []string{agent.SubtaskToolName})
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != agent.SubtaskToolName {
+			continue
+		}
+		schema, _ := json.Marshal(seed.Schema)
+		_, _ = s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`,
+			seed.Key, seed.Desc, schema)
+	}
+}
+
+// seedWorkpadAndSubtaskV2Tools binds update_workpad (worker) and
+// get_worker_workpad (planner, mainagent) on existing databases and refreshes
+// delegate_subtask schema/description with parallel batch support.
+func (s *Server) seedWorkpadAndSubtaskV2Tools() {
+	const flag = "worker_workpad_subtask_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	_ = s.m.pg.AddAgentToToolBinding("worker", []string{agent.WorkpadUpdateToolName, agent.SubtaskToolName})
+	_ = s.m.pg.AddAgentToToolBinding("planner", []string{agent.WorkpadGetToolName})
+	_ = s.m.pg.AddAgentToToolBinding("mainagent", []string{agent.WorkpadGetToolName})
+	refreshKeys := map[string]bool{
+		agent.WorkpadUpdateToolName: true,
+		agent.WorkpadGetToolName:    true,
+		agent.SubtaskToolName:       true,
+	}
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if !refreshKeys[seed.Key] {
 			continue
 		}
 		schema, _ := json.Marshal(seed.Schema)

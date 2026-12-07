@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -22,7 +23,8 @@ import (
 
 const (
 	SubtaskToolName              = "delegate_subtask"
-	subtaskMaxCallsPerIntent     = 3
+	subtaskMaxCallsPerIntent     = 6 // per worker lease; resets naturally on lease renewal
+	subtaskMaxParallelBatch      = 3 // max concurrent 1-level sub-workers in a single batch call
 	subtaskMinTimeoutSeconds     = 60
 	subtaskDefaultTimeoutSeconds = 180
 	subtaskMaxTimeoutSeconds     = 300
@@ -142,26 +144,96 @@ func finalizeSubtaskOutput(runDir string, callNum int, role, raw string) (summar
 }
 
 func (t *ToolSet) delegateSubtask() actool.CoreTool {
+	singleItem := obj(map[string]any{
+		"role":            str("副手角色名（如 js_auditor / dir_fuzzer / recon_scout / log_parser / code_auditor / probe_chatter）"),
+		"task":            str("清晰、自包含的子任务说明：要处理哪些文件/目标、具体要回答什么问题、期望返回什么格式的证据"),
+		"read_only":       map[string]any{"type": "boolean", "description": "可选：true 时仅开放只读工具（禁用 Write/Edit），适合纯代码审计/日志分析"},
+		"timeout_seconds": intp("可选：子任务超时秒数（60~300，默认 180），同时受主意图剩余时间夹逼"),
+	}, "role", "task")
 	return t.writeExpTool(SubtaskToolName,
-		"同步委派一个 1 层短命副手（独立上下文、最多 12 轮、60~300 秒、每意图最多调用 3 次）处理会撑爆主上下文的专项脏活，例如：反编译/检索大型 JS bundle、分析长日志、解析协议/提取签名算法、批量只读探活。副手共享本意图工作目录与全部安全拦截规则，不修改探索图、不能套娃再开副手，完成后返回精炼结论给你复核落库。",
+		"委派 1 层短命副手（独立上下文、便宜快模型、最多 12 轮、60~300 秒、每轮租约限 6 次）处理高上下文消耗的专项脏活，例如：大体积目录/网段探测、检索大型 JS/源码、分析长日志、多目标首轮快速指纹汇总或批量对话试探。支持单条调用（传 role+task），也支持传 tasks 数组（1~3 项）在同一轮**并行**派发多个不同角色的副手并汇总返回。副手共享本意图工作目录与全部安全拦截规则，不修改全局探索图、严禁嵌套再开副手。",
 		obj(map[string]any{
-			"role":            str("副手角色名（如 js_auditor / recon_scout / log_parser / code_auditor / poc_helper）"),
-			"task":            str("清晰、自包含的子任务说明：要处理哪些文件/目标、具体要回答什么问题、期望返回什么格式的证据"),
-			"read_only":       map[string]any{"type": "boolean", "description": "可选：true 时仅开放只读工具（禁用 Write/Edit），适合纯代码审计/日志分析"},
-			"timeout_seconds": intp("可选：子任务超时秒数（60~300，默认 180），同时受主意图剩余时间夹逼"),
-		}, "role", "task"),
+			"role":            str("单条调用：副手角色名（如 js_auditor / recon_scout / log_parser / code_auditor）"),
+			"task":            str("单条调用：清晰、自包含的子任务说明"),
+			"read_only":       map[string]any{"type": "boolean", "description": "可选：true 时仅开放只读工具（禁用 Write/Edit）"},
+			"timeout_seconds": intp("可选：子任务超时秒数（60~300，默认 180）"),
+			"tasks":           arrOf(singleItem),
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.subtaskRunner == nil {
 				return actool.Errorf("当前运行模式未启用 delegate_subtask 副手能力"), nil
 			}
-			var req SubtaskRequest
-			if err := json.Unmarshal(in, &req); err != nil {
+			var payload struct {
+				SubtaskRequest
+				Tasks []SubtaskRequest `json:"tasks"`
+			}
+			if err := json.Unmarshal(in, &payload); err != nil {
 				return actool.Errorf(fmt.Sprintf("delegate_subtask 参数解析失败: %v", err)), nil
 			}
+			// Parallel batch mode when tasks[] is provided.
+			if len(payload.Tasks) > 0 {
+				if len(payload.Tasks) > subtaskMaxParallelBatch {
+					return actool.Errorf(fmt.Sprintf("单次并行 tasks 最多 %d 项（收到 %d 项），请精简后分批派发", subtaskMaxParallelBatch, len(payload.Tasks))), nil
+				}
+				batch := make([]SubtaskRequest, len(payload.Tasks))
+				for i, item := range payload.Tasks {
+					item.Role = normalizeSubtaskRole(item.Role)
+					item.Task = strings.TrimSpace(item.Task)
+					if item.Task == "" {
+						return actool.Errorf(fmt.Sprintf("tasks[%d].task 不能为空：请给出具体、自包含的子任务说明", i)), nil
+					}
+					batch[i] = item
+				}
+				results := make([]any, len(batch))
+				var okCount atomic.Int32
+				var wg sync.WaitGroup
+				for i, item := range batch {
+					wg.Add(1)
+					go func(idx int, req SubtaskRequest) {
+						defer wg.Done()
+						out, err := t.subtaskRunner(ctx, req)
+						if err != nil {
+							results[idx] = map[string]any{
+								"index": idx,
+								"ok":    false,
+								"role":  req.Role,
+								"error": err.Error(),
+							}
+							return
+						}
+						var parsed map[string]any
+						if json.Unmarshal([]byte(out), &parsed) == nil {
+							parsed["index"] = idx
+							if okVal, _ := parsed["ok"].(bool); okVal {
+								okCount.Add(1)
+							}
+							results[idx] = parsed
+							return
+						}
+						okCount.Add(1)
+						results[idx] = map[string]any{
+							"index":   idx,
+							"ok":      true,
+							"role":    req.Role,
+							"summary": out,
+						}
+					}(i, item)
+				}
+				wg.Wait()
+				b, _ := json.Marshal(map[string]any{
+					"ok":         int(okCount.Load()) > 0,
+					"batch_size": len(batch),
+					"succeeded":  int(okCount.Load()),
+					"results":    results,
+				})
+				return actool.Text(string(b)), nil
+			}
+			// Backward-compatible single subtask mode.
+			req := payload.SubtaskRequest
 			req.Role = normalizeSubtaskRole(req.Role)
 			req.Task = strings.TrimSpace(req.Task)
 			if req.Task == "" {
-				return actool.Errorf("task 不能为空：请给出具体、自包含的子任务说明"), nil
+				return actool.Errorf("task 不能为空：请给出具体、自包含的子任务说明（或传 tasks 数组并行派发）"), nil
 			}
 			out, err := t.subtaskRunner(ctx, req)
 			if err != nil {

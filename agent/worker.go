@@ -89,6 +89,24 @@ func WorkerSessionID(explorationID, intentID int64) string {
 	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
 }
 
+// WorkerRelaySessionID returns the transcript key for relay segment r of an
+// intent (r<=0 returns the base WorkerSessionID; r>0 creates a fresh segment
+// for WORKPAD-backed context relays so long runs avoid chat-history rot).
+func WorkerRelaySessionID(explorationID, intentID int64, relay int) string {
+	if relay <= 0 {
+		return WorkerSessionID(explorationID, intentID)
+	}
+	return fmt.Sprintf("exp%d-worker-i%d-r%d", explorationID, intentID, relay)
+}
+
+func workerSessionHasTranscript(tx *transcript.Store, sessionID string) bool {
+	if tx == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	info, err := os.Stat(tx.MainPath(sessionID))
+	return err == nil && info.Size() > 0
+}
+
 const workerChatMarkerPrefix = "<!-- ARTEX_WORKER_CHAT:"
 
 func workerChatMarker(requestID string) string {
@@ -145,7 +163,7 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
+const settleWrapUpPrompt = "本轮租约预算即将用尽，停止执行新命令。请依次：(1) 把已识别但尚未写回的成果逐条落库——新资产用 insert_assets、探索结论/事实用 record_fact、确认发现用 report_finding；(2) 若本意图尚未彻底解决且后续可能自动续跑，务必调用一次 update_workpad，把当前阶段（stage）、局部假设图（upsert_nodes）、工作目录关键脚本（artifacts）、已证伪死路（dead_ends）与下一棒起手动作（next_actions）写入 WORKPAD.json，便于下一轮清爽换班无缝衔接；(3) **最后单独用一句话纯文本**总结本轮进展与关键结论。"
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -265,10 +283,11 @@ func artifactSpec(dir string) string {
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。" +
-		"\n**专项副手（delegate_subtask，强烈建议优先使用）**：遇到以下高上下文消耗或重检索脏活时，**优先调用 `delegate_subtask`** 同步委派 1 层短命副手（独立上下文、便宜快模型、同目录、≤5 分钟、每意图限 3 次），拿回精炼证据后再由你复核落库，避免撑爆主上下文或打断主线手感：" +
+		"\n**专项副手（delegate_subtask，强烈建议优先使用）**：遇到以下高上下文消耗或重检索脏活时，**优先调用 `delegate_subtask`** 委派 1 层短命副手（独立上下文、便宜快模型、同目录、≤5 分钟、每轮租约限 6 次，支持用 `tasks` 数组同轮**并行派发最多 3 个**不同角色副手），拿回精炼证据后再由你复核落库，避免撑爆主上下文或打断主线手感：" +
 		"\n  1. 大体积目录/路径字典探测、网段主机/端口存活批量扫描、多目标首轮快速指纹汇总；" +
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
+		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -411,6 +430,18 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	tsx.SetWorkpadRunDir(runDir)
+	workpad, _ := LoadWorkpad(runDir)
+	relaySeg := workpad.RelayCount
+	freshRelay := false
+	if message == "" && WorkpadIsSubstantive(workpad) && workerSessionHasTranscript(w.tx, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
+		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
+			relaySeg = nextRelay
+			workpad.RelayCount = nextRelay
+			freshRelay = true
+		}
+	}
+	sessionID := WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)
 	proxyAddr := w.proxyAddr
 	if w.proxyAddrFn != nil {
 		proxyAddr = w.proxyAddrFn()
@@ -530,9 +561,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
-	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
+	if w.tx != nil { // persist raw LLM conversation; one segment per relay
 		opts.Transcript = w.tx
-		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
+		opts.SessionID = sessionID
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
@@ -550,25 +581,38 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	noaSession := sessionID
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
-	// Resume prior conversation if this intent was paused/blocked/exhausted and is
-	// being re-run. The transcript ID is deterministic per intent, so if a prior
-	// session exists the worker continues from where it left off instead of
-	// restarting from scratch.
+	// Fresh-context relay vs legacy resume:
+	// - When a substantive WORKPAD.json exists from a prior lease/segment and
+	//   this is an automated continuation (message == ""), start cleanly on the
+	//   new relay segment with WORKPAD.json injected — zero chat-history rot.
+	// - Otherwise fall back to resuming the active segment transcript.
 	alreadyRecorded := false
-	if w.tx != nil {
-		_ = s.Resume(opts.SessionID)
-		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
-		if len(s.Messages()) > 0 && message == "" {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-			input = workerResumePrompt(intent)
-		} else if len(s.Messages()) > 0 {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	if freshRelay {
+		input += RenderWorkpadBlock(workpad)
+		emitWrap(db.Activity{
+			Kind:    "text",
+			Summary: fmt.Sprintf("[Workpad] 清爽换班接力 (r%d)：已加载局部战术黑板（%s）", relaySeg, WorkpadDigest(workpad)),
+			Detail:  WorkpadDigest(workpad),
+		})
+	} else {
+		if w.tx != nil {
+			_ = s.Resume(opts.SessionID)
+			alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
+			if len(s.Messages()) > 0 && message == "" {
+				seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+				input = workerResumePrompt(intent)
+			} else if len(s.Messages()) > 0 {
+				seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+			}
+		}
+		if len(s.Messages()) == 0 && (WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0) {
+			input += RenderWorkpadBlock(workpad)
 		}
 	}
 	if message != "" {
