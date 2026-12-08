@@ -2462,6 +2462,24 @@ func (t *Task) NotifyProbeAlert(intentID int64, alerts []string, detail string) 
 	t.Notify()
 }
 
+// NotifyFactFanout wakes the Planner once when an active worker lands its first
+// fact while other worker slots are sitting idle with an empty frontier, so the
+// Planner can fan out orthogonal branches immediately instead of waiting for the
+// periodic heartbeat.
+func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
+	if intentID <= 0 || idleSlots <= 0 {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:     "fact_fanout",
+		IntentID: intentID,
+		Detail:   fmt.Sprintf("当前有 %d 个空闲 Worker 槽位且排队队列为空", idleSlots),
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

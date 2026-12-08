@@ -94,9 +94,14 @@ func IsTerminal(status string) bool {
 // CreateTask creates an exploration + task in one transaction and returns the task.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时); deadline_at is
 // stamped later at first real run (see engine), not here.
-// MinPlanHeartbeatSeconds 是 planner 心跳间隔的下限 = 默认 = 10min。
-// 低于它(含缺省 0 / 负值 / 误配的小值)一律抬到 10min，防止把 planner 打爆。
-const MinPlanHeartbeatSeconds = 600
+// DefaultPlanHeartbeatSeconds is the default planner heartbeat interval when
+// omitted or <= 0 (10 minutes).
+const DefaultPlanHeartbeatSeconds = 600
+
+// MinPlanHeartbeatSeconds is the lower bound for an explicitly configured
+// planner heartbeat interval (1 minute), preventing tight polling loops while
+// allowing faster cadence (e.g. 60–180s) for benchmark or short-deadline tasks.
+const MinPlanHeartbeatSeconds = 60
 
 // MaxTaskSourceCount bounds the amount of live inherited context one task can
 // pull into every planner/main-agent prompt. Inheritance is intentionally direct
@@ -141,6 +146,9 @@ func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 }
 
 func normalizeHeartbeat(sec int) int {
+	if sec <= 0 {
+		return DefaultPlanHeartbeatSeconds
+	}
 	if sec < MinPlanHeartbeatSeconds {
 		return MinPlanHeartbeatSeconds
 	}

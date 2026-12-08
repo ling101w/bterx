@@ -973,11 +973,24 @@ func workerCountForTask(t *Task, global int) int {
 	return global
 }
 
-// plannerHeartbeatInterval 解析任务的 planner 心跳间隔。db.CreateTask 已归一
-// (低于 600 一律抬到 600);这里再兜一次底,防内存态异常值。
+// WorkerSlotCount returns the active worker concurrency provisioned for taskID
+// (0 if the task has not been started by the engine yet).
+func (e *Engine) WorkerSlotCount(taskID string) int {
+	if v, ok := e.slotPlans.Load(taskID); ok {
+		if plan, ok := v.(map[string]int64); ok {
+			return len(plan)
+		}
+	}
+	return 0
+}
+
+// plannerHeartbeatInterval 解析任务的 planner 心跳间隔：未设(<=0)走默认 600s(10min)，
+// 显式指定但低于 60s 时抬到 MinPlanHeartbeatSeconds(60s)。
 func plannerHeartbeatInterval(t *Task) time.Duration {
 	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=600(10min)
+	if sec <= 0 {
+		sec = db.DefaultPlanHeartbeatSeconds
+	} else if sec < db.MinPlanHeartbeatSeconds {
 		sec = db.MinPlanHeartbeatSeconds
 	}
 	return time.Duration(sec) * time.Second
@@ -1245,9 +1258,22 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
+	factFanoutNotified := false
 	emit := func(r db.Activity) {
 		if alerts, detail := tm.observe(r); len(alerts) > 0 {
 			t.NotifyProbeAlert(intent.ID, alerts, detail)
+		}
+		if !factFanoutNotified && r.Kind == "tool_result" && !r.IsError && r.Tool == "record_fact" && t.Store != nil {
+			totalSlots := e.WorkerSlotCount(t.ID)
+			if totalSlots >= 2 {
+				running := len(e.RunningIntentTelemetryForPlanner(t.ID))
+				if openCount, err := t.Store.CountOpenIntents(); err == nil {
+					if idle := totalSlots - running - openCount; idle > 0 {
+						factFanoutNotified = true
+						t.NotifyFactFanout(intent.ID, idle)
+					}
+				}
+			}
 		}
 		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))

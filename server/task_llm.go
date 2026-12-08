@@ -616,6 +616,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetRunningTelemetry(func() []agent.IntentTelemetryInfo {
 		return s.engine.RunningIntentTelemetryForPlanner(taskID)
 	})
+	pl.SetWorkerCapacity(func() int {
+		if n := s.engine.WorkerSlotCount(taskID); n > 0 {
+			return n
+		}
+		return workerCountForTask(t, s.m.Workers())
+	})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetProxyProvider(s.m.ProxyAddr)
 	pl.SetWebSearch(s.webSearchFor("planner"))

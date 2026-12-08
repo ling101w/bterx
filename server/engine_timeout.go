@@ -147,7 +147,9 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 }
 
 // deadlineCoordinator waits until the task's absolute deadline, then runs the settle
-// sequence. Absolute wall-clock: it keeps counting through pauses.
+// sequence. While a task is explicitly paused, settlement is deferred so parked tasks
+// neither burn background LLM rounds nor silently flip to timeout; if later resumed
+// after the wall-clock deadline has elapsed, settlement runs immediately.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	for {
 		select {
@@ -155,8 +157,14 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			return
 		default:
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			return // already finished (goals met / failed) — nothing to time out
+		if e.IsDeleting(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			return // already finished or deleting — nothing to time out
+		}
+		if e.IsPaused(t.ID) {
+			if sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue
 		}
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
@@ -175,15 +183,28 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			}
 			continue
 		}
-		e.settleTask(ctx, t)
-		return
+		if e.IsPaused(t.ID) {
+			continue
+		}
+		if e.settleTask(ctx, t) {
+			return
+		}
 	}
 }
 
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
-func (e *Engine) settleTask(ctx context.Context, t *Task) {
+// Returns true when settlement finished (or was already claimed), and false when
+// deferred because the task was paused before final settlement so the coordinator
+// loop can keep waiting in case the task is later resumed.
+func (e *Engine) settleTask(ctx context.Context, t *Task) bool {
+	if e.IsPaused(t.ID) {
+		return false
+	}
+	if e.IsDeleting(t.ID) {
+		return true
+	}
 	if !e.markSettling(t.ID) {
-		return
+		return true
 	}
 	log.Printf("[deadline] task %s 到达超时上限,进入收尾时序", t.ID)
 
@@ -198,14 +219,27 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 			break
 		}
 		if sleepCtx(ctx, 500*time.Millisecond) {
-			return // 引擎整体关停
+			return true // 引擎整体关停
 		}
+	}
+
+	if e.IsPaused(t.ID) {
+		e.settling.Delete(t.ID)
+		log.Printf("[deadline] task %s 在收尾前已暂停,取消本次超时落态", t.ID)
+		return false
+	}
+	if e.IsDeleting(t.ID) {
+		return true
 	}
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
 	met := e.runFinalPlannerRound(ctx, t)
+	if e.IsPaused(t.ID) {
+		e.settling.Delete(t.ID)
+		return false
+	}
 	if !e.beginTaskOperation(t.ID) {
-		return
+		return true
 	}
 	defer e.decInflight(t.ID)
 
@@ -224,13 +258,14 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}
+	return true
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
 // LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
-	if e.IsDeleting(t.ID) {
+	if e.IsDeleting(t.ID) || e.IsPaused(t.ID) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
@@ -241,7 +276,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return false
 		}
-		if e.IsDeleting(t.ID) {
+		if e.IsDeleting(t.ID) || e.IsPaused(t.ID) {
 			return false
 		}
 		planner, _ = e.snapshotFor(t)

@@ -34,6 +34,7 @@ type Planner struct {
 	listProfiles      func() []PlannerLLMProfile             // secret-free model profiles for active model tiering
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
+	workerCapacity    func() int                             // total worker slots provisioned for this task
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
@@ -143,6 +144,10 @@ func (p *Planner) SetProfileValidator(fn func(profileID int64) (string, bool)) {
 // graph_overview surfaces live stall/error/loop alerts on running intents.
 func (p *Planner) SetRunningTelemetry(fn func() []IntentTelemetryInfo) { p.runningTelemetry = fn }
 
+// SetWorkerCapacity wires a callback reporting the task's provisioned worker
+// slot count so graph_overview exposes worker_slots {total, busy, idle}.
+func (p *Planner) SetWorkerCapacity(fn func() int) { p.workerCapacity = fn }
+
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
 func renderPlannerTodos(items []actool.Todo) string {
@@ -218,6 +223,11 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "probe_alert":
 			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+		case "fact_fanout":
+			b.WriteString(fmt.Sprintf("\n- 【早期并发拆活】意图 #%d（%s）刚产出新事实，且%s。请先看 recent_facts 与 worker_slots：若存在与在跑意图机理正交的未覆盖方向（其他主机/端口/独立入口/不同测试面），请趁本轮立即 add_intent 补派并行分支填满空闲 Worker（严禁重复已在跑方向；确无独立新方向则无需硬凑）。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
+				b.WriteString(fmt.Sprintf("新事实 id：%s。", fids))
+			}
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -395,6 +405,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.listProfiles = p.listProfiles
 	tsx.validateProfile = p.validateProfile
 	tsx.runningTelemetry = p.runningTelemetry
+	tsx.workerCapacity = p.workerCapacity
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

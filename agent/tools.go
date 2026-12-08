@@ -88,6 +88,7 @@ type ToolSet struct {
 	listProfiles     func() []PlannerLLMProfile
 	validateProfile  func(profileID int64) (model string, ok bool)
 	runningTelemetry func() []IntentTelemetryInfo
+	workerCapacity   func() int
 	// L0 Playbook storage roots (wired by Planner for update_playbook).
 	playbookWorkDir string
 	playbookTaskDir string
@@ -522,10 +523,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		out["done_intents_total"] = dt
 	}
 	// frontier_open：开放意图真实总数（open_intents 只是其中优先级最高的前 N 条截断视图）。
+	frontierOpen := len(fr)
 	if fo, err := t.ts.CountOpenIntents(); err == nil {
-		out["frontier_open"] = fo
-	} else {
-		out["frontier_open"] = len(fr)
+		frontierOpen = fo
+	}
+	out["frontier_open"] = frontierOpen
+	// worker_slots：让规划者直观感知本任务的并发槽位与空闲度（避免多 Worker 任务长期只跑 1 条意图）。
+	if t.workerCapacity != nil {
+		if total := t.workerCapacity(); total > 0 {
+			busy := len(running)
+			idle := total - busy - frontierOpen
+			if idle < 0 {
+				idle = 0
+			}
+			out["worker_slots"] = map[string]any{
+				"total": total,
+				"busy":  busy,
+				"idle":  idle,
+			}
+		}
 	}
 	// findings (confirmed vulns) and facts (worker exploration results) are
 	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
