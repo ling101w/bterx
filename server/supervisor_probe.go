@@ -23,7 +23,35 @@ const (
 	probeRepeatedToolCallLimit  = 5                // exact full-payload SHA-256 repeat threshold
 	probeMinWakeAgeForErrors    = 90 * time.Second // ignore early startup command-typo bursts
 	probeAlertWakeCooldown      = 3 * time.Minute
+	escalationStage1Window      = 10 * time.Minute // 10m with 0 facts & 0 findings -> nudge/pivot
+	escalationStage2Window      = 15 * time.Minute // 15m with 0 findings -> add orthogonal w2 or escalate
+	escalationStage3Window      = 20 * time.Minute // 20m unpinned with 0 findings -> escalate to flagship model
 )
+
+const (
+	EscalationStage1Nudge      = "stage1_nudge_or_pivot"
+	EscalationStage2Orthogonal = "stage2_add_orthogonal_or_escalate"
+	EscalationStage3Flagship   = "stage3_escalate_flagship"
+)
+
+// escalationStageFor computes the deterministic Sapper-style escalation ladder
+// stage for a running intent from its wall-clock age, graph progress, and
+// whether it is already pinned to an explicit strong profile.
+func escalationStageFor(runDur time.Duration, facts, findings int, pinnedProfileID int64) string {
+	if findings > 0 {
+		return ""
+	}
+	if runDur >= escalationStage3Window && pinnedProfileID == 0 {
+		return EscalationStage3Flagship
+	}
+	if runDur >= escalationStage2Window {
+		return EscalationStage2Orthogonal
+	}
+	if runDur >= escalationStage1Window && facts == 0 {
+		return EscalationStage1Nudge
+	}
+	return ""
+}
 
 // intentTelemetry tracks zero-cost in-memory runtime health metrics for one
 // running worker intent so the Task Commander (Planner) and Supervisor board
@@ -46,6 +74,7 @@ type intentTelemetry struct {
 	findingsWritten   int
 	watchdogNudged    bool
 	watchdogNudgedAt  time.Time
+	escalatedStage    string
 }
 
 // IntentTelemetrySnapshot is a lock-free point-in-time view exposed on the
@@ -64,6 +93,7 @@ type IntentTelemetrySnapshot struct {
 	FactsWritten      int      `json:"facts_written"`
 	FindingsWritten   int      `json:"findings_written"`
 	Alerts            []string `json:"alerts,omitempty"`
+	EscalationStage   string   `json:"escalation_stage,omitempty"`
 }
 
 // intentPinnedProfileID extracts an optional Commander/Supervisor-assigned model
@@ -236,6 +266,7 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 		FactsWritten:      tm.factsWritten,
 		FindingsWritten:   tm.findingsWritten,
 		Alerts:            alerts,
+		EscalationStage:   escalationStageFor(runDur, tm.factsWritten, tm.findingsWritten, tm.pinnedProfileID),
 	}
 }
 
@@ -278,6 +309,7 @@ func (e *Engine) RunningIntentTelemetryForPlanner(taskID string) []agent.IntentT
 			FactsWritten:      s.FactsWritten,
 			FindingsWritten:   s.FindingsWritten,
 			Alerts:            s.Alerts,
+			EscalationStage:   s.EscalationStage,
 		}
 	}
 	return out

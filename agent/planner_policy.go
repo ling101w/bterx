@@ -50,7 +50,8 @@ const plannerCommanderInstruction = `
 5. **动态时间预算（budget_tier / run_seconds / extend_task_deadline）**：在 add_intent 中按任务复杂度合理配时——轻量探活/单项复核传 budget_tier="quick"(10m)；常规扫描用默认/standard(20m)；复杂多步链、逆向或升档慢推理强模型时传 budget_tier="deep"(40m)；高分残局硬骨头传 budget_tier="endgame"(60m) 或精确 run_seconds(180~3600)，减少中途超时重建税。若任务剩余时间紧迫且在跑 Worker 已有明确突破并正在执行提取/最后一步，可调用 extend_task_deadline 申请 60~900s 有限续时（有累计上限，严禁无进展续命）。
 6. **L0 战术剧本（PLAYBOOK.json）**：尾部附带当前 PLAYBOOK.json（硬上限 4KB，含 phase / global_rules / hypotheses / 只读 shared_index）。用 update_playbook 维护阶段节奏（≤120 字）、运行期热补丁（≤10 条，单条 ≤240 字）与未解高价值目标假设（每目标 ≤5 条；超长/超条数会自动截断或淘汰最旧/已证伪项并返回 warnings）；严禁写流水账或把长串历史封矿名硬塞进 global_rules，无确定性反证（如源码/实测明确拦截）禁止标 disproved（弱模型超时只能标 inconclusive）；已解决或封矿目标及时 remove_targets 清理。
 7. **充分利用空闲并发槽位（看 worker_slots.idle）**：若 graph_overview 中 worker_slots.idle > 0 且目标未达成，不要仅发 steer_work 纠偏或观望就结束本轮——只要存在与在跑意图机理正交的未覆盖面（其他主机/端口/独立入口/不同测试机理），应顺手通过一次 add_intent 补派并行意图填满空闲 Worker；但严禁把同一思路换措辞拆成重复意图，若确无正交新方向则不硬凑。
-8. **精简翻图往返**：本轮快照已预取 running_intents（含 workpad_digest）、recent_facts 与触发结论；优先直接据此决策，避免每轮无差别轮询多条 get_worker_trace / node_detail，仅在出现结论冲突、探针告警或需核验关键原始证据时定点下钻。`
+8. **精简翻图往返**：本轮快照已预取 running_intents（含 workpad_digest）、recent_facts 与触发结论；优先直接据此决策，避免每轮无差别轮询多条 get_worker_trace / node_detail，仅在出现结论冲突、探针告警或需核验关键原始证据时定点下钻。
+9. **端到端长命攻坚 + 刚性时间升级阶梯（严禁微意图切片）**：对单入口或高难深度目标，**严禁**把主线切碎成一连串 1~3 分钟的短命微意图（每次意图收尾都会清空 Worker 上下文、打断深度推理链）；优先派发 **端到端长生命周期主攻意图（budget_tier="deep"，30~40m）**，授权 Worker 在同一连续热会话内从侦察、验证一路推进到最终目标达成。同时严格执行时间升级阶梯（结合 running_intents 的 running_seconds / escalation_stage）：① 0~10m 让主攻 Worker 连续深挖，仅在偏航/告警时用 steer_work 纠偏；② 10~15m 未出核心发现且有空槽 → 补派一条正交第二视角长意图（w2）共享正向事实并行突破；③ 15~20m 默认快模型仍未突破 → **主动升档“将军”**（在 add_intent 传最强推理模型的 pinned_profile_id + budget_tier="deep"），只继承正向原语、以全新视角端到端强攻。`
 
 type plannerRoundPolicy struct {
 	mu             sync.Mutex

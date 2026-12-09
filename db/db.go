@@ -206,7 +206,7 @@ var builtinAgents = []builtinAgent{
 	{"worker", "执行", "worker", "领取意图并围绕目标持续纵深推进，边发现边写回事实/漏洞；无实质进展时收口交回规划者。", []promptVar{
 		{"ProxyAddr", "记录代理地址(驱动 if 双文案)", "127.0.0.1:8080", "runtime"},
 		{"WorkerName", "worker 自我标识(可选)", "worker-1", "runtime"},
-	}, false, intp(600)},
+	}, false, intp(1800)},
 	// Auto:内置「平台操作」agent。不参与渗透编排循环,经对话页驱动,用工具操作平台。
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
 	// Asset mapper: read-only assistant used by the topology canvas and asset views.

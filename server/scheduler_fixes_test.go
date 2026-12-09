@@ -217,3 +217,56 @@ func TestPreDeadlineWakeLeadAndOncePerDeadline(t *testing.T) {
 		t.Fatalf("unexpected triggers after extension: %+v", evs2)
 	}
 }
+
+func TestEscalationLadderStageAndWatchdogWake(t *testing.T) {
+	if got := escalationStageFor(5*time.Minute, 0, 0, 0); got != "" {
+		t.Fatalf("5m stage = %q, want empty", got)
+	}
+	if got := escalationStageFor(10*time.Minute, 0, 0, 0); got != EscalationStage1Nudge {
+		t.Fatalf("10m zero-fact stage = %q, want %q", got, EscalationStage1Nudge)
+	}
+	if got := escalationStageFor(10*time.Minute, 1, 0, 0); got != "" {
+		t.Fatalf("10m with facts stage = %q, want empty", got)
+	}
+	if got := escalationStageFor(15*time.Minute, 2, 0, 0); got != EscalationStage2Orthogonal {
+		t.Fatalf("15m zero-finding stage = %q, want %q", got, EscalationStage2Orthogonal)
+	}
+	if got := escalationStageFor(20*time.Minute, 2, 0, 0); got != EscalationStage3Flagship {
+		t.Fatalf("20m unpinned stage = %q, want %q", got, EscalationStage3Flagship)
+	}
+	if got := escalationStageFor(25*time.Minute, 2, 0, 2); got != EscalationStage2Orthogonal {
+		t.Fatalf("25m already-pinned stage = %q, want %q", got, EscalationStage2Orthogonal)
+	}
+	if got := escalationStageFor(25*time.Minute, 2, 1, 0); got != "" {
+		t.Fatalf("with finding stage = %q, want empty", got)
+	}
+
+	// Verify watchdogTick wakes Planner strictly once per stage transition on unpinned intents.
+	e := NewEngine(nil)
+	task := &Task{ID: "120", notify: make(chan struct{}, 4)}
+	now := time.Now()
+	tm := &intentTelemetry{
+		taskID:    task.ID,
+		intentID:  501,
+		worker:    "work#1",
+		startedAt: now.Add(-16 * time.Minute),
+		lastActAt: now.Add(-10 * time.Second),
+	}
+	e.telemetry.Store(int64(501), tm)
+	e.watchdogTick(task, now)
+	evs := task.drainTriggers()
+	if len(evs) != 1 || evs[0].Kind != "escalation_ladder" || !strings.Contains(evs[0].Detail, EscalationStage2Orthogonal) {
+		t.Fatalf("expected stage2 escalation trigger at 16m, got %+v", evs)
+	}
+	// Repeat tick at 17m -> suppressed.
+	e.watchdogTick(task, now.Add(time.Minute))
+	if evs := task.drainTriggers(); len(evs) != 0 {
+		t.Fatalf("expected duplicate stage2 trigger suppressed, got %+v", evs)
+	}
+	// Advance to 21m -> fires stage3 flagship escalation once.
+	e.watchdogTick(task, now.Add(5*time.Minute))
+	evs3 := task.drainTriggers()
+	if len(evs3) != 1 || evs3[0].Kind != "escalation_ladder" || !strings.Contains(evs3[0].Detail, EscalationStage3Flagship) {
+		t.Fatalf("expected stage3 flagship escalation trigger at 21m, got %+v", evs3)
+	}
+}

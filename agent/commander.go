@@ -36,6 +36,7 @@ type IntentTelemetryInfo struct {
 	FactsWritten      int      `json:"facts_written"`
 	FindingsWritten   int      `json:"findings_written"`
 	Alerts            []string `json:"alerts,omitempty"`
+	EscalationStage   string   `json:"escalation_stage,omitempty"`
 }
 
 func (t *ToolSet) retractFactTool() actool.CoreTool {

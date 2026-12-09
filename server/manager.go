@@ -2534,6 +2534,27 @@ func (t *Task) NotifyPreDeadline(remainingSeconds int) {
 	t.Notify()
 }
 
+// NotifyEscalation wakes the Planner once per escalation ladder stage when a
+// default-tier worker runs past 15m/20m with zero confirmed findings, prompting
+// an orthogonal second angle or flagship-model escalation.
+func (t *Task) NotifyEscalation(intentID int64, stage, detail string) {
+	if intentID <= 0 || strings.TrimSpace(stage) == "" {
+		return
+	}
+	msg := stage
+	if d := strings.TrimSpace(detail); d != "" {
+		msg += "（" + d + "）"
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:     "escalation_ladder",
+		IntentID: intentID,
+		Detail:   msg,
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

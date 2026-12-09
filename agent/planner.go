@@ -237,6 +237,12 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 		case "pre_deadline":
 			b.WriteString(fmt.Sprintf("\n- 【终局前续时检查】%s，且仍有在跑 Worker。请立即用 get_worker_workpad / get_worker_trace 核查在跑 Worker 最新进度：若已取得实质突破并接近完成最后一步，立即调用 extend_task_deadline 申请有限续时并用 steer_work 聚焦收尾；若确实无实质进展则勿盲目续时，等待自然收束。", ev.Detail))
+		case "escalation_ladder":
+			sm := ev.Summary
+			if sm == "" {
+				sm = intentSummary(ts, ev.IntentID)
+			}
+			b.WriteString(fmt.Sprintf("\n- 【时间升级阶梯触发】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展：若 15 分钟仍卡死且有空闲槽位，补派一条机理正交的长意图（w2）并行突破；若默认快模型已满 20 分钟未出核心成果，请从 llm_profiles 挑选最强旗舰推理模型（pinned_profile_id）+ budget_tier=\"deep\" 派发端到端强攻意图（仅复用正向已验证原语，以 fresh eyes 重新审视核心主面）。", ev.IntentID, sm, ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary

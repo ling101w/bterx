@@ -493,6 +493,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if len(tm.Alerts) > 0 {
 				runningCompact[i]["alerts"] = tm.Alerts
 			}
+			if tm.EscalationStage != "" {
+				runningCompact[i]["escalation_stage"] = tm.EscalationStage
+			}
 		}
 		if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
 			if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {

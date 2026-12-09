@@ -26,7 +26,7 @@ const (
 	watchdogPostNudgeGrace          = 90 * time.Second
 	watchdogMaxRestartsPerIntent    = 2
 	watchdogQuotaReopenCooldown     = 60 * time.Second
-	workerMaxLeaseRenewals          = 2
+	workerMaxLeaseRenewals          = 3
 	workerMinRemainingForLeaseRenew = 90 * time.Second
 )
 
@@ -164,6 +164,10 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 		runDur := now.Sub(tm.startedAt)
 		consecErrs := tm.consecutiveErrors
 		repeats := tm.repeatedToolCalls
+		factsWritten := tm.factsWritten
+		findingsWritten := tm.findingsWritten
+		pinnedProfileID := tm.pinnedProfileID
+		prevEscalated := tm.escalatedStage
 		alreadyNudged := tm.watchdogNudged
 		nudgedAt := tm.watchdogNudgedAt
 		intentID := tm.intentID
@@ -215,6 +219,25 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 						})
 					}
 				}
+			}
+		}
+
+		// Stage 3 (Escalation Ladder): proactively wake Planner once at 15m and
+		// 20m when a default-tier (unpinned) worker still has zero findings.
+		stage := escalationStageFor(runDur, factsWritten, findingsWritten, pinnedProfileID)
+		shouldWakeEscalation := pinnedProfileID == 0 &&
+			(stage == EscalationStage2Orthogonal || stage == EscalationStage3Flagship) &&
+			stage != prevEscalated
+		if shouldWakeEscalation {
+			tm.mu.Lock()
+			if tm.escalatedStage != stage {
+				tm.escalatedStage = stage
+				tm.mu.Unlock()
+				detail := fmt.Sprintf("默认模型已运行 %d 分钟、已写事实 %d 条、确认漏洞 0 条", int(runDur.Minutes()), factsWritten)
+				log.Printf("[watchdog] task %s 意图 #%d 触发升级阶梯 %s (%s)", t.ID, intentID, stage, detail)
+				t.NotifyEscalation(intentID, stage, detail)
+			} else {
+				tm.mu.Unlock()
 			}
 		}
 		return true

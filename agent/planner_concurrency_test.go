@@ -121,4 +121,14 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 	if !strings.Contains(withRelated, "跨轮继承防毒提示") || !strings.Contains(withRelated, "inconclusive") {
 		t.Fatalf("expected inherited anti-poison note when related_tasks present: %s", withRelated)
 	}
+
+	escTrig := renderTriggers(&db.ExplorationStore{}, []TriggerEvent{
+		{Kind: "escalation_ladder", IntentID: 88, Summary: "primary audit", Detail: "stage3_escalate_flagship"},
+	})
+	if !strings.Contains(escTrig, "时间升级阶梯触发") || !strings.Contains(escTrig, "pinned_profile_id") {
+		t.Fatalf("escalation_ladder trigger missing expected guidance: %s", escTrig)
+	}
+	if !strings.Contains(plannerCommanderInstruction, "端到端长命攻坚") || !strings.Contains(plannerCommanderInstruction, "escalation_stage") {
+		t.Fatal("plannerCommanderInstruction missing end-to-end mission & escalation ladder guidance")
+	}
 }
