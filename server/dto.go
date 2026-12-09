@@ -51,6 +51,8 @@ type TaskDTO struct {
 	RunSeconds         int64              `json:"run_seconds"`
 	ActiveRunSeconds   int64              `json:"active_run_seconds"`
 	RunSegmentStarted  int64              `json:"run_segment_started_unix"`
+	TimeoutSeconds     int                `json:"timeout_seconds,omitempty"`
+	DeadlineAt         int64              `json:"deadline_at,omitempty"`
 	Paused             bool               `json:"paused"`
 	PauseReason        string             `json:"pause_reason,omitempty"`
 	Reconnect          *ProxyReconnectDTO `json:"reconnect,omitempty"`
@@ -145,6 +147,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		RunSeconds:        runSeconds,
 		ActiveRunSeconds:  lifecycle.ActiveRunSeconds,
 		RunSegmentStarted: lifecycle.RunSegmentStartedAt,
+		TimeoutSeconds:    t.TimeoutSeconds,
+		DeadlineAt:        lifecycle.DeadlineAt,
 		CompletedAt:       completedRFC(lifecycle.CompletedAt),
 		CompletedUnix:     lifecycle.CompletedAt,
 		Paused:            lifecycle.Paused,

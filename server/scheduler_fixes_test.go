@@ -153,3 +153,16 @@ func TestEngineExtendTaskDeadlineGuardsAndClamp(t *testing.T) {
 		t.Fatal("expected settling task to reject deadline extension")
 	}
 }
+
+func TestTaskDTOIncludesDeadlineAtAndTimeout(t *testing.T) {
+	dl := time.Now().Add(20 * time.Minute).Unix()
+	task := &Task{
+		ID:             "99",
+		TimeoutSeconds: 1500,
+		DeadlineAt:     dl,
+	}
+	dto := taskDTO(task, "running")
+	if dto.TimeoutSeconds != 1500 || dto.DeadlineAt != dl {
+		t.Fatalf("expected TimeoutSeconds=1500 DeadlineAt=%d, got %+v", dl, dto)
+	}
+}
