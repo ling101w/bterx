@@ -894,8 +894,9 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		hidden := hiddenMembersFor(ts)
 		budget := overviewTextBudget{remaining: perSourceTextBudget}
 		item := map[string]any{
-			"source_task_id": source.Task.TaskID,
-			"inherited":      true,
+			"source_task_id":                  source.Task.TaskID,
+			"inherited":                       true,
+			"negative_conclusions_recheckable": true,
 			"task": map[string]any{
 				"description": budget.take(source.Task.Description, 800),
 				"goal":        budget.take(source.Task.Goal, 800),

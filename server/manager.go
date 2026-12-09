@@ -2518,6 +2518,22 @@ func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
 	t.Notify()
 }
 
+// NotifyPreDeadline wakes the Planner once shortly before a timeout task's
+// deadline while workers are still active, so a long heartbeat cannot sleep
+// past the deadline when a near-complete breakthrough needs extend_task_deadline.
+func (t *Task) NotifyPreDeadline(remainingSeconds int) {
+	if remainingSeconds <= 0 {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:   "pre_deadline",
+		Detail: fmt.Sprintf("距离任务截止仅剩约 %d 秒", remainingSeconds),
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

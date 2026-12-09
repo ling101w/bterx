@@ -97,3 +97,28 @@ func TestExtendTaskDeadlineToolPolicyAndExecution(t *testing.T) {
 		t.Fatalf("unexpected callback args: add=%d reason=%q", gotAdd, gotReason)
 	}
 }
+
+func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
+	trig := renderTriggers(&db.ExplorationStore{}, []TriggerEvent{
+		{Kind: "pre_deadline", Detail: "距离任务截止仅剩约 175 秒"},
+	})
+	if !strings.Contains(trig, "终局前续时检查") || !strings.Contains(trig, ExtendTaskDeadlineToolName) {
+		t.Fatalf("pre_deadline trigger missing expected guidance: %s", trig)
+	}
+
+	if !strings.Contains(plannerCommanderInstruction, "inherited=true") || !strings.Contains(plannerCommanderInstruction, "inconclusive") {
+		t.Fatal("plannerCommanderInstruction missing cross-pass inherited negative-conclusion guard")
+	}
+
+	withoutRelated := renderGraphOverview(map[string]any{"frontier_open": 0})
+	if strings.Contains(withoutRelated, "跨轮继承防毒提示") {
+		t.Fatalf("did not expect inherited warning without related_tasks: %s", withoutRelated)
+	}
+	withRelated := renderGraphOverview(map[string]any{
+		"frontier_open": 0,
+		"related_tasks": []map[string]any{{"source_task_id": int64(7), "inherited": true}},
+	})
+	if !strings.Contains(withRelated, "跨轮继承防毒提示") || !strings.Contains(withRelated, "inconclusive") {
+		t.Fatalf("expected inherited anti-poison note when related_tasks present: %s", withRelated)
+	}
+}

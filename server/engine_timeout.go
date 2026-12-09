@@ -19,10 +19,29 @@ import (
 //   ④ 等在跑 worker drain(受 grace) → ⑤ 终局一轮 planner 判定 → ⑥ 定终态(带守卫)
 
 const (
-	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
-	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
-	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
+	settleDrainGrace     = 90 * time.Second  // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
+	deadlinePollInterval = 2 * time.Second   // deadline 未盖章/LLM 未就绪时的轮询间隔
+	deadlineMaxSleep     = 30 * time.Second  // 单次最长睡眠(便于周期复查终态)
+	preDeadlineMaxLead   = 3 * time.Minute   // 常规任务在截止前 3 分钟触发一次续时检查唤醒
+	preDeadlineMinLead   = 30 * time.Second  // 短超时任务的最小提前检查窗口
 )
+
+// preDeadlineWakeLeadFor returns how early before deadline_at the coordinator
+// should trigger a one-shot pre_deadline planner check (min(3m, max(30s, timeout/4))).
+// Tasks shorter than 2 minutes return 0 (no separate pre-deadline wake).
+func preDeadlineWakeLeadFor(timeoutSeconds int) time.Duration {
+	if timeoutSeconds < 120 {
+		return 0
+	}
+	lead := time.Duration(timeoutSeconds/4) * time.Second
+	if lead < preDeadlineMinLead {
+		lead = preDeadlineMinLead
+	}
+	if lead > preDeadlineMaxLead {
+		lead = preDeadlineMaxLead
+	}
+	return lead
+}
 
 // ---------- settling 状态 ----------
 
@@ -88,6 +107,7 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
+	e.preDeadlineNotified.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.coordStarted.Delete(taskID)
 }
@@ -222,6 +242,37 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.deadlineCoordinator(loopCtx, t) })
 }
 
+// maybeNotifyPreDeadline fires a one-shot pre_deadline planner wake-up for
+// deadline unix dl when remaining enters the lead window and at least one
+// task operation is active. Keyed by dl so a subsequent extend_task_deadline
+// gets one fresh pre-deadline check before the new deadline.
+func (e *Engine) maybeNotifyPreDeadline(t *Task, dl int64, remaining time.Duration) bool {
+	if t == nil || t.TimeoutSeconds <= 0 || dl <= 0 || remaining <= 0 {
+		return false
+	}
+	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+		return false
+	}
+	lead := preDeadlineWakeLeadFor(t.TimeoutSeconds)
+	if lead <= 0 || remaining > lead {
+		return false
+	}
+	if e.inflightCount(t.ID) <= 0 {
+		return false
+	}
+	if prev, ok := e.preDeadlineNotified.Load(t.ID); ok && prev.(int64) == dl {
+		return false
+	}
+	e.preDeadlineNotified.Store(t.ID, dl)
+	remSec := int(remaining.Seconds())
+	if remSec < 1 {
+		remSec = 1
+	}
+	log.Printf("[deadline] task %s 距截止仅剩 %ds，触发终局前续时检查唤醒", t.ID, remSec)
+	t.NotifyPreDeadline(remSec)
+	return true
+}
+
 // deadlineCoordinator waits until the task's absolute deadline, then runs the settle
 // sequence. While a task is explicitly paused, settlement is deferred so parked tasks
 // neither burn background LLM rounds nor silently flip to timeout; if later resumed
@@ -250,7 +301,13 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			continue
 		}
 		if remaining := time.Until(time.Unix(dl, 0)); remaining > 0 {
+			e.maybeNotifyPreDeadline(t, dl, remaining)
 			nap := remaining
+			if lead := preDeadlineWakeLeadFor(t.TimeoutSeconds); lead > 0 && remaining > lead {
+				if untilLead := remaining - lead; untilLead < nap {
+					nap = untilLead
+				}
+			}
 			if nap > deadlineMaxSleep {
 				nap = deadlineMaxSleep
 			}

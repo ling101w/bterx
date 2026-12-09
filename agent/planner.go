@@ -235,6 +235,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("新事实 id：%s。", fids))
 			}
+		case "pre_deadline":
+			b.WriteString(fmt.Sprintf("\n- 【终局前续时检查】%s，且仍有在跑 Worker。请立即用 get_worker_workpad / get_worker_trace 核查在跑 Worker 最新进度：若已取得实质突破并接近完成最后一步，立即调用 extend_task_deadline 申请有限续时并用 steer_work 聚焦收尾；若确实无实质进展则勿盲目续时，等待自然收束。", ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -328,7 +330,22 @@ func renderGraphOverview(data map[string]any) string {
 	if err != nil {
 		return "" // fall back to the model calling graph_overview itself
 	}
-	return "\n\n【本轮态势（graph_overview 预取，等同你调用该工具的返回；需要细节再按需调 node_detail/list_facts 等）】：\n" + string(b)
+	note := ""
+	if hasRelatedTasks(data["related_tasks"]) {
+		note = "\n【跨轮继承防毒提示】related_tasks 中 inherited=true 的条目来自历史任务：可直接复用已验证的正向原语（入口、指纹、账号、拓扑、有效原语）跳过重复侦察；但历史任务里的否定性/未命中结论（如“已证伪/无入口/超时未果”，尤其弱模型前轮结论）默认视为 inconclusive（可复核），禁止据此把本轮核心主面永久封死。"
+	}
+	return "\n\n【本轮态势（graph_overview 预取，等同你调用该工具的返回；需要细节再按需调 node_detail/list_facts 等）】：\n" + string(b) + note
+}
+
+func hasRelatedTasks(v any) bool {
+	switch items := v.(type) {
+	case []map[string]any:
+		return len(items) > 0
+	case []any:
+		return len(items) > 0
+	default:
+		return false
+	}
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,

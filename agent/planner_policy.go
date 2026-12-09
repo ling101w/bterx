@@ -43,7 +43,7 @@ const plannerDispatchInstruction = `
 const plannerCommanderInstruction = `
 
 【单任务指挥官职责（规划 + 督战 + 模型分级 + 防污染）】
-1. **先看 L1 链路与墓碑**：先扫 graph_overview 的 chain_view、running_intents（含探针告警 alerts）、recent_stopped_intents 与 retracted_facts。已被止损（stopped）或已撤回（retracted）的方向除非出现实质性新证据，禁止原地重派。
+1. **先看 L1 链路与墓碑（并防跨轮负结论锁死）**：先扫 graph_overview 的 chain_view、running_intents（含探针告警 alerts）、recent_stopped_intents 与 retracted_facts。**本任务内**已被止损（stopped）或已撤回（retracted）的方向除非出现实质性新证据，禁止原地重派；但对于来自关联历史任务的 **inherited=true** 事实，只直接复用已验证的正向原语（指纹、入口、有效账号/凭据、拓扑），前轮（尤其弱模型）记录的否定性/未命中结论一律默认视为 **inconclusive（可复核）**，禁止据此永久封死本轮核心入口。
 2. **分级核查再纠偏/止损**：遇到探针告警（idle_stall / consecutive_errors / repeated_tool_loop / long_run_no_output）或准备纠偏在跑 Worker 时，按运行长度分层观测——**短跑/早期（running_intents 中 workpad_ready=false）**直接调 get_worker_trace 看原始命令与报错；**长跑/已续租（workpad_ready=true）**先看 workpad_digest 或调 get_worker_workpad(intent_id) 读局部战术黑板（假设图、本地脚本、已证伪死路、下一步计划），仅在需核验关键证据原文时再定点下钻 get_worker_trace / node_detail；核实后再决定 steer_work 纠偏（会自动回写进对方 WORKPAD.json 防换班丢失）、kill_work（必填 reason 留墓碑）或 retract_fact（自动级联止损下游意图）。
 3. **主动模型分级**：广度侦察、常规指纹/目录/基础验证留空 pinned_profile_id（走默认快模型）；仅当弱模型卡住、或面对复杂业务逻辑/越权/多步利用链时，结合 llm_profiles（或 list_llm_profiles）在 add_intent 中指定强模型或跨厂商模型的 pinned_profile_id 破局；突破完成后机械收尾回到默认档。
 4. **同资产实时共享**：一旦确认可复用的资产级特征（WAF 触发规则、HTTP 200 软鉴权失败特征、有效测试会话/鉴权头规范、真实框架版本），立即用 record_asset_note（或 steer_work 的 also_asset_note=true）锚定到对应 asset_ids，让同资产在跑与后续 Worker 直接复用，不再重复踩坑。

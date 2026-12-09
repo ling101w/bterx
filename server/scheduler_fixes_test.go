@@ -166,3 +166,54 @@ func TestTaskDTOIncludesDeadlineAtAndTimeout(t *testing.T) {
 		t.Fatalf("expected TimeoutSeconds=1500 DeadlineAt=%d, got %+v", dl, dto)
 	}
 }
+
+func TestPreDeadlineWakeLeadAndOncePerDeadline(t *testing.T) {
+	if got := preDeadlineWakeLeadFor(60); got != 0 {
+		t.Fatalf("short task (<120s) lead = %v, want 0", got)
+	}
+	if got := preDeadlineWakeLeadFor(240); got != 60*time.Second {
+		t.Fatalf("240s task lead = %v, want 60s", got)
+	}
+	if got := preDeadlineWakeLeadFor(1800); got != preDeadlineMaxLead {
+		t.Fatalf("1800s task lead = %v, want %v", got, preDeadlineMaxLead)
+	}
+
+	e := NewEngine(nil)
+	task := &Task{ID: "105", TimeoutSeconds: 1800, notify: make(chan struct{}, 2)}
+	dl1 := time.Now().Add(2 * time.Minute).Unix()
+
+	// No active inflight work -> no pre-deadline wake.
+	if e.maybeNotifyPreDeadline(task, dl1, 2*time.Minute) {
+		t.Fatal("expected no pre-deadline wake when inflight == 0")
+	}
+
+	// Register active work; outside lead window -> no wake.
+	if !e.beginTaskOperation(task.ID) {
+		t.Fatal("beginTaskOperation failed")
+	}
+	defer e.decInflight(task.ID)
+	if e.maybeNotifyPreDeadline(task, dl1, 5*time.Minute) {
+		t.Fatal("expected no pre-deadline wake outside 3m lead window")
+	}
+
+	// Inside lead window -> fires once for dl1.
+	if !e.maybeNotifyPreDeadline(task, dl1, 2*time.Minute) {
+		t.Fatal("expected pre-deadline wake inside 3m lead window")
+	}
+	if e.maybeNotifyPreDeadline(task, dl1, 90*time.Second) {
+		t.Fatal("expected duplicate pre-deadline wake for same deadline to be suppressed")
+	}
+	evs := task.drainTriggers()
+	if len(evs) != 1 || evs[0].Kind != "pre_deadline" {
+		t.Fatalf("unexpected triggers: %+v", evs)
+	}
+
+	// After deadline extension to dl2 -> fires fresh pre-deadline wake once for dl2.
+	dl2 := dl1 + 600
+	if !e.maybeNotifyPreDeadline(task, dl2, 2*time.Minute) {
+		t.Fatal("expected fresh pre-deadline wake for extended deadline dl2")
+	}
+	if evs2 := task.drainTriggers(); len(evs2) != 1 || evs2[0].Kind != "pre_deadline" {
+		t.Fatalf("unexpected triggers after extension: %+v", evs2)
+	}
+}
