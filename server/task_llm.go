@@ -622,6 +622,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		}
 		return workerCountForTask(t, s.m.Workers())
 	})
+	pl.SetExtendDeadline(func(addSeconds int, reason string) (agent.DeadlineExtensionResult, error) {
+		return s.engine.ExtendTaskDeadline(taskID, addSeconds, reason)
+	})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetProxyProvider(s.m.ProxyAddr)
 	pl.SetWebSearch(s.webSearchFor("planner"))

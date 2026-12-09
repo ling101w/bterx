@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -110,6 +111,81 @@ func (e *Engine) stampFirstRun(t *Task) {
 		e.deadline.Store(t.ID, dl)
 		log.Printf("[deadline] task %s 首次运行,截止于 %s", t.ID, time.Unix(dl, 0).Format("2006-01-02 15:04:05"))
 	}
+}
+
+// ExtendTaskDeadline extends an active timeout task's absolute deadline by a
+// bounded increment (clamped to [60s, 900s] per call; cumulative total bounded
+// by db.MaxDeadlineExtensionCap). Rejects paused, deleting, settling, terminal,
+// or unlimited tasks so a runaway planner cannot extend indefinitely or race
+// with terminal settlement.
+func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string) (agent.DeadlineExtensionResult, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("reason 必填：请说明当前具体进展及需要续时的依据")
+	}
+	if e.IsDeleting(taskID) {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("任务正在删除，无法续时")
+	}
+	if e.IsPaused(taskID) {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("任务当前已暂停，无法续时")
+	}
+	if e.isSettling(taskID) {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("任务已进入超时收尾阶段，无法再续时")
+	}
+	step := db.ClampDeadlineExtensionStep(addSeconds)
+
+	var t *Task
+	if e.m != nil {
+		var ok bool
+		t, ok = e.m.Task(taskID)
+		if !ok || t == nil {
+			return agent.DeadlineExtensionResult{}, fmt.Errorf("任务 #%s 不存在", taskID)
+		}
+		if isTerminalStatus(t.lifecycleSnapshot().Status) {
+			return agent.DeadlineExtensionResult{}, fmt.Errorf("任务已结束，无法续时")
+		}
+		if t.TimeoutSeconds <= 0 {
+			return agent.DeadlineExtensionResult{}, fmt.Errorf("当前任务本身不限时，无需续时")
+		}
+		if e.taskDeadline(t) <= 0 {
+			e.stampFirstRun(t)
+		}
+	}
+
+	extender := e.deadlineExtender
+	if extender == nil {
+		if e.m == nil {
+			return agent.DeadlineExtensionResult{}, fmt.Errorf("deadline 管理器未就绪")
+		}
+		extender = e.m.ExtendTaskDeadline
+	}
+	newDL, added, remCap, err := extender(taskID, step)
+	if err != nil {
+		return agent.DeadlineExtensionResult{}, err
+	}
+	if newDL > 0 {
+		e.deadline.Store(taskID, newDL)
+	}
+	rem := int(time.Until(time.Unix(newDL, 0)).Seconds())
+	if rem < 0 {
+		rem = 0
+	}
+	log.Printf("[deadline] task %s 动态续时 +%ds -> %s (剩余可续 %ds): %s",
+		taskID, added, time.Unix(newDL, 0).Format("2006-01-02 15:04:05"), remCap, preview(reason, 120))
+	if t != nil {
+		e.emitActivity(t, db.Activity{
+			Worker: "planner",
+			Kind:   "system",
+			Summary: fmt.Sprintf("Planner 申请任务续时 +%ds（新截止 %s，剩余可续 %ds）：%s",
+				added, time.Unix(newDL, 0).Format("15:04:05"), remCap, preview(reason, 120)),
+		})
+	}
+	return agent.DeadlineExtensionResult{
+		AddedSeconds:              added,
+		NewDeadlineUnix:           newDL,
+		RemainingSeconds:          rem,
+		RemainingAllowanceSeconds: remCap,
+	}, nil
 }
 
 // clockCtx layers the task's TaskClock (absolute deadline) onto a run's context so

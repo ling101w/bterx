@@ -228,24 +228,111 @@ func isWeakTimeoutOnlyRef(ref string) bool {
 	return false
 }
 
-// ValidatePlaybook enforces the strict L0 Playbook schema and 2.5KB ceiling.
-func ValidatePlaybook(pb *Playbook) error {
+func trimRunesToLimit(s string, max int) (string, bool) {
+	if max <= 0 {
+		return "", s != ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s, false
+	}
+	if max == 1 {
+		return string(r[:1]), true
+	}
+	return string(r[:max-1]) + "…", true
+}
+
+func evictOneHypothesisByStatus(hyps []PlaybookHypothesis, status string) ([]PlaybookHypothesis, bool) {
+	for i := range hyps {
+		if hyps[i].Status == status {
+			return append(hyps[:i], hyps[i+1:]...), true
+		}
+	}
+	return hyps, false
+}
+
+// evictExcessTargetHypotheses enforces maxPerTarget per target_id without hard
+// rejection, evicting oldest disproved -> oldest inconclusive -> oldest active.
+func evictExcessTargetHypotheses(hyps []PlaybookHypothesis, maxPerTarget int) ([]PlaybookHypothesis, []string) {
+	if maxPerTarget <= 0 || len(hyps) <= maxPerTarget {
+		return hyps, nil
+	}
+	byTarget := map[string][]int{}
+	targetOrder := make([]string, 0)
+	targetDisplay := map[string]string{}
+	for i, h := range hyps {
+		tkey := strings.ToLower(h.TargetID)
+		if _, ok := byTarget[tkey]; !ok {
+			targetOrder = append(targetOrder, tkey)
+			targetDisplay[tkey] = h.TargetID
+		}
+		byTarget[tkey] = append(byTarget[tkey], i)
+	}
+	dropped := map[int]bool{}
+	var warnings []string
+	for _, tkey := range targetOrder {
+		idxs := byTarget[tkey]
+		excess := len(idxs) - maxPerTarget
+		if excess <= 0 {
+			continue
+		}
+		evicted := 0
+		for _, prio := range []string{HypothesisDisproved, HypothesisInconclusive, HypothesisActive} {
+			for _, idx := range idxs {
+				if evicted >= excess {
+					break
+				}
+				if dropped[idx] {
+					continue
+				}
+				if hyps[idx].Status == prio {
+					dropped[idx] = true
+					evicted++
+				}
+			}
+		}
+		if evicted > 0 {
+			warnings = append(warnings, fmt.Sprintf("target_id=%s 假设超过 %d 条上限，已自动淘汰 %d 条最早/已证伪假设", targetDisplay[tkey], maxPerTarget, evicted))
+		}
+	}
+	if len(dropped) == 0 {
+		return hyps, nil
+	}
+	kept := make([]PlaybookHypothesis, 0, len(hyps)-len(dropped))
+	for i, h := range hyps {
+		if !dropped[i] {
+			kept = append(kept, h)
+		}
+	}
+	return kept, warnings
+}
+
+// NormalizePlaybook cleans, validates semantic invariants, and soft-enforces
+// length, count, and 4KB serialized size limits on pb. Instead of failing a
+// planner turn on length/count overflows, it auto-truncates long strings and
+// auto-evicts oldest rules / oldest disproved hypotheses, returning concise
+// warnings for the caller. Structural errors (empty target_id/path, unknown
+// status) and weak timeout-only disproved refs are still rejected.
+func NormalizePlaybook(pb *Playbook) ([]string, error) {
+	var warnings []string
+
 	pb.Phase = strings.TrimSpace(pb.Phase)
-	if len([]rune(pb.Phase)) > playbookMaxPhaseRunes {
-		return fmt.Errorf("phase 长度不能超过 %d 字符", playbookMaxPhaseRunes)
+	if trimmed, cut := trimRunesToLimit(pb.Phase, playbookMaxPhaseRunes); cut {
+		pb.Phase = trimmed
+		warnings = append(warnings, fmt.Sprintf("phase 超过 %d 字符，已自动截断", playbookMaxPhaseRunes))
 	}
-	if len(pb.GlobalRules) > playbookMaxRules {
-		return fmt.Errorf("global_rules 最多保留 %d 条（当前 %d 条），请先清理过期规则", playbookMaxRules, len(pb.GlobalRules))
-	}
+
 	cleanRules := make([]string, 0, len(pb.GlobalRules))
 	seenRule := map[string]bool{}
+	truncatedRules := 0
 	for _, r := range pb.GlobalRules {
 		r = strings.TrimSpace(r)
 		if r == "" {
 			continue
 		}
-		if len([]rune(r)) > playbookMaxRuleRunes {
-			return fmt.Errorf("单条 global_rule 长度不能超过 %d 字符：%q", playbookMaxRuleRunes, truncateRunes(r, 40))
+		if trimmed, cut := trimRunesToLimit(r, playbookMaxRuleRunes); cut {
+			r = trimmed
+			truncatedRules++
 		}
 		key := strings.ToLower(r)
 		if seenRule[key] {
@@ -254,53 +341,114 @@ func ValidatePlaybook(pb *Playbook) error {
 		seenRule[key] = true
 		cleanRules = append(cleanRules, r)
 	}
+	if truncatedRules > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d 条 global_rules 超过 %d 字符，已自动截断", truncatedRules, playbookMaxRuleRunes))
+	}
+	if len(cleanRules) > playbookMaxRules {
+		dropped := len(cleanRules) - playbookMaxRules
+		cleanRules = cleanRules[dropped:]
+		warnings = append(warnings, fmt.Sprintf("global_rules 超过 %d 条上限，已自动淘汰最早 %d 条", playbookMaxRules, dropped))
+	}
 	pb.GlobalRules = cleanRules
 
-	perTarget := map[string]int{}
 	cleanHyps := make([]PlaybookHypothesis, 0, len(pb.Hypotheses))
+	hypIdx := map[string]int{}
+	truncatedHypFields := 0
 	for _, h := range pb.Hypotheses {
 		h.TargetID = strings.TrimSpace(h.TargetID)
 		h.Path = strings.TrimSpace(h.Path)
 		h.Status = strings.ToLower(strings.TrimSpace(h.Status))
 		h.EvidenceRef = strings.TrimSpace(h.EvidenceRef)
 		if h.TargetID == "" || h.Path == "" {
-			return fmt.Errorf("hypothesis 的 target_id 和 path 均不能为空")
-		}
-		if len([]rune(h.TargetID)) > playbookMaxTargetRunes {
-			return fmt.Errorf("target_id 超过 %d 字符：%q", playbookMaxTargetRunes, h.TargetID)
-		}
-		if len([]rune(h.Path)) > playbookMaxPathRunes {
-			return fmt.Errorf("hypothesis path 超过 %d 字符：%q", playbookMaxPathRunes, truncateRunes(h.Path, 40))
-		}
-		if len([]rune(h.EvidenceRef)) > playbookMaxRefRunes {
-			return fmt.Errorf("evidence_ref 超过 %d 字符", playbookMaxRefRunes)
+			return nil, fmt.Errorf("hypothesis 的 target_id 和 path 均不能为空")
 		}
 		switch h.Status {
 		case HypothesisActive, HypothesisInconclusive:
 		case HypothesisDisproved:
 			if isWeakTimeoutOnlyRef(h.EvidenceRef) {
-				return fmt.Errorf("target_id=%s 标记 status=disproved 必须提供确定性反证 evidence_ref（如 fact#ID / intent#ID / 源码拦截位置）；弱模型超时或未验证请标 inconclusive", h.TargetID)
+				return nil, fmt.Errorf("target_id=%s 标记 status=disproved 必须提供确定性反证 evidence_ref（如 fact#ID / intent#ID / 源码拦截位置）；弱模型超时或未验证请标 inconclusive", h.TargetID)
 			}
 		default:
-			return fmt.Errorf("hypothesis status 必须是 active / disproved / inconclusive 之一，收到 %q", h.Status)
+			return nil, fmt.Errorf("hypothesis status 必须是 active / disproved / inconclusive 之一，收到 %q", h.Status)
 		}
-		tkey := strings.ToLower(h.TargetID)
-		perTarget[tkey]++
-		if perTarget[tkey] > playbookMaxHypPerTarget {
-			return fmt.Errorf("target_id=%s 的假设条数超过上限 %d 条，请合并或清理旧假设", h.TargetID, playbookMaxHypPerTarget)
+		if trimmed, cut := trimRunesToLimit(h.TargetID, playbookMaxTargetRunes); cut {
+			h.TargetID = trimmed
+			truncatedHypFields++
 		}
+		if trimmed, cut := trimRunesToLimit(h.Path, playbookMaxPathRunes); cut {
+			h.Path = trimmed
+			truncatedHypFields++
+		}
+		if trimmed, cut := trimRunesToLimit(h.EvidenceRef, playbookMaxRefRunes); cut {
+			h.EvidenceRef = trimmed
+			truncatedHypFields++
+		}
+		dedupKey := strings.ToLower(h.TargetID) + "\x00" + strings.ToLower(h.Path)
+		if existing, ok := hypIdx[dedupKey]; ok {
+			cleanHyps[existing] = h
+			continue
+		}
+		hypIdx[dedupKey] = len(cleanHyps)
 		cleanHyps = append(cleanHyps, h)
 	}
+	if truncatedHypFields > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d 处 hypothesis 字段超长，已自动截断", truncatedHypFields))
+	}
+	var perTargetWarnings []string
+	cleanHyps, perTargetWarnings = evictExcessTargetHypotheses(cleanHyps, playbookMaxHypPerTarget)
+	warnings = append(warnings, perTargetWarnings...)
 	pb.Hypotheses = cleanHyps
 
-	b, err := json.Marshal(pb)
-	if err != nil {
-		return err
+	// Enforce the hard 4KB serialized cap via soft eviction rather than rejecting.
+	evictedBytesHyps := 0
+	evictedBytesRules := 0
+	trimmedPhaseForCap := false
+	for {
+		b, err := json.Marshal(pb)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= playbookMaxBytes {
+			break
+		}
+		if next, ok := evictOneHypothesisByStatus(pb.Hypotheses, HypothesisDisproved); ok {
+			pb.Hypotheses = next
+			evictedBytesHyps++
+			continue
+		}
+		if next, ok := evictOneHypothesisByStatus(pb.Hypotheses, HypothesisInconclusive); ok {
+			pb.Hypotheses = next
+			evictedBytesHyps++
+			continue
+		}
+		if len(pb.GlobalRules) > 0 {
+			pb.GlobalRules = pb.GlobalRules[1:]
+			evictedBytesRules++
+			continue
+		}
+		if len(pb.Hypotheses) > 0 {
+			pb.Hypotheses = pb.Hypotheses[1:]
+			evictedBytesHyps++
+			continue
+		}
+		if !trimmedPhaseForCap && len([]rune(pb.Phase)) > 40 {
+			pb.Phase, _ = trimRunesToLimit(pb.Phase, 40)
+			trimmedPhaseForCap = true
+			continue
+		}
+		return nil, fmt.Errorf("PLAYBOOK.json 序列化后为 %d 字节，超过硬上限 %d 字节（4KB）；请精简文案或通过 remove_targets 清理已解决/关闭目标", len(b), playbookMaxBytes)
 	}
-	if len(b) > playbookMaxBytes {
-		return fmt.Errorf("PLAYBOOK.json 序列化后为 %d 字节，超过硬上限 %d 字节（4KB）；请精简文案或通过 remove_targets 清理已解决/关闭目标", len(b), playbookMaxBytes)
+	if evictedBytesHyps > 0 || evictedBytesRules > 0 || trimmedPhaseForCap {
+		warnings = append(warnings, fmt.Sprintf("PLAYBOOK.json 超过 %d 字节上限，已自动淘汰 %d 条旧假设、%d 条旧规则以保持在 4KB 内", playbookMaxBytes, evictedBytesHyps, evictedBytesRules))
 	}
-	return nil
+	return warnings, nil
+}
+
+// ValidatePlaybook enforces the L0 Playbook schema and 4KB ceiling via soft
+// normalization, rejecting only structural errors or unverified disproved refs.
+func ValidatePlaybook(pb *Playbook) error {
+	_, err := NormalizePlaybook(pb)
+	return err
 }
 
 // ReconcilePlaybook refreshes Go-owned shared_index and auto-prunes hypotheses
@@ -349,6 +497,7 @@ func ReconcilePlaybook(workDir, taskDir string, ts *db.ExplorationStore) (Playbo
 	}
 	if changed {
 		// Persist only when an existing file changed or hypotheses were pruned.
+		_, _ = NormalizePlaybook(&pb)
 		_ = savePlaybookUnlocked(p, pb)
 	}
 	sort.Strings(pruned)
@@ -502,7 +651,7 @@ func applyPlaybookUpdate(pb *Playbook, in playbookUpdateInput) {
 
 func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 	return t.writeExpTool("update_playbook",
-		"维护本任务的 L0 强结构化战术剧本 PLAYBOOK.json（硬上限 4KB，禁止写流水账）。仅允许维护 3 个可写字段（第 4 个字段 shared_index 由运行时自动生成、只读）：\n"+
+		"维护本任务的 L0 强结构化战术剧本 PLAYBOOK.json（硬上限 4KB，禁止写流水账；超长字段或超上限条数会自动截断/按最早已证伪项淘汰并在 warnings 中提示，无需手工删改重试）。仅允许维护 3 个可写字段（第 4 个字段 shared_index 由运行时自动生成、只读）：\n"+
 			"1. phase（≤120 字）：当前阶段与调度节奏（如 sweep / deep_push / salvage）；\n"+
 			"2. global_rules（最多 10 条，单条 ≤240 字）：本场运行期热补丁规则（如故障渠道避让、范围红线、跨目标共性 WAF 规则；勿把历史封矿清单全塞进这里，善用图谱 digest/fact 编号）；\n"+
 			"3. hypotheses（每 target_id 最多 5 条，path ≤200 字）：跟踪未解高价值目标/题目的关键路径假设，严格区分 active / disproved / inconclusive；标 disproved 必须给确定性反证 evidence_ref（如 fact#ID / 代码拦截点），弱模型超时未果只能标 inconclusive；目标已解决/封矿/env_broken 请用 remove_targets 及时清理释放 4KB 配额。",
@@ -541,18 +690,23 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 			}
 			applyPlaybookUpdate(&pb, req)
 			pb.SharedIndex = BuildSharedIndex(t.playbookWorkDir, t.playbookTaskDir)
-			if err := ValidatePlaybook(&pb); err != nil {
+			warnings, err := NormalizePlaybook(&pb)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if err := savePlaybookUnlocked(p, pb); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			raw, _ := json.Marshal(pb)
-			return jsonResult(map[string]any{
+			res := map[string]any{
 				"ok":       true,
 				"bytes":    len(raw),
 				"cap":      playbookMaxBytes,
 				"playbook": pb,
-			})
+			}
+			if len(warnings) > 0 {
+				res["warnings"] = warnings
+			}
+			return jsonResult(res)
 		})
 }

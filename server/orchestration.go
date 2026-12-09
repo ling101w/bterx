@@ -568,6 +568,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerEvolutionTools()
 	s.seedWorkerSubtaskTool()
 	s.seedWorkpadAndSubtaskV2Tools()
+	s.seedPlannerDeadlineTool()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -668,6 +669,29 @@ func (s *Server) seedWorkpadAndSubtaskV2Tools() {
 		agent.WorkpadUpdateToolName: true,
 		agent.WorkpadGetToolName:    true,
 		agent.SubtaskToolName:       true,
+	}
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if !refreshKeys[seed.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(seed.Schema)
+		_, _ = s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`,
+			seed.Key, seed.Desc, schema)
+	}
+}
+
+// seedPlannerDeadlineTool binds extend_task_deadline to planner on existing
+// databases and refreshes update_playbook description for soft normalization.
+func (s *Server) seedPlannerDeadlineTool() {
+	const flag = "planner_deadline_extension_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	_ = s.m.pg.AddAgentToToolBinding("planner", []string{agent.ExtendTaskDeadlineToolName})
+	refreshKeys := map[string]bool{
+		agent.ExtendTaskDeadlineToolName: true,
+		"update_playbook":                true,
 	}
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if !refreshKeys[seed.Key] {

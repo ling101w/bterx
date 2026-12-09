@@ -40,38 +40,82 @@ func TestPlaybookValidationAndGuards(t *testing.T) {
 		t.Fatalf("expected concrete disproved ref to pass, got %v", err)
 	}
 
-	// 5. >10 global_rules rejected.
-	pb.GlobalRules = []string{"r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"}
-	if err := ValidatePlaybook(&pb); err == nil {
-		t.Fatal("expected >10 global_rules to fail")
+	// 5. >10 global_rules soft-evicts oldest and keeps latest 10 with warning.
+	pb.GlobalRules = []string{"r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12"}
+	warnings, err := NormalizePlaybook(&pb)
+	if err != nil {
+		t.Fatalf("expected >10 global_rules to soft-evict, got err=%v", err)
 	}
-	pb.GlobalRules = pb.GlobalRules[:10]
-
-	// 6. >5 hypotheses on one target_id rejected.
-	pb.Hypotheses = nil
-	for i := 0; i < 6; i++ {
-		pb.Hypotheses = append(pb.Hypotheses, PlaybookHypothesis{
-			TargetID: "bctf2026-36",
-			Path:     "path-" + string(rune('a'+i)),
-			Status:   HypothesisActive,
-		})
+	if len(pb.GlobalRules) != 10 || pb.GlobalRules[0] != "r3" || pb.GlobalRules[9] != "r12" {
+		t.Fatalf("expected oldest 2 rules evicted (r3..r12 kept), got %v", pb.GlobalRules)
 	}
-	if err := ValidatePlaybook(&pb); err == nil {
-		t.Fatal("expected >5 hypotheses for one target to fail")
+	if len(warnings) == 0 {
+		t.Fatal("expected warning when auto-evicting global_rules")
 	}
 
-	// 7. Hard 4KB byte ceiling enforced.
+	// 6. >120 rune phase soft-truncates to <=120 runes with warning.
+	pb.Phase = strings.Repeat("攻", 150)
+	warnings, err = NormalizePlaybook(&pb)
+	if err != nil {
+		t.Fatalf("expected long phase to soft-truncate, got err=%v", err)
+	}
+	if gotLen := len([]rune(pb.Phase)); gotLen > playbookMaxPhaseRunes {
+		t.Fatalf("phase length after normalization = %d, want <= %d", gotLen, playbookMaxPhaseRunes)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected warning when auto-truncating phase")
+	}
+
+	// 7. >5 hypotheses on one target_id soft-evicts oldest disproved -> inconclusive -> active.
+	pb.Hypotheses = []PlaybookHypothesis{
+		{TargetID: "bctf2026-36", Path: "path-active-1", Status: HypothesisActive},
+		{TargetID: "bctf2026-36", Path: "path-disproved-1", Status: HypothesisDisproved, EvidenceRef: "fact#10"},
+		{TargetID: "bctf2026-36", Path: "path-inconclusive-1", Status: HypothesisInconclusive, EvidenceRef: "timeout"},
+		{TargetID: "bctf2026-36", Path: "path-active-2", Status: HypothesisActive},
+		{TargetID: "bctf2026-36", Path: "path-active-3", Status: HypothesisActive},
+		{TargetID: "bctf2026-36", Path: "path-active-4", Status: HypothesisActive},
+		{TargetID: "bctf2026-36", Path: "path-active-5", Status: HypothesisActive},
+	}
+	warnings, err = NormalizePlaybook(&pb)
+	if err != nil {
+		t.Fatalf("expected >5 hypotheses to soft-evict, got err=%v", err)
+	}
+	if len(pb.Hypotheses) != playbookMaxHypPerTarget {
+		t.Fatalf("expected %d hypotheses kept, got %d (%+v)", playbookMaxHypPerTarget, len(pb.Hypotheses), pb.Hypotheses)
+	}
+	for _, h := range pb.Hypotheses {
+		if h.Status != HypothesisActive {
+			t.Fatalf("expected disproved and inconclusive evicted before active, remaining: %+v", pb.Hypotheses)
+		}
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected warning when auto-evicting per-target hypotheses")
+	}
+
+	// 8. Hard 4KB byte ceiling enforced via soft auto-eviction rather than failing.
 	big := Playbook{Phase: "salvage"}
 	for i := 0; i < 35; i++ {
+		st := HypothesisActive
+		if i%3 == 0 {
+			st = HypothesisDisproved
+		}
 		big.Hypotheses = append(big.Hypotheses, PlaybookHypothesis{
 			TargetID:    "target-" + string(rune('a'+(i%26))) + string(rune('0'+(i/26))),
 			Path:        strings.Repeat("x", 120),
-			Status:      HypothesisActive,
-			EvidenceRef: "fact#999",
+			Status:      st,
+			EvidenceRef: "fact#999 concrete guard",
 		})
 	}
-	if err := ValidatePlaybook(&big); err == nil {
-		t.Fatal("expected >4KB playbook to fail validation")
+	warnings, err = NormalizePlaybook(&big)
+	if err != nil {
+		t.Fatalf("expected >4KB playbook to auto-trim cleanly, got err=%v", err)
+	}
+	raw, _ := json.Marshal(big)
+	if len(raw) > playbookMaxBytes {
+		t.Fatalf("normalized playbook still %d bytes > %d", len(raw), playbookMaxBytes)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected warning when auto-evicting to fit 4KB cap")
 	}
 }
 

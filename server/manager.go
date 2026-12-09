@@ -1928,6 +1928,44 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	return dlUnix, nil
 }
 
+// ExtendTaskDeadline extends an active timeout task's deadline_at in PostgreSQL
+// (bounded by MaxDeadlineExtensionCap) and mirrors the new deadline on the live
+// Task handle so GET /api/tasks/{id} immediately reflects the extension.
+func (m *Manager) ExtendTaskDeadline(id string, addSeconds int) (newDeadlineUnix int64, addedSeconds int, remainingCapSeconds int, err error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	m.mu.RLock()
+	timeout := 0
+	if t := m.tasks[id]; t != nil {
+		timeout = t.TimeoutSeconds
+	}
+	m.mu.RUnlock()
+	if timeout <= 0 {
+		return 0, 0, 0, fmt.Errorf("当前任务本身不限时，无需续时")
+	}
+	maxCap := pgdb.MaxDeadlineExtensionCap(timeout)
+	dl, added, remCap, err := m.pg.ExtendDeadline(n, addSeconds, maxCap)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	var dlUnix int64
+	if dl != nil {
+		dlUnix = dl.Unix()
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil && dlUnix > 0 {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.DeadlineAt = dlUnix
+		})
+	}
+	m.mu.Unlock()
+	return dlUnix, added, remCap, nil
+}
+
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.

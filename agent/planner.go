@@ -35,6 +35,7 @@ type Planner struct {
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
 	workerCapacity    func() int                             // total worker slots provisioned for this task
+	extendDeadline    func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
@@ -147,6 +148,12 @@ func (p *Planner) SetRunningTelemetry(fn func() []IntentTelemetryInfo) { p.runni
 // SetWorkerCapacity wires a callback reporting the task's provisioned worker
 // slot count so graph_overview exposes worker_slots {total, busy, idle}.
 func (p *Planner) SetWorkerCapacity(fn func() int) { p.workerCapacity = fn }
+
+// SetExtendDeadline wires the engine callback allowing the planner to apply
+// bounded task-level deadline extensions when a breakthrough is underway.
+func (p *Planner) SetExtendDeadline(fn func(addSeconds int, reason string) (DeadlineExtensionResult, error)) {
+	p.extendDeadline = fn
+}
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -406,6 +413,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.validateProfile = p.validateProfile
 	tsx.runningTelemetry = p.runningTelemetry
 	tsx.workerCapacity = p.workerCapacity
+	tsx.extendDeadline = p.extendDeadline
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -433,6 +441,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tc := taskClockFrom(ctx)
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
+	} else if tc.DeadlineUnix > 0 {
+		rem := int(time.Until(time.Unix(tc.DeadlineUnix, 0)).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		situational += fmt.Sprintf("\n\n【任务剩余时间】：约 %d 秒（%.1f 分钟，截止于 %s）。仅当在跑 Worker 已进入明确突破/提取收尾且剩余时间紧迫时，可调用 extend_task_deadline 申请有限续时（有累计上限，勿无进展空耗）。",
+			rem, float64(rem)/60.0, time.Unix(tc.DeadlineUnix, 0).Format("15:04:05"))
 	}
 	// 本任务的工作目录已在上方建好，直接注入审计上下文。
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})

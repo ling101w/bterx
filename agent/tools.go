@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	acperm "github.com/Autumn-27/norma/permission"
@@ -89,6 +90,7 @@ type ToolSet struct {
 	validateProfile  func(profileID int64) (model string, ok bool)
 	runningTelemetry func() []IntentTelemetryInfo
 	workerCapacity   func() int
+	extendDeadline   func(addSeconds int, reason string) (DeadlineExtensionResult, error)
 	// L0 Playbook storage roots (wired by Planner for update_playbook).
 	playbookWorkDir string
 	playbookTaskDir string
@@ -2429,6 +2431,68 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 		})
 }
 
+// ExtendTaskDeadlineToolName is the planner-only tool for bounded task-level
+// deadline extension when an active breakthrough is nearing timeout.
+const ExtendTaskDeadlineToolName = "extend_task_deadline"
+
+// DeadlineExtensionResult summarizes a task deadline extension committed by the engine.
+type DeadlineExtensionResult struct {
+	AddedSeconds              int   `json:"added_seconds"`
+	NewDeadlineUnix           int64 `json:"new_deadline_unix"`
+	RemainingSeconds          int   `json:"remaining_seconds"`
+	RemainingAllowanceSeconds int   `json:"remaining_extension_allowance_seconds"`
+}
+
+// SetExtendDeadline wires the engine's task-level deadline extension callback.
+func (t *ToolSet) SetExtendDeadline(fn func(addSeconds int, reason string) (DeadlineExtensionResult, error)) {
+	t.extendDeadline = fn
+}
+
+func (t *ToolSet) extendTaskDeadlineTool() actool.CoreTool {
+	return t.writeExpTool(ExtendTaskDeadlineToolName,
+		"为当前限时任务申请有限动态续时（单次 60~900 秒，受累计总上限约束）。仅在已有明确突破进展且正在提取关键成果/跑通最后一步、但任务剩余时间不足时调用；严禁在无进展或反复空转时用来续命。",
+		obj(map[string]any{
+			"add_seconds": intp("本次申请延长的秒数（60~900 秒，默认 300 秒；超出范围会自动夹逼）"),
+			"reason":      str("必填：简明说明当前已验证的关键进展及为何需要这段续时（例如：已定位目标表并正在逐行提取凭证）"),
+		}, "reason"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if taskClockFrom(ctx).Final {
+				return actool.Errorf("任务已进入终局收尾阶段，不能再续时"), nil
+			}
+			if t.extendDeadline == nil {
+				return actool.Errorf("extend_task_deadline 当前不可用"), nil
+			}
+			var a struct {
+				AddSeconds int    `json:"add_seconds"`
+				Reason     string `json:"reason"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			reason := strings.TrimSpace(a.Reason)
+			if reason == "" {
+				return actool.Errorf("reason 必填：请说明当前具体突破进展及续时依据"), nil
+			}
+			addSec := a.AddSeconds
+			if addSec <= 0 {
+				addSec = 300
+			}
+			res, err := t.extendDeadline(addSec, reason)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"ok":                                    true,
+				"added_seconds":                         res.AddedSeconds,
+				"new_deadline_unix":                     res.NewDeadlineUnix,
+				"new_deadline_at":                       time.Unix(res.NewDeadlineUnix, 0).Format(time.RFC3339),
+				"remaining_seconds":                     res.RemainingSeconds,
+				"remaining_extension_allowance_seconds": res.RemainingAllowanceSeconds,
+				"reason":                                reason,
+			})
+		})
+}
+
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
@@ -2451,9 +2515,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 		// Unified Task Commander tools: retract hallucinated facts (with cascade stop),
-		// persist asset-scoped shared notes, and maintain L0 PLAYBOOK.json.
+		// persist asset-scoped shared notes, maintain L0 PLAYBOOK.json, and extend
+		// active breakthrough deadlines within bounded caps.
 		t.retractFactTool(),
 		t.recordAssetNoteTool(),
 		t.updatePlaybookTool(),
+		t.extendTaskDeadlineTool(),
 	}
 }

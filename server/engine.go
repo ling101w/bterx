@@ -165,6 +165,7 @@ type Engine struct {
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	watchdogInterval time.Duration
 	sameFamilyRotate func(pinnedID int64) (int64, string)
+	deadlineExtender func(taskID string, addSeconds int) (int64, int, int, error)
 }
 
 func (e *Engine) SetProxyFailureHandler(fn func(string, error)) { e.proxyFailure = fn }

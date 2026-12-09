@@ -22,3 +22,36 @@ func TestNormalizeHeartbeat(t *testing.T) {
 		}
 	}
 }
+
+func TestDeadlineExtensionBounds(t *testing.T) {
+	stepCases := []struct{ in, want int }{
+		{-10, MinDeadlineExtensionSeconds},
+		{0, MinDeadlineExtensionSeconds},
+		{30, MinDeadlineExtensionSeconds},
+		{60, 60},
+		{300, 300},
+		{900, 900},
+		{1800, MaxDeadlineExtensionStepSeconds},
+	}
+	for _, tc := range stepCases {
+		if got := ClampDeadlineExtensionStep(tc.in); got != tc.want {
+			t.Fatalf("ClampDeadlineExtensionStep(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	capCases := []struct{ timeout, want int }{
+		{0, 0},
+		{-60, 0},
+		{600, MinMaxTotalExtensionSeconds},
+		{1200, MinMaxTotalExtensionSeconds},
+		{1800, 1800},
+		{2700, 2700},
+		{3600, 3600},
+		{7200, MaxMaxTotalExtensionSeconds},
+	}
+	for _, tc := range capCases {
+		if got := MaxDeadlineExtensionCap(tc.timeout); got != tc.want {
+			t.Fatalf("MaxDeadlineExtensionCap(%d) = %d, want %d", tc.timeout, got, tc.want)
+		}
+	}
+}

@@ -79,3 +79,77 @@ func TestPausedTaskDoesNotSettleOnTimeout(t *testing.T) {
 		t.Fatal("runFinalPlannerRound must not run on paused task")
 	}
 }
+
+func TestReporterAutoTriggerDisabledEnv(t *testing.T) {
+	t.Setenv("ARTEX_DISABLE_REPORTER", "")
+	if reporterAutoTriggerDisabled() {
+		t.Fatal("expected unset ARTEX_DISABLE_REPORTER to be false")
+	}
+	for _, val := range []string{"0", "false", "no", "off"} {
+		t.Setenv("ARTEX_DISABLE_REPORTER", val)
+		if reporterAutoTriggerDisabled() {
+			t.Fatalf("expected ARTEX_DISABLE_REPORTER=%q to be false", val)
+		}
+	}
+	for _, val := range []string{"1", "true", "TRUE", "yes", "on"} {
+		t.Setenv("ARTEX_DISABLE_REPORTER", val)
+		if !reporterAutoTriggerDisabled() {
+			t.Fatalf("expected ARTEX_DISABLE_REPORTER=%q to be true", val)
+		}
+	}
+
+	// Verify startTriggeredRun suppresses automatic reporter triggers (conversationID==0)
+	// even before dereferencing pg/chatAgent.
+	t.Setenv("ARTEX_DISABLE_REPORTER", "1")
+	s := &Server{triggerQ: map[string][]triggeredRun{}}
+	s.startTriggeredRun("reporter", "工具触发 · report_finding", "body", 1, true, "desc", "goal", 0)
+	if len(s.triggerQ["reporter"]) != 0 {
+		t.Fatalf("expected reporter triggerQ to stay empty when ARTEX_DISABLE_REPORTER=1, got %d", len(s.triggerQ["reporter"]))
+	}
+}
+
+func TestEngineExtendTaskDeadlineGuardsAndClamp(t *testing.T) {
+	e := NewEngine(nil)
+	var seenStep int
+	baseDL := time.Now().Add(5 * time.Minute).Unix()
+	e.deadline.Store("88", baseDL)
+	e.deadlineExtender = func(taskID string, addSeconds int) (int64, int, int, error) {
+		seenStep = addSeconds
+		return baseDL + int64(addSeconds), addSeconds, 1800 - addSeconds, nil
+	}
+
+	// Empty reason rejected.
+	if _, err := e.ExtendTaskDeadline("88", 300, "  "); err == nil {
+		t.Fatal("expected empty reason to fail")
+	}
+	// Clamps <60 -> 60 and updates in-memory e.deadline.
+	res, err := e.ExtendTaskDeadline("88", 15, "dumping table rows")
+	if err != nil {
+		t.Fatalf("expected small step to clamp to 60s and succeed, got %v", err)
+	}
+	if seenStep != db.MinDeadlineExtensionSeconds || res.AddedSeconds != db.MinDeadlineExtensionSeconds {
+		t.Fatalf("expected clamped step %d, got seen=%d res=%+v", db.MinDeadlineExtensionSeconds, seenStep, res)
+	}
+	if v, ok := e.deadline.Load("88"); !ok || v.(int64) != baseDL+int64(db.MinDeadlineExtensionSeconds) {
+		t.Fatalf("expected in-memory deadline updated to %d, got %v", baseDL+int64(db.MinDeadlineExtensionSeconds), v)
+	}
+	// Clamps >900 -> 900.
+	res, err = e.ExtendTaskDeadline("88", 3600, "final exploit chain")
+	if err != nil {
+		t.Fatalf("expected large step to clamp to 900s and succeed, got %v", err)
+	}
+	if seenStep != db.MaxDeadlineExtensionStepSeconds || res.AddedSeconds != db.MaxDeadlineExtensionStepSeconds {
+		t.Fatalf("expected clamped step %d, got seen=%d res=%+v", db.MaxDeadlineExtensionStepSeconds, seenStep, res)
+	}
+	// Paused task rejected.
+	e.Pause("88", agent.AbortWorkPausedByUser)
+	if _, err := e.ExtendTaskDeadline("88", 300, "paused"); err == nil {
+		t.Fatal("expected paused task to reject deadline extension")
+	}
+	e.paused.Delete("88")
+	// Settling task rejected.
+	e.markSettling("88")
+	if _, err := e.ExtendTaskDeadline("88", 300, "settling"); err == nil {
+		t.Fatal("expected settling task to reject deadline extension")
+	}
+}

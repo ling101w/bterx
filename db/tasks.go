@@ -727,6 +727,118 @@ UPDATE tasks
 	return deadline, err
 }
 
+const (
+	MinDeadlineExtensionSeconds     = 60   // 单次最少续时 1 分钟
+	MaxDeadlineExtensionStepSeconds = 900  // 单次最多续时 15 分钟
+	MinMaxTotalExtensionSeconds     = 1800 // 累计总续时上限下界 30 分钟
+	MaxMaxTotalExtensionSeconds     = 3600 // 累计总续时上限上界 60 分钟
+)
+
+// ClampDeadlineExtensionStep clamps one planner deadline extension request to [60s, 900s].
+func ClampDeadlineExtensionStep(addSeconds int) int {
+	if addSeconds < MinDeadlineExtensionSeconds {
+		return MinDeadlineExtensionSeconds
+	}
+	if addSeconds > MaxDeadlineExtensionStepSeconds {
+		return MaxDeadlineExtensionStepSeconds
+	}
+	return addSeconds
+}
+
+// MaxDeadlineExtensionCap computes the cumulative extension allowance for a task
+// configured with timeoutSeconds: clamp(timeoutSeconds, 1800, 3600).
+func MaxDeadlineExtensionCap(timeoutSeconds int) int {
+	if timeoutSeconds <= 0 {
+		return 0
+	}
+	if timeoutSeconds < MinMaxTotalExtensionSeconds {
+		return MinMaxTotalExtensionSeconds
+	}
+	if timeoutSeconds > MaxMaxTotalExtensionSeconds {
+		return MaxMaxTotalExtensionSeconds
+	}
+	return timeoutSeconds
+}
+
+// ExtendDeadline atomically extends an active timeout task's deadline_at by up
+// to addSeconds while keeping the cumulative extension within
+// first_run_at + timeout_seconds + maxTotalExtensionSeconds (leaving
+// timeout_seconds untouched as the original configured budget).
+func (d *DB) ExtendDeadline(id int64, addSeconds, maxTotalExtensionSeconds int) (newDeadline *time.Time, addedSeconds int, remainingCapSeconds int, err error) {
+	step := ClampDeadlineExtensionStep(addSeconds)
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		firstRunAt     *time.Time
+		deadlineAt     *time.Time
+		timeoutSeconds int
+		status         string
+		paused         bool
+		now            time.Time
+	)
+	err = tx.QueryRow(`
+SELECT first_run_at, deadline_at, COALESCE(timeout_seconds, 0), status, paused, now()
+  FROM tasks
+ WHERE id = $1 AND deleted_at IS NULL
+ FOR UPDATE`, id).Scan(&firstRunAt, &deadlineAt, &timeoutSeconds, &status, &paused, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, 0, fmt.Errorf("任务 #%d 不存在或已删除", id)
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if IsTerminal(status) {
+		return nil, 0, 0, fmt.Errorf("任务已处于终态（%s），无法续时", status)
+	}
+	if paused {
+		return nil, 0, 0, fmt.Errorf("任务当前已暂停，无法续时")
+	}
+	if timeoutSeconds <= 0 {
+		return nil, 0, 0, fmt.Errorf("当前任务本身不限时，无需续时")
+	}
+	if firstRunAt == nil || deadlineAt == nil {
+		return nil, 0, 0, fmt.Errorf("任务尚未开始计时，暂无需续时")
+	}
+	capSec := maxTotalExtensionSeconds
+	if capSec <= 0 {
+		capSec = MaxDeadlineExtensionCap(timeoutSeconds)
+	}
+	capDeadline := firstRunAt.Add(time.Duration(timeoutSeconds+capSec) * time.Second)
+	if !capDeadline.After(*deadlineAt) {
+		return nil, 0, 0, fmt.Errorf("已达到本任务累计续时上限（+%ds），无法继续延长", capSec)
+	}
+	base := *deadlineAt
+	if now.After(base) {
+		base = now
+	}
+	next := base.Add(time.Duration(step) * time.Second)
+	if next.After(capDeadline) {
+		next = capDeadline
+	}
+	if !next.After(*deadlineAt) {
+		return nil, 0, 0, fmt.Errorf("已达到本任务累计续时上限（+%ds），无法继续延长", capSec)
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET deadline_at = $2 WHERE id = $1`, id, next); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, 0, err
+	}
+	added := int(next.Sub(*deadlineAt).Seconds())
+	if added < 1 {
+		added = 1
+	}
+	remCap := int(capDeadline.Sub(next).Seconds())
+	if remCap < 0 {
+		remCap = 0
+	}
+	return &next, added, remCap, nil
+}
+
 // DeleteTask preserves the historical behavior: remove the task and its
 // exploration subgraph while retaining global assets.
 func (d *DB) DeleteTask(id int64) error {

@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestPlannerCompactOverviewPreservesWorkerSlots(t *testing.T) {
@@ -31,7 +36,64 @@ func TestCommanderAndWorkerEfficiencyGuidance(t *testing.T) {
 	if !strings.Contains(plannerCommanderInstruction, "精简翻图往返") {
 		t.Fatal("plannerCommanderInstruction missing reduced trace-polling guidance")
 	}
+	if !strings.Contains(plannerCommanderInstruction, ExtendTaskDeadlineToolName) {
+		t.Fatal("plannerCommanderInstruction missing extend_task_deadline guidance")
+	}
 	if !strings.Contains(workerDefaultTmpl, "批量化脚本验证") {
 		t.Fatal("workerDefaultTmpl missing batched script execution guidance")
+	}
+}
+
+func TestExtendTaskDeadlineToolPolicyAndExecution(t *testing.T) {
+	if !plannerToolNames[ExtendTaskDeadlineToolName] {
+		t.Fatalf("%s missing from plannerToolNames", ExtendTaskDeadlineToolName)
+	}
+	foundSeed := false
+	for _, seed := range BuiltinToolSeeds() {
+		if seed.Key == ExtendTaskDeadlineToolName {
+			foundSeed = true
+			break
+		}
+	}
+	if !foundSeed {
+		t.Fatalf("%s missing from BuiltinToolSeeds", ExtendTaskDeadlineToolName)
+	}
+
+	ts := &ToolSet{ts: &db.ExplorationStore{}}
+	var gotAdd int
+	var gotReason string
+	newDL := time.Now().Add(15 * time.Minute).Unix()
+	ts.SetExtendDeadline(func(addSeconds int, reason string) (DeadlineExtensionResult, error) {
+		gotAdd = addSeconds
+		gotReason = reason
+		return DeadlineExtensionResult{
+			AddedSeconds:              addSeconds,
+			NewDeadlineUnix:           newDL,
+			RemainingSeconds:          900,
+			RemainingAllowanceSeconds: 1200,
+		}, nil
+	})
+	tool := ts.extendTaskDeadlineTool()
+
+	// Final round must reject deadline extension.
+	finalCtx := WithTaskClock(context.Background(), TaskClock{DeadlineUnix: time.Now().Unix(), Final: true})
+	res, err := tool.Call(finalCtx, json.RawMessage(`{"add_seconds":300,"reason":"dumping final flag"}`), nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("expected error in Final mode, got res=%+v err=%v", res, err)
+	}
+
+	// Empty reason must reject.
+	res, err = tool.Call(context.Background(), json.RawMessage(`{"add_seconds":300,"reason":"   "}`), nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("expected error on empty reason, got res=%+v err=%v", res, err)
+	}
+
+	// Valid call succeeds with default 300s when add_seconds omitted.
+	res, err = tool.Call(context.Background(), json.RawMessage(`{"reason":"dumping secret_flag rows"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("expected valid extend_task_deadline call to succeed, got res=%+v err=%v", res, err)
+	}
+	if gotAdd != 300 || gotReason != "dumping secret_flag rows" {
+		t.Fatalf("unexpected callback args: add=%d reason=%q", gotAdd, gotReason)
 	}
 }

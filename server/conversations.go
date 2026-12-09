@@ -7,9 +7,11 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -722,7 +724,28 @@ func (s *Server) StartTriggeredRunWithConversation(agentKey, title, message stri
 	s.startTriggeredRun(agentKey, title, message, taskID, mergeable, taskDesc, taskGoal, conversationID)
 }
 
+var reporterDisabledLogOnce sync.Once
+
+// reporterAutoTriggerDisabled reports whether background automatic triggers for
+// the built-in "reporter" agent are suppressed via ARTEX_DISABLE_REPORTER (e.g.
+// during CTF/benchmark runs where report drafting burns tokens without value).
+// Manual user-initiated reporter runs (conversationID > 0) remain enabled.
+func reporterAutoTriggerDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_DISABLE_REPORTER"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) startTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string, conversationID int64) {
+	if agentKey == "reporter" && conversationID == 0 && reporterAutoTriggerDisabled() {
+		reporterDisabledLogOnce.Do(func() {
+			log.Printf("[reporter] ARTEX_DISABLE_REPORTER 已开启，已跳过后台自动报告撰写触发器（手动触发不受影响）")
+		})
+		return
+	}
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}
