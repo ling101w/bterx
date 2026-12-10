@@ -79,7 +79,14 @@ type Worker struct {
 	// subtaskProvFn resolves an optional fast/cheap provider for delegate_subtask
 	// 1-level sub-workers so heavy side-jobs do not burn flagship model quota.
 	subtaskProvFn func() (llm.Provider, string)
+	// cfgResolver & usageRecorder wire external Coding-Agent runtimes (e.g. pi --mode rpc)
+	// directly into bterx's multi-profile LLM selection and llm_usage metering.
+	cfgResolver   WorkerConfigResolver
+	usageRecorder WorkerUsageRecorder
 }
+
+func (w *Worker) SetConfigResolver(fn WorkerConfigResolver) { w.cfgResolver = fn }
+func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)   { w.usageRecorder = fn }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the
@@ -289,6 +296,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
+		"\n**本地知识检索（kb_query，零常驻负担）**：摸清目标技术栈或遇到持续卡点时，可调用 `kb_query` 检索 `knowledge/` 与 `skills/` 下的结构化核查清单（传 `*` 列目录，传关键词取精简片段）。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -456,9 +464,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.WorkerTools(), w.extraTools...)
-	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
-	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
-	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	base = append(base, NewKBQueryTool(w.workDir))
+	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
@@ -579,6 +586,24 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	input := overview
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
+	}
+
+	if piWorkerEnabled() && w.cfgResolver != nil {
+		piInput := input
+		if freshRelay {
+			piInput += RenderWorkpadBlock(workpad)
+			emitWrap(db.Activity{
+				Kind:    "text",
+				Summary: fmt.Sprintf("[Workpad] 清爽换班接力 (r%d)：已加载局部战术黑板（%s）", relaySeg, WorkpadDigest(workpad)),
+				Detail:  WorkpadDigest(workpad),
+			})
+		} else if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
+			piInput += RenderWorkpadBlock(workpad)
+		}
+		if message != "" {
+			piInput += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
+		}
+		return w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, proxyAddr, sysBody, piInput, maxDur, settleWrapUpPrompt)
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。

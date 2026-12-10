@@ -674,6 +674,15 @@ type steerHooks struct {
 	label string
 }
 
+// DrainSteer drains one queued Planner steer_work message (if any), allowing
+// external Coding-Agent worker runtimes (e.g. pi --mode rpc) to forward live steers.
+func (h steerHooks) DrainSteer() (string, bool) {
+	if h.drain == nil {
+		return "", false
+	}
+	return h.drain()
+}
+
 // 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
 // 内置默认(norma/llm/openai.go 的 emptyResponseRetries)保持一致——两层共用同一个
 // 旋钮，不配置时的行为也该对齐。解析见 Engine.emptyTurnNudgeLimit。

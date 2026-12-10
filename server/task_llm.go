@@ -191,6 +191,54 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	return agent.Config{}, false
 }
 
+// activeProfileConfig resolves the active LLM config together with a human-readable
+// profile label so external worker runtimes (e.g. pi --mode rpc) can configure their
+// isolated models.json and attribute llm_usage rows accurately.
+func (r *taskLLMRuntime) activeProfileConfig() (agent.Config, string, bool) {
+	cfg, ok := r.activeCfg()
+	if !ok {
+		return agent.Config{}, "", false
+	}
+	if r.pinProfileID != nil {
+		if p, err := r.s.m.pg.ProfileByID(*r.pinProfileID); err == nil && p != nil {
+			return cfg, p.Name, true
+		}
+	}
+	if taskNum, err := parseTaskID(r.taskID); err == nil {
+		if pt, err := r.s.m.pg.GetTask(taskNum); err == nil && pt != nil && pt.ActiveLLMProfileID != nil {
+			if p, err := r.s.m.pg.ProfileByID(*pt.ActiveLLMProfileID); err == nil && p != nil {
+				return cfg, p.Name, true
+			}
+		}
+	}
+	return cfg, cfg.Model, true
+}
+
+func (s *Server) recordExternalLLMUsage(taskID, expID int64, worker, model, profileName string, latencyMs, inTok, outTok, cacheRead, cacheWrite int, status string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	tid := ""
+	if taskID > 0 {
+		tid = strconv.FormatInt(taskID, 10)
+	}
+	if err := s.m.pg.InsertLLMUsage(&db.LLMUsage{
+		TaskID:        tid,
+		ExplorationID: expID,
+		Worker:        worker,
+		Model:         model,
+		ProfileName:   profileName,
+		LatencyMs:     latencyMs,
+		InputTokens:   inTok,
+		OutputTokens:  outTok,
+		CacheRead:     cacheRead,
+		CacheWrite:    cacheWrite,
+		Status:        status,
+	}); err != nil {
+		log.Printf("[llm_usage] record external usage failed: %v", err)
+	}
+}
+
 // nonStreaming reports whether the task's currently-active LLM source is set to
 // non-streaming. Unresolvable → streaming (false), the safe default.
 func (r *taskLLMRuntime) nonStreaming() bool {
@@ -596,6 +644,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	wk.SetSubtaskProvider(s.subtaskFastProvider)     // delegate_subtask 默认走快模型，减轻旗舰上下文与费用
+	wk.SetConfigResolver(workerRuntime.activeProfileConfig)
+	wk.SetUsageRecorder(s.recordExternalLLMUsage)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -709,6 +759,8 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetWebSearch(s.webSearchFor("worker"))
 	worker.SetConstraintInject(s.constraintInjectWorker)
 	worker.SetSubtaskProvider(s.subtaskFastProvider)
+	worker.SetConfigResolver(runtime.activeProfileConfig)
+	worker.SetUsageRecorder(s.recordExternalLLMUsage)
 	bundle.pinnedWorkers[id] = worker
 	return worker, nil
 }

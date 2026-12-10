@@ -1,0 +1,264 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+func TestBuildPiModelsJSONAndEnv(t *testing.T) {
+	raw, lvl, err := buildPiModelsJSON(Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         "http://127.0.0.1:8789/v1/",
+		APIKey:          "sk-test-1",
+		Model:           "deepseek-v4.1-flash",
+		ReasoningEffort: "high",
+	})
+	if err != nil {
+		t.Fatalf("buildPiModelsJSON deepseek: %v", err)
+	}
+	if lvl != "high" {
+		t.Fatalf("expected thinking level high, got %q", lvl)
+	}
+	if !strings.Contains(string(raw), `"thinkingFormat": "reasoning_effort"`) || !strings.Contains(string(raw), `"baseUrl": "http://127.0.0.1:8789/v1"`) {
+		t.Fatalf("unexpected deepseek models.json: %s", string(raw))
+	}
+
+	rawZai, lvlZai, err := buildPiModelsJSON(Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         "http://127.0.0.1:8789/v1",
+		APIKey:          "sk-test-2",
+		Model:           "glm-5.4",
+		ReasoningEffort: "high",
+		ThinkingType:    "enabled",
+	})
+	if err != nil {
+		t.Fatalf("buildPiModelsJSON glm: %v", err)
+	}
+	if lvlZai != "high" || !strings.Contains(string(rawZai), `"thinkingFormat": "zai"`) {
+		t.Fatalf("unexpected glm models.json (lvl=%q): %s", lvlZai, string(rawZai))
+	}
+
+	env := buildPiEnv([]string{"PATH=/usr/bin", "HTTP_PROXY=http://old:8080"}, "", "", "/tmp/ag", "http://127.0.0.1:9999", "tok123")
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "http://old:8080") {
+		t.Fatalf("stale HTTP_PROXY should be stripped when proxyAddr is empty")
+	}
+	for _, want := range []string{"NO_PROXY=127.0.0.1,localhost,::1", "PI_CODING_AGENT_DIR=/tmp/ag", "BTERX_BRIDGE_URL=http://127.0.0.1:9999", "BTERX_BRIDGE_TOKEN=tok123"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in env: %s", want, joined)
+		}
+	}
+}
+
+func TestPiBridgeServerAuthAndDispatch(t *testing.T) {
+	called := false
+	custom := readTool("custom_ping", "Ping test tool", obj(map[string]any{"msg": str("text")}, "msg"), func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+		called = true
+		var in struct {
+			Msg string `json:"msg"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		return actool.Text("PONG:" + in.Msg), nil
+	})
+	// Bash should be filtered out because pi provides native bash.
+	tools := []actool.CoreTool{actool.NewBash(), custom}
+	srv, err := startPiBridgeServer(context.Background(), tools, t.TempDir())
+	if err != nil {
+		t.Fatalf("startPiBridgeServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Unauthorized must fail with 401
+	resp, err := http.Get(srv.url + "/tools")
+	if err != nil {
+		t.Fatalf("GET /tools: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+
+	// Authorized /tools returns only custom_ping (not Bash)
+	req, _ := http.NewRequest(http.MethodGet, srv.url+"/tools", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authorized GET /tools: %v", err)
+	}
+	defer resp.Body.Close()
+	var listBody struct {
+		Tools []piBridgeToolSpec `json:"tools"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listBody); err != nil {
+		t.Fatalf("decode /tools: %v", err)
+	}
+	if len(listBody.Tools) != 1 || listBody.Tools[0].Name != "custom_ping" {
+		t.Fatalf("expected only custom_ping, got %+v", listBody.Tools)
+	}
+
+	// Authorized /call dispatches to Go tool
+	callReq, _ := http.NewRequest(http.MethodPost, srv.url+"/call", strings.NewReader(`{"name":"custom_ping","arguments":{"msg":"hello"}}`))
+	callReq.Header.Set("Authorization", "Bearer "+srv.token)
+	callReq.Header.Set("Content-Type", "application/json")
+	callResp, err := http.DefaultClient.Do(callReq)
+	if err != nil {
+		t.Fatalf("POST /call: %v", err)
+	}
+	defer callResp.Body.Close()
+	var callBody struct {
+		IsError bool   `json:"is_error"`
+		Text    string `json:"text"`
+	}
+	if err := json.NewDecoder(callResp.Body).Decode(&callBody); err != nil {
+		t.Fatalf("decode /call: %v", err)
+	}
+	if !called || callBody.IsError || callBody.Text != "PONG:hello" {
+		t.Fatalf("unexpected call result: called=%v body=%+v", called, callBody)
+	}
+}
+
+func TestExecuteWithPiEndToEndMockRPC(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(workDir, "runs", "t1", "i7")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a fake pi executable (python3 script) speaking the real pi RPC JSONL protocol
+	// and invoking the live Go HTTP bridge /tools and /call endpoints.
+	fakePi := filepath.Join(tmp, "fake-pi")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+bridge = os.environ["BTERX_BRIDGE_URL"]
+tok = os.environ["BTERX_BRIDGE_TOKEN"]
+headers = {"Authorization": "Bearer " + tok, "Content-Type": "application/json"}
+
+# Verify /tools and /call against live Go bridge
+req = urllib.request.Request(bridge + "/tools", headers=headers)
+with urllib.request.urlopen(req, timeout=5) as r:
+    tools = json.loads(r.read().decode())["tools"]
+assert any(t["name"] == "mock_bridge_tool" for t in tools), tools
+
+call_data = json.dumps({"name": "mock_bridge_tool", "arguments": {"val": "ok"}}).encode()
+creq = urllib.request.Request(bridge + "/call", data=call_data, headers=headers, method="POST")
+with urllib.request.urlopen(creq, timeout=5) as r:
+    cres = json.loads(r.read().decode())
+assert cres["text"] == "BRIDGED:ok", cres
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id", "")
+    print(json.dumps({"id": cid, "type": "response", "command": ctype, "success": True}), flush=True)
+    if ctype == "prompt":
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        print(json.dumps({"type": "turn_start"}), flush=True)
+        print(json.dumps({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "mock_bridge_tool", "args": {"val": "ok"}}), flush=True)
+        print(json.dumps({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "mock_bridge_tool", "result": {"content": [{"type": "text", "text": "BRIDGED:ok"}]}, "isError": False}), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [
+                    {"type": "thinking", "thinking": "checked bridge"},
+                    {"type": "text", "text": "Completed mock intent via pi"}
+                ],
+                "usage": {"input": 1200, "output": 150, "cacheRead": 400, "cacheWrite": 0}
+            }
+        }), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	w := NewWorker(nil, "deepseek-v4.1-flash", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:          llm.FormatOpenAI,
+			BaseURL:         "http://127.0.0.1:8789/v1",
+			APIKey:          "sk-ephemeral",
+			Model:           "deepseek-v4.1-flash",
+			ReasoningEffort: "high",
+		}, "DeepSeek-V4.1-Flash", true
+	})
+
+	var (
+		usageMu    sync.Mutex
+		usageCalls int
+		gotIn      int
+		gotOut     int
+		gotModel   string
+	)
+	w.SetUsageRecorder(func(taskID, expID int64, worker, model, profileName string, latencyMs, inTok, outTok, cacheRead, cacheWrite int, status string) {
+		usageMu.Lock()
+		defer usageMu.Unlock()
+		usageCalls++
+		gotIn += inTok
+		gotOut += outTok
+		gotModel = model
+	})
+
+	bridgeHit := false
+	mockTool := readTool("mock_bridge_tool", "mock", obj(map[string]any{"val": str("v")}, "val"), func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+		bridgeHit = true
+		var in struct {
+			Val string `json:"val"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		return actool.Text("BRIDGED:" + in.Val), nil
+	})
+
+	var acts []db.Activity
+	emitWrap := func(a db.Activity) { acts = append(acts, a) }
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 7, Payload: json.RawMessage(`{"summary":"test pi worker"}`)}
+
+	reason, _, err := w.executeWithPi(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		[]actool.CoreTool{mockTool}, nil, emitWrap,
+		runDir, "exp1-worker-i7", "", "sys prompt", "start task", 15*time.Second, settleWrapUpPrompt,
+	)
+	if err != nil {
+		t.Fatalf("executeWithPi failed: %v", err)
+	}
+	if reason != harness.ReasonCompleted {
+		t.Fatalf("expected ReasonCompleted, got %q", reason)
+	}
+	if !bridgeHit {
+		t.Fatalf("expected Go bridge tool to be invoked by pi subprocess")
+	}
+	if usageCalls != 1 || gotIn != 1200 || gotOut != 150 || gotModel != "deepseek-v4.1-flash" {
+		t.Fatalf("unexpected usage recording: calls=%d in=%d out=%d model=%q", usageCalls, gotIn, gotOut, gotModel)
+	}
+	// Ephemeral models.json (containing API key) must be removed after exit.
+	if _, statErr := os.Stat(filepath.Join(runDir, ".pi-agent", "models.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected ephemeral models.json to be cleaned up")
+	}
+	kinds := map[string]int{}
+	for _, a := range acts {
+		kinds[a.Kind]++
+	}
+	for _, want := range []string{"tool_use", "tool_result", "thinking", "text", "result"} {
+		if kinds[want] == 0 {
+			t.Fatalf("missing expected activity kind %q in %+v", want, kinds)
+		}
+	}
+}
