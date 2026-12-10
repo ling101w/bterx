@@ -291,7 +291,7 @@ func artifactSpec(dir string) string {
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。" +
-		"\n**任务目录隔离红线**：严禁扫描或读取父目录（`../`、其他 `tasks/<id>` 目录或 `/tmp` 中历史任务残留文件/日志），严禁将历史任务或本地日志中残留的凭据/标志当作当前目标产物写回或提交。" +
+		"\n**任务目录隔离红线**：严禁扫描或读取父目录（`../`、其他 `tasks/<id>` 目录或 `/tmp` 中历史任务残留文件/日志），严禁将历史任务或本地日志中残留的凭据/标志当作当前目标产物写回或提交。**例外（只读白名单）**：允许只读查阅 `kb_query` 返回的离线知识库文件与配置的只读字典目录（`wordlists/`）。" +
 		"\n**自主闭环与反假阴性硬纪律**：围绕当前目标保持端到端自主纵深推进，边探索边用 `record_fact` 增量留痕；未命中/失败时严禁写“此路不通/已穷尽/不存在/勿再试”类绝对否定结论，必须客观记录“已试 X、观察到 Y、未达成 Z（失败边界）”。" +
 		"\n**大输出自动落盘**：单次工具输出过大时会自动落盘到 `.tool-results/`（或 `cmd-output/`）并仅返回首尾预览；严禁把整份落盘文件直接读进上下文，优先用 `grep` 定位再用 `read(offset, limit)` 分段读取。" +
 		"\n**专项副手（delegate_subtask，强烈建议优先使用）**：遇到以下高上下文消耗或重检索脏活时，**优先调用 `delegate_subtask`** 委派 1 层短命副手（独立上下文、便宜快模型、同目录、≤5 分钟、每轮租约限 6 次，支持用 `tasks` 数组同轮**并行派发最多 3 个**不同角色副手），拿回精炼证据后再由你复核落库，避免撑爆主上下文或打断主线手感：" +
@@ -299,7 +299,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
-		"\n**本地知识检索（kb_query，零常驻负担）**：摸清目标技术栈或遇到持续卡点时，可调用 `kb_query` 检索 `knowledge/` 与 `skills/` 下的结构化核查清单（传 `*` 列目录，传关键词取精简片段）。" +
+		"\n**本地知识检索（kb_query，两段式按需精读）**：摸清目标技术栈或遇到持续卡点时，优先调 `kb_query` 检索离线知识库（HackTricks / PayloadsAllTheThings / 自定义卡片；传 `*` 看目录与字典路径，传关键词取命中文件绝对路径+预览）；命中高相关文档后，务必用原生 `read(path, offset, limit)` 或 `grep` 精读关键章节（核心绕过与边界细节常在文档中后段）。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -320,12 +320,26 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
+func workerKnowledgeAndWordlistsNote(dataDir string) string {
+	var parts []string
+	if dirs := resolveKBDirs(dataDir); len(dirs) > 0 {
+		parts = append(parts, "只读离线知识库根目录："+strings.Join(dirs, ", "))
+	}
+	if wl := resolveWordlistsDir(dataDir); wl != "" {
+		parts = append(parts, "只读精选字典目录（web/passwords/usernames）："+wl)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\n**已挂载只读参考路径（白名单放行）**：" + strings.Join(parts, "；")
+}
+
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerKnowledgeAndWordlistsNote(dataDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
