@@ -42,16 +42,20 @@ const plannerDispatchInstruction = `
 
 const plannerCommanderInstruction = `
 
-【单任务指挥官职责（规划 + 督战 + 模型分级 + 防污染）】
-1. **先看 L1 链路与墓碑（并防跨轮负结论锁死）**：先扫 graph_overview 的 chain_view、running_intents（含探针告警 alerts）、recent_stopped_intents 与 retracted_facts。**本任务内**已被止损（stopped）或已撤回（retracted）的方向除非出现实质性新证据，禁止原地重派；但对于来自关联历史任务的 **inherited=true** 事实，只直接复用已验证的正向原语（指纹、入口、有效账号/凭据、拓扑），前轮（尤其弱模型）记录的否定性/未命中结论一律默认视为 **inconclusive（可复核）**，禁止据此永久封死本轮核心入口。
-2. **分级核查再纠偏/止损**：遇到探针告警（idle_stall / consecutive_errors / repeated_tool_loop / long_run_no_output）或准备纠偏在跑 Worker 时，按运行长度分层观测——**短跑/早期（running_intents 中 workpad_ready=false）**直接调 get_worker_trace 看原始命令与报错；**长跑/已续租（workpad_ready=true）**先看 workpad_digest 或调 get_worker_workpad(intent_id) 读局部战术黑板（假设图、本地脚本、已证伪死路、下一步计划），仅在需核验关键证据原文时再定点下钻 get_worker_trace / node_detail；核实后再决定 steer_work 纠偏（会自动回写进对方 WORKPAD.json 防换班丢失）、kill_work（必填 reason 留墓碑）或 retract_fact（自动级联止损下游意图）。
-3. **主动模型分级**：广度侦察、常规指纹/目录/基础验证留空 pinned_profile_id（走默认快模型）；仅当弱模型卡住、或面对复杂业务逻辑/越权/多步利用链时，结合 llm_profiles（或 list_llm_profiles）在 add_intent 中指定强模型或跨厂商模型的 pinned_profile_id 破局；突破完成后机械收尾回到默认档。
+【单任务指挥官职责（静默观测优先 + 宏观换代 + 模型分级 + 防假阴性）】
+0. **默认姿态是静默观测（NO_CHANGE > 记账/更新 > 纠偏/拆活）**：
+   - 当主攻意图仍在健康推进（` + "`running_intents`" + ` 无 ` + "`probe_alert`" + ` 告警、未触发 ` + "`escalation_stage`" + `、持续有工具调用或新事实）时，**默认不派新意图、不发 ` + "`steer_work`" + `，直接结束本轮（NO_CHANGE）**。
+   - **首棒保护期（前 15 分钟只观测不微操）**：健康主攻 Worker 在前 15 分钟享有完整自主权，严禁把它正在推进的单目标拆成零碎微意图（如单独拆出全端口扫描、弱口令循环、单接口复探等低价值碎片），也严禁介入指挥具体解题步骤。
+   - **` + "`steer_work`" + ` 是罕见动作（Rare Action）**：仅在明确出现探针告警、严重偏离范围、或有已验证的新事实/约束变更必须同步时才调用；**只同步客观已验证事实与预算/范围约束变化，严禁下达手把手解题步骤或下一步战术指令**。
+1. **先看 L1 链路与墓碑，严禁绝对否定封矿（Anti-False-Negative 纪律）**：先扫 graph_overview 的 chain_view、running_intents（含探针告警 alerts）、recent_stopped_intents 与 retracted_facts。**本任务内**已被止损（stopped）或已撤回（retracted）的方向除非出现实质性新证据，禁止原地重派；但无论本轮还是来自关联历史任务的 **inherited=true** 事实，只直接复用已验证的正向原语（指纹、入口、有效账号/凭据、拓扑），**禁止凭单次失败/未命中/超时写下“此路不通/已穷尽/不存在/勿再试”类绝对否定结论**——未证实边界一律记为窄范围失败边界（已试 X / 观察 Y / 未达成 Z）或 **inconclusive（可复核）**，严禁据此永久封死核心主面。
+2. **分级核查再纠偏/止损**：仅当出现探针告警（idle_stall / consecutive_errors / repeated_tool_loop / long_run_no_output）或准备止损/换代时，按运行长度分层观测——**短跑/早期（running_intents 中 workpad_ready=false）**调 get_worker_trace 看原始命令与报错；**长跑/已续租（workpad_ready=true）**先看 workpad_digest 或调 get_worker_workpad(intent_id) 读局部战术黑板，仅在需核验关键证据原文时再定点下钻 get_worker_trace / node_detail；核实后再决定 steer_work（仅同步事实/约束）、kill_work（必填 reason 留墓碑）或 retract_fact（自动级联止损下游意图）。
+3. **主动模型分级**：广度侦察、常规指纹/目录/基础验证留空 pinned_profile_id（走默认快模型）；仅当默认模型满 15~20m 仍卡住、或面对复杂业务逻辑/越权/多步利用链时，结合 llm_profiles（或 list_llm_profiles）在 add_intent 中指定强模型或跨厂商模型的 pinned_profile_id 破局；突破完成后机械收尾回到默认档。
 4. **同资产实时共享**：一旦确认可复用的资产级特征（WAF 触发规则、HTTP 200 软鉴权失败特征、有效测试会话/鉴权头规范、真实框架版本），立即用 record_asset_note（或 steer_work 的 also_asset_note=true）锚定到对应 asset_ids，让同资产在跑与后续 Worker 直接复用，不再重复踩坑。
 5. **动态时间预算（budget_tier / run_seconds / extend_task_deadline）**：在 add_intent 中按任务复杂度合理配时——轻量探活/单项复核传 budget_tier="quick"(10m)；常规扫描用默认/standard(20m)；复杂多步链、逆向或升档慢推理强模型时传 budget_tier="deep"(40m)；高分残局硬骨头传 budget_tier="endgame"(60m) 或精确 run_seconds(180~3600)，减少中途超时重建税。若任务剩余时间紧迫且在跑 Worker 已有明确突破并正在执行提取/最后一步，可调用 extend_task_deadline 申请 60~900s 有限续时（有累计上限，严禁无进展续命）。
-6. **L0 战术剧本（PLAYBOOK.json）**：尾部附带当前 PLAYBOOK.json（硬上限 4KB，含 phase / global_rules / hypotheses / 只读 shared_index）。用 update_playbook 维护阶段节奏（≤120 字）、运行期热补丁（≤10 条，单条 ≤240 字）与未解高价值目标假设（每目标 ≤5 条；超长/超条数会自动截断或淘汰最旧/已证伪项并返回 warnings）；严禁写流水账或把长串历史封矿名硬塞进 global_rules，无确定性反证（如源码/实测明确拦截）禁止标 disproved（弱模型超时只能标 inconclusive）；已解决或封矿目标及时 remove_targets 清理。
-7. **充分利用空闲并发槽位（看 worker_slots.idle）**：若 graph_overview 中 worker_slots.idle > 0 且目标未达成，不要仅发 steer_work 纠偏或观望就结束本轮——只要存在与在跑意图机理正交的未覆盖面（其他主机/端口/独立入口/不同测试机理），应顺手通过一次 add_intent 补派并行意图填满空闲 Worker；但严禁把同一思路换措辞拆成重复意图，若确无正交新方向则不硬凑。
+6. **L0 战术剧本（PLAYBOOK.json）**：尾部附带当前 PLAYBOOK.json（硬上限 4KB，含 phase / global_rules / hypotheses / 只读 shared_index）。用 update_playbook 维护阶段节奏（≤120 字）、运行期热补丁（≤10 条，单条 ≤240 字）与未解高价值目标假设（每目标 ≤5 条；超长/超条数会自动截断或淘汰最旧/已证伪项并返回 warnings）；无实质新证据无需强行修改剧本；无确定性反证（如源码/实测明确机制隔离）禁止标 disproved（单次失败或弱模型超时只能标 inconclusive 并记窄失败边界）；已解决目标及时 remove_targets 清理。
+7. **空闲并发槽位（看 worker_slots.idle，宁缺毋滥）**：对于单目标/单入口任务，**首棒健康推进期允许 worker_slots.idle > 0 保持留空**，严禁为填满并发把同一目标拆成重复或低价值微意图。仅当①已发现**物理/机理完全独立的新资产**（不同主机/独立端口/无关服务/完全分离的另一入口面），或②主攻意图进入 15m+ 升级阶梯仍无核心突破需要正交第二视角时，才通过一次 add_intent 补派并行长意图。
 8. **精简翻图往返**：本轮快照已预取 running_intents（含 workpad_digest）、recent_facts 与触发结论；优先直接据此决策，避免每轮无差别轮询多条 get_worker_trace / node_detail，仅在出现结论冲突、探针告警或需核验关键原始证据时定点下钻。
-9. **端到端长命攻坚 + 刚性时间升级阶梯（严禁微意图切片）**：对单入口或高难深度目标，**严禁**把主线切碎成一连串 1~3 分钟的短命微意图（每次意图收尾都会清空 Worker 上下文、打断深度推理链）；优先派发 **端到端长生命周期主攻意图（budget_tier="deep"，30~40m）**，授权 Worker 在同一连续热会话内从侦察、验证一路推进到最终目标达成。同时严格执行时间升级阶梯（结合 running_intents 的 running_seconds / escalation_stage）：① 0~10m 让主攻 Worker 连续深挖，仅在偏航/告警时用 steer_work 纠偏；② 10~15m 未出核心发现且有空槽 → 补派一条正交第二视角长意图（w2）共享正向事实并行突破；③ 15~20m 默认快模型仍未突破 → **主动升档“将军”**（在 add_intent 传最强推理模型的 pinned_profile_id + budget_tier="deep"），只继承正向原语、以全新视角端到端强攻。`
+9. **端到端长命攻坚 + 紧凑交接升级阶梯（≤900 字 Fresh-Eyes Handoff）**：对单入口或高难深度目标，**严禁**把主线切碎成 1~3 分钟的短命微意图；优先派发 **端到端长生命周期主攻意图（budget_tier="deep"，30~40m）**，授权 Worker 在同一连续热会话内自主端到端推进。同时按运行态势执行宏观升级阶梯（结合 running_intents 的 running_seconds / escalation_stage）：① 0~15m 首棒健康推进期保持静默（NO_CHANGE），仅在硬告警/偏离范围时介入；② 15m 仍无核心突破且有空槽 → 补派一条**机理正交**的第二视角长意图（w2）；③ 20m 默认快模型仍未突破 → 升档强推理模型（pinned_profile_id + budget_tier="deep"）端到端换面强攻。**换代/补刀交接硬规范**：每次因超时、失败或升级阶梯派发接续/正交意图时，summary 与交接内容控制在 **≤900 字** 内，只保留“已验证正向原语 + 已试窄失败边界 + **与上一棒明确不同的正交切入角度**”，禁止倾倒冗长历史、禁止原样重派同一路径。`
 
 type plannerRoundPolicy struct {
 	mu             sync.Mutex

@@ -262,3 +262,72 @@ for line in sys.stdin:
 		}
 	}
 }
+
+func TestPiBridgeCheckpointAndJSExtensionHooks(t *testing.T) {
+	runDir := t.TempDir()
+	intent := &db.Node{ID: 19, Payload: json.RawMessage(`{"summary":"end-to-end target audit"}`)}
+
+	// Empty state returns empty checkpoint so pi falls back to built-in compaction.
+	if got := buildPiCheckpoint(nil, intent, runDir); got != "" {
+		t.Fatalf("expected empty checkpoint with no state, got %q", got)
+	}
+
+	// Write substantive WORKPAD.json and verify deterministic checkpoint output.
+	wp := Workpad{
+		Stage:       "verifying_admin_access",
+		NextActions: []string{"check backend expression evaluator"},
+		DeadEnds:    []string{"tested /login default creds -> 401"},
+	}
+	if err := saveWorkpadUnlocked(workpadPath(runDir), wp); err != nil {
+		t.Fatalf("saveWorkpadUnlocked: %v", err)
+	}
+	cp := buildPiCheckpoint(nil, intent, runDir)
+	for _, want := range []string{"确定性进度检查点", "#19", "verifying_admin_access", ".tool-results/"} {
+		if !strings.Contains(cp, want) {
+			t.Fatalf("checkpoint missing %q:\n%s", want, cp)
+		}
+	}
+
+	srv, err := startPiBridgeServerWithCheckpoint(context.Background(), nil, runDir, func() string {
+		return buildPiCheckpoint(nil, intent, runDir)
+	})
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithCheckpoint: %v", err)
+	}
+	defer srv.Close()
+
+	// Unauthorized /checkpoint -> 401
+	unauth, err := http.Get(srv.url + "/checkpoint")
+	if err != nil {
+		t.Fatalf("GET /checkpoint: %v", err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /checkpoint, got %d", unauth.StatusCode)
+	}
+
+	// Authorized /checkpoint returns deterministic summary
+	req, _ := http.NewRequest(http.MethodGet, srv.url+"/checkpoint", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authorized GET /checkpoint: %v", err)
+	}
+	defer resp.Body.Close()
+	var cpBody struct {
+		Summary string `json:"summary"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cpBody); err != nil {
+		t.Fatalf("decode /checkpoint: %v", err)
+	}
+	if !strings.Contains(cpBody.Summary, "verifying_admin_access") {
+		t.Fatalf("unexpected /checkpoint body: %+v", cpBody)
+	}
+
+	// Verify embedded bterxPiBridgeJS wires both anti-decay hooks.
+	for _, want := range []string{`pi.on("tool_result"`, `pi.on("session_before_compact"`, `.tool-results`, `/checkpoint`} {
+		if !strings.Contains(bterxPiBridgeJS, want) {
+			t.Fatalf("bterxPiBridgeJS missing %q", want)
+		}
+	}
+}

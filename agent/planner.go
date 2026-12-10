@@ -231,7 +231,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "probe_alert":
 			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "fact_fanout":
-			b.WriteString(fmt.Sprintf("\n- 【早期并发拆活】意图 #%d（%s）刚产出新事实，且%s。请先看 recent_facts 与 worker_slots：若存在与在跑意图机理正交的未覆盖方向（其他主机/端口/独立入口/不同测试面），请趁本轮立即 add_intent 补派并行分支填满空闲 Worker（严禁重复已在跑方向；确无独立新方向则无需硬凑）。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）刚登记新资产/关键发现，且%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("新事实 id：%s。", fids))
 			}
@@ -242,7 +242,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【时间升级阶梯触发】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展：若 15 分钟仍卡死且有空闲槽位，补派一条机理正交的长意图（w2）并行突破；若默认快模型已满 20 分钟未出核心成果，请从 llm_profiles 挑选最强旗舰推理模型（pinned_profile_id）+ budget_tier=\"deep\" 派发端到端强攻意图（仅复用正向已验证原语，以 fresh eyes 重新审视核心主面）。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【时间升级阶梯触发】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展：若 15 分钟仍卡住且有空闲槽位，补派一条**机理正交**的长意图（w2）并行突破；若默认快模型已满 20 分钟未出核心成果，请从 llm_profiles 挑选强推理模型（pinned_profile_id）+ budget_tier=\"deep\" 派发端到端换面意图。交接包严格控制在 ≤900 字：只写已验证正向原语 + 已试窄失败边界 + 与上一棒明确不同的切入角度（禁止原样重派）。", ev.IntentID, sm, ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -265,6 +265,9 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 // planner can jump straight to the round's incremental facts. Empty (best-effort) when
 // the intent yielded no facts or the lookup fails.
 func factIDsYielded(ts *db.ExplorationStore, id int64) string {
+	if ts == nil || ts.ID() <= 0 || id <= 0 {
+		return ""
+	}
 	ids, err := ts.FactsYielded(id)
 	if err != nil || len(ids) == 0 {
 		return ""
@@ -278,6 +281,9 @@ func factIDsYielded(ts *db.ExplorationStore, id int64) string {
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
 func intentSummary(ts *db.ExplorationStore, id int64) string {
+	if ts == nil || ts.ID() <= 0 || id <= 0 {
+		return "?"
+	}
 	n, err := ts.GetNode(id)
 	if err != nil || n == nil {
 		return "?"
@@ -362,16 +368,15 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 任务目标：{{.Goal}}
 
 **本轮该产出几个意图（先想清楚这条）**：
-- **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
-- 硬底线之外，**产出 0 个意图是正常结果，但要有正当理由**（不是"少派更稳"的默认）：①**已覆盖**——你想到的方向都已被仍在 open/running 的意图处理（换措辞重复生成已存在的意图是严重错误）；②**等待依赖**——下一步依赖当前在跑 work 的产出、而它还没出来（此时硬派会让下游拿不到前置而空转，应等下次唤醒图更新后再派）。
-- 反过来：确有【未覆盖、且不依赖在跑 work】的新方向，或目标未达成且范围内仍有未测面，就该派——别把 0 意图当偷懒的默认。
+- **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的端到端意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条正交新方向或换面续派。
+- **健康在跑默认 NO_CHANGE（严禁微操切片）**：只要已有健康的端到端主攻意图在 ` + "`running_intents`" + ` 中推进（无探针告警、未到 15m 升级阶梯），**产出 0 个意图（NO_CHANGE）是默认且正确的选择**——不要把单目标拆碎成多个并行的低价值微意图，也不要用 ` + "`steer_work`" + ` 干涉 Worker 的具体步骤；仅当发现了**物理/机理完全独立的新资产**（不同主机/独立端口/无关服务），或需要等待前置依赖完成后的宏观接续时，才派发新意图。
 
 **每次唤醒的决策流程**：
 
 1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产默认按任务隔离**（仅本任务及明确关联任务；用户开启「共享全局资产」后可查询全库）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
-   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
+   - **否定/存疑观察（防假阴性）**：recent_facts 中的未命中记录仅代表**窄范围失败边界（已试 X / 观察 Y / 未达成 Z）**，绝不等于“主线已死/此路不通”。只有具备确定性反证（源码/配置明确隔离、服务确未启用）且 confidence=observed 时才视为该具体子路径封住；单次试探未命中、报错、超时或 confidence=inferred 一律按 ` + "`inconclusive`" + ` 处理，允许后续换手法或升档强模型复核。
    - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产是否共享由用户设置决定，不能自行开启；共享不代表扩大测试授权。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
@@ -542,7 +547,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
 	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
 	if len(triggers) == 0 {
-		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先看 chain_view 与 running_intents 中的探针告警（alerts）及 workpad_digest：短跑/早期（workpad_ready=false）看 get_worker_trace，长跑（workpad_ready=true）先看 get_worker_workpad，必要时 steer_work / kill_work 止损或换模型重派；再判定目标、决定是否补方向："
+		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先核对目标是否达成，再扫 running_intents 中的 alerts 与 escalation_stage：**若在跑意图均无探针告警且未触发升级阶梯、仍在健康推进，默认保持静默（NO_CHANGE）直接结束本轮，不打断 Worker、不硬凑碎片意图**；仅当出现告警、触发升级阶梯或确有独立未覆盖资产时，再按 workpad_ready 分层核查并处置："
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。优先补有效方向；若确因缺前提/无合理方向无法推进，调 planner_decision 如实说明，不硬凑废活。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {

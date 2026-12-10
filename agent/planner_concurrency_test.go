@@ -132,3 +132,28 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 		t.Fatal("plannerCommanderInstruction missing end-to-end mission & escalation ladder guidance")
 	}
 }
+
+func TestObserverFirstAndAntiFalseNegativeDiscipline(t *testing.T) {
+	for _, want := range []string{"NO_CHANGE", "首棒保护期", "Rare Action", "≤900 字", "此路不通"} {
+		if !strings.Contains(plannerCommanderInstruction, want) {
+			t.Fatalf("plannerCommanderInstruction missing %q", want)
+		}
+	}
+	for _, want := range []string{"Bootstrap", "已试 X、观察到 Y、未达成 Z", "此路不通"} {
+		if !strings.Contains(workerDefaultTmpl, want) {
+			t.Fatalf("workerDefaultTmpl missing %q", want)
+		}
+	}
+	spec := workerArtifactSpec("/tmp/run")
+	for _, want := range []string{"任务目录隔离红线", ".tool-results/", "已试 X、观察到 Y、未达成 Z"} {
+		if !strings.Contains(spec, want) {
+			t.Fatalf("workerArtifactSpec missing %q", want)
+		}
+	}
+	fanout := renderTriggers(&db.ExplorationStore{}, []TriggerEvent{
+		{Kind: "fact_fanout", IntentID: 12, Detail: "当前仍有 1 个空闲 Worker 槽位"},
+	})
+	if !strings.Contains(fanout, "NO_CHANGE") || !strings.Contains(fanout, "物理/机理完全独立") {
+		t.Fatalf("fact_fanout trigger missing multi-asset-only guard: %s", fanout)
+	}
+}

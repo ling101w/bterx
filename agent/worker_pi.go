@@ -82,8 +82,48 @@ func isPiNativeShadowedTool(name string) bool {
 }
 
 const bterxPiBridgeJS = `// Auto-generated bterx <-> pi-coding-agent RPC bridge extension.
-// Dynamically fetches all bterx control-plane/blackboard tools from the
-// per-run localhost HTTP bridge and registers them as native pi tools.
+// 1. Dynamically fetches all bterx blackboard/kb_query tools from localhost HTTP bridge.
+// 2. Spills oversized tool_result outputs (>24KB) to .tool-results/ with head+tail previews.
+// 3. Takes over session_before_compact via deterministic /checkpoint from bterx facts/findings/workpad.
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+const DEFAULT_MAX_INLINE_CHARS = 24000;
+const HEAD_PREVIEW_CHARS = 600;
+const TAIL_PREVIEW_CHARS = 400;
+
+function sanitizeFileSegment(value) {
+  return String(value || "x").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
+}
+
+function serializeToolContent(content) {
+  if (!Array.isArray(content) || content.length === 0) {
+    return { text: "", hasContent: false };
+  }
+  const chunks = [];
+  for (const block of content) {
+    if (block && block.type === "text") {
+      chunks.push(typeof block.text === "string" ? block.text : "");
+    } else if (block) {
+      chunks.push(JSON.stringify(block));
+    }
+  }
+  return { text: chunks.join("\n\n"), hasContent: true };
+}
+
+function shouldSkipSpill(toolName, input) {
+  const name = String(toolName || "").toLowerCase();
+  if (name === "kb_query" || name === "get_workpad") return true;
+  if (name === "read" && input && typeof input === "object") {
+    const rawPath = String(input.path || input.file_path || "").trim();
+    if (rawPath) {
+      const base = basename(rawPath);
+      if (base === "SKILL.md" || base === "WORKPAD.json") return true;
+    }
+  }
+  return false;
+}
+
 export default async function (pi) {
   const baseUrl = (process.env.BTERX_BRIDGE_URL || "").replace(/\/+$/, "");
   const token = process.env.BTERX_BRIDGE_TOKEN || "";
@@ -137,6 +177,102 @@ export default async function (pi) {
       },
     });
   }
+
+  // Anti-decay hook 1: spill large tool_result payloads (>24KB) to .tool-results/
+  // so long outputs never flood context while keeping full data greppable on disk.
+  const maxInline = Number(process.env.BTERX_PI_MAX_INLINE_CHARS || DEFAULT_MAX_INLINE_CHARS) || DEFAULT_MAX_INLINE_CHARS;
+  pi.on("tool_result", async (event) => {
+    try {
+      if (!event || shouldSkipSpill(event.toolName, event.input)) return;
+      const serialized = serializeToolContent(event.content);
+      if (!serialized.hasContent || serialized.text.length <= maxInline) return;
+
+      const outDir = join(process.cwd(), ".tool-results");
+      await mkdir(outDir, { recursive: true });
+      const fileName = Date.now() + "-" + sanitizeFileSegment(event.toolName) + "-" + sanitizeFileSegment(event.toolCallId) + ".md";
+      const absPath = join(outDir, fileName);
+      const relPath = ".tool-results/" + fileName;
+
+      const body = [
+        "# Tool Result Spill",
+        "",
+        "- time: " + new Date().toISOString(),
+        "- tool: " + String(event.toolName || ""),
+        "- toolCallId: " + String(event.toolCallId || ""),
+        "- originalChars: " + serialized.text.length,
+        "",
+        "## Input",
+        "~~~json",
+        JSON.stringify(event.input ?? {}, null, 2),
+        "~~~",
+        "",
+        "## Full Content",
+        "~~~text",
+        serialized.text,
+        "~~~",
+        "",
+      ].join("\n");
+      await writeFile(absPath, body, "utf8");
+
+      const head = serialized.text.slice(0, HEAD_PREVIEW_CHARS);
+      const tail = serialized.text.length > HEAD_PREVIEW_CHARS + TAIL_PREVIEW_CHARS
+        ? serialized.text.slice(-TAIL_PREVIEW_CHARS)
+        : "";
+      const truncatedMsg = [
+        "Tool result too large (" + serialized.text.length + " chars); spilled to: " + relPath,
+        "Do NOT dump the entire file back into context. Use grep/find to locate relevant lines, then read with offset/limit.",
+        "",
+        "--- Head Preview ---",
+        head + (serialized.text.length > HEAD_PREVIEW_CHARS ? "..." : ""),
+        ...(tail ? ["", "--- Tail Preview ---", "..." + tail] : []),
+      ].join("\n");
+
+      return {
+        content: [{ type: "text", text: truncatedMsg }],
+        details: {
+          type: "large_tool_result_spill",
+          truncated: true,
+          originalChars: serialized.text.length,
+          path: relPath,
+        },
+      };
+    } catch {
+      return undefined;
+    }
+  });
+
+  // Anti-decay hook 2: deterministic checkpoint on session_before_compact
+  // pulled directly from bterx facts, findings, and WORKPAD.json.
+  pi.on("session_before_compact", async (event) => {
+    try {
+      const prep = event?.preparation;
+      if (!prep || !prep.firstKeptEntryId) return undefined;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const cpResp = await fetch(baseUrl + "/checkpoint", {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        });
+        if (!cpResp.ok) return undefined;
+        const data = await cpResp.json().catch(() => null);
+        const summary = typeof data?.summary === "string" ? data.summary.trim() : "";
+        if (!summary) return undefined;
+        return {
+          compaction: {
+            summary,
+            firstKeptEntryId: prep.firstKeptEntryId,
+            tokensBefore: typeof prep.tokensBefore === "number" ? prep.tokensBefore : 0,
+          },
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return undefined;
+    }
+  });
 }
 `
 
@@ -147,15 +283,20 @@ type piBridgeToolSpec struct {
 }
 
 type piBridgeServer struct {
-	srv     *http.Server
-	url     string
-	token   string
-	tools   map[string]actool.CoreTool
-	specs   []piBridgeToolSpec
-	toolCtx *actool.ToolContext
+	srv          *http.Server
+	url          string
+	token        string
+	tools        map[string]actool.CoreTool
+	specs        []piBridgeToolSpec
+	toolCtx      *actool.ToolContext
+	checkpointFn func() string
 }
 
 func startPiBridgeServer(runCtx context.Context, tools []actool.CoreTool, runDir string) (*piBridgeServer, error) {
+	return startPiBridgeServerWithCheckpoint(runCtx, tools, runDir, nil)
+}
+
+func startPiBridgeServerWithCheckpoint(runCtx context.Context, tools []actool.CoreTool, runDir string, checkpointFn func() string) (*piBridgeServer, error) {
 	var rawTok [24]byte
 	if _, err := rand.Read(rawTok[:]); err != nil {
 		return nil, err
@@ -185,10 +326,11 @@ func startPiBridgeServer(runCtx context.Context, tools []actool.CoreTool, runDir
 	}
 
 	b := &piBridgeServer{
-		token:   token,
-		tools:   toolMap,
-		specs:   specs,
-		toolCtx: &actool.ToolContext{WorkingDir: runDir},
+		token:        token,
+		tools:        toolMap,
+		specs:        specs,
+		toolCtx:      &actool.ToolContext{WorkingDir: runDir},
+		checkpointFn: checkpointFn,
 	}
 
 	mux := http.NewServeMux()
@@ -199,6 +341,18 @@ func startPiBridgeServer(runCtx context.Context, tools []actool.CoreTool, runDir
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"tools": b.specs})
+	})
+	mux.HandleFunc("/checkpoint", func(w http.ResponseWriter, r *http.Request) {
+		if !b.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		summary := ""
+		if b.checkpointFn != nil {
+			summary = strings.TrimSpace(b.checkpointFn())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"summary": summary})
 	})
 	mux.HandleFunc("/call", func(w http.ResponseWriter, r *http.Request) {
 		if !b.authorized(r) {
@@ -291,6 +445,108 @@ func (b *piBridgeServer) toolNames() []string {
 		out = append(out, s.Name)
 	}
 	return out
+}
+
+// buildPiCheckpoint deterministically synthesizes a structured compaction
+// checkpoint directly from live bterx facts, findings, and WORKPAD.json so long
+// pi sessions never lose verified progress to lossy LLM prose summarization.
+// Returns "" when no structured state exists yet (letting pi use its default).
+func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) string {
+	var findings []*db.Node
+	var facts []*db.Node
+	if ts != nil && ts.ID() > 0 {
+		if f, err := ts.ListByKind(db.KindFinding, 25); err == nil {
+			findings = f
+		}
+		if fc, err := ts.ListByKind(db.KindFact, 40); err == nil {
+			facts = fc
+		}
+	}
+	var wp Workpad
+	hasWorkpad := false
+	if strings.TrimSpace(runDir) != "" {
+		if loaded, err := LoadWorkpad(runDir); err == nil && (WorkpadIsSubstantive(loaded) || len(loaded.PlannerSteers) > 0) {
+			wp = loaded
+			hasWorkpad = true
+		}
+	}
+	if len(findings) == 0 && len(facts) == 0 && !hasWorkpad {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("# bterx Worker 确定性进度检查点（生成自黑板与 WORKPAD，非自由对话摘要）\n")
+	if intent != nil {
+		b.WriteString(fmt.Sprintf("\n## 当前意图\n- intent_id: #%d\n", intent.ID))
+		if sum := strings.TrimSpace(intentSummaryText(intent)); sum != "" {
+			b.WriteString("- summary: " + firstLine(sum, 400) + "\n")
+		}
+		if strings.TrimSpace(runDir) != "" {
+			b.WriteString("- workdir: " + runDir + "\n")
+		}
+	}
+
+	if len(findings) > 0 {
+		b.WriteString(fmt.Sprintf("\n## 已确认发现（findings，最新 %d 条）\n", len(findings)))
+		for _, n := range findings {
+			if n == nil || n.State == "retracted" {
+				continue
+			}
+			var p struct {
+				Summary  string `json:"summary"`
+				Title    string `json:"title"`
+				Severity string `json:"severity"`
+			}
+			_ = json.Unmarshal(n.Payload, &p)
+			label := strings.TrimSpace(p.Summary)
+			if label == "" {
+				label = strings.TrimSpace(p.Title)
+			}
+			if label == "" {
+				label = firstLine(string(n.Payload), 200)
+			}
+			if p.Severity != "" {
+				b.WriteString(fmt.Sprintf("- #%d [%s] %s\n", n.ID, p.Severity, firstLine(label, 220)))
+			} else {
+				b.WriteString(fmt.Sprintf("- #%d %s\n", n.ID, firstLine(label, 220)))
+			}
+		}
+	}
+
+	if len(facts) > 0 {
+		b.WriteString(fmt.Sprintf("\n## 已记录事实与失败边界（facts，最新 %d 条）\n", len(facts)))
+		for _, n := range facts {
+			if n == nil || n.State == "retracted" {
+				continue
+			}
+			var p struct {
+				Summary    string `json:"summary"`
+				Confidence string `json:"confidence"`
+			}
+			_ = json.Unmarshal(n.Payload, &p)
+			sum := strings.TrimSpace(p.Summary)
+			if sum == "" {
+				sum = firstLine(string(n.Payload), 200)
+			}
+			conf := strings.TrimSpace(p.Confidence)
+			if conf == "" {
+				conf = "observed"
+			}
+			b.WriteString(fmt.Sprintf("- #%d [%s] %s\n", n.ID, conf, firstLine(sum, 220)))
+		}
+	}
+
+	if hasWorkpad {
+		b.WriteString(RenderWorkpadBlock(wp))
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\n## 续跑纪律\n")
+	b.WriteString("1. 继续围绕当前意图端到端纵深推进，不要重复已完成且结果已落库的探测；\n")
+	b.WriteString("2. 已失败的尝试仅视为窄范围失败边界（已试 X / 观察 Y / 未达成 Z），换手法或新条件仍可复核；\n")
+	b.WriteString("3. 每获阶段进展及时调用 record_fact / report_finding / update_workpad 增量落盘；\n")
+	b.WriteString("4. 超大工具输出已自动保存在 `.tool-results/`，用 grep 与 read(offset, limit) 按需检索。\n")
+	return b.String()
 }
 
 func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
@@ -535,7 +791,9 @@ func (w *Worker) executeWithPi(
 		return harness.ReasonModelError, tsx.Writes(), err
 	}
 
-	bridge, err := startPiBridgeServer(ctx, tools, runDir)
+	bridge, err := startPiBridgeServerWithCheckpoint(ctx, tools, runDir, func() string {
+		return buildPiCheckpoint(ts, intent, runDir)
+	})
 	if err != nil {
 		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge start: %w", err)
 	}

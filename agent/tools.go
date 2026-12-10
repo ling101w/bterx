@@ -1696,7 +1696,8 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括指纹/枚举等【正向结论】，和'端口关闭'/'参数不可注入'/'未发现登录入口'等【否定结论】。\n"+
+	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录正向观察（指纹/入口/凭据/拓扑）及客观失败边界。\n"+
+		"⚠️反假阴性红线：未命中或试探失败时，**严禁**写‘此路不通/已穷尽/不存在/不可利用/勿再试’类绝对否定结论；必须客观写清‘已试 X、观察到 Y、未达成 Z（失败边界）’，防止误封后续复核路线。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
@@ -2082,10 +2083,10 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 // steerWorkTool lets the planner inject a mid-run course-correction or live intel
 // into a running work WITHOUT killing it, optionally persisting it as an asset note.
 func (t *ToolSet) steerWorkTool() actool.CoreTool {
-	return t.writeExpTool("steer_work", "给一条正在运行的意图(work)实时注入情报或纠偏指令，不打断它、不丢已有进展：worker 会在下一步动作前收到你的指令并据此调整。用于'别再走 X、聚焦 Y'或跨 Worker 实时搬运 WAF/鉴权情报；若方向整个错了应改用 kill_work 再下新意图。可选 also_asset_note=true 同时存为同资产共享备注。",
+	return t.writeExpTool("steer_work", "【罕见动作，仅在告警/偏离/同步客观新事实时使用】给一条正在运行的意图(work)实时同步已验证事实或预算/范围约束变化，不打断它、不丢已有进展。禁止对健康推进中的 Worker 下达手把手解题步骤或下一步战术微操指令；若方向完全错误应改用 kill_work 再换面重派。可选 also_asset_note=true 同时存为同资产共享备注。",
 		obj(map[string]any{
-			"intent_id":       idp("要纠偏的意图 id（= work 句柄）"),
-			"message":         str("给 worker 的实时情报或纠偏指令，明确让它停止什么、转向什么或复用什么特征"),
+			"intent_id":       idp("要同步事实或纠偏的意图 id（= work 句柄）"),
+			"message":         str("给 worker 的客观已验证事实或范围/预算约束变化（禁止下达微观解题步骤指令）"),
 			"also_asset_note": map[string]any{"type": "boolean", "description": "可选：若为 true，同时将本条情报落盘为同资产共享备注，后续同资产新 Worker 自动注入"},
 			"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：also_asset_note=true 时锚定的资产 id（省略则继承该意图的 asset_ids）"},
 		}, "intent_id", "message"),

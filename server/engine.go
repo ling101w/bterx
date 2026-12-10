@@ -1275,7 +1275,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if alerts, detail := tm.observe(r); len(alerts) > 0 {
 			t.NotifyProbeAlert(intent.ID, alerts, detail)
 		}
-		if !factFanoutNotified && r.Kind == "tool_result" && !r.IsError && r.Tool == "record_fact" && t.Store != nil {
+		// Only trigger early parallel fanout when a worker actually registers new
+		// independent assets (insert_assets), avoiding noisy Planner wakeups on
+		// single-target challenges where the first record_fact belongs to the same app.
+		if !factFanoutNotified && r.Kind == "tool_result" && !r.IsError && r.Tool == "insert_assets" && t.Store != nil {
 			totalSlots := e.WorkerSlotCount(t.ID)
 			if totalSlots >= 2 {
 				running := len(e.RunningIntentTelemetryForPlanner(t.ID))
