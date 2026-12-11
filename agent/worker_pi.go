@@ -799,12 +799,11 @@ func (w *Worker) executeWithPi(
 	}
 	defer bridge.Close()
 
-	sessionDir := filepath.Join(w.workDir, "pi-sessions")
-	_ = os.MkdirAll(sessionDir, 0o700)
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
-	sessionFile := filepath.Join(sessionDir, sessionID+".jsonl")
+	sessionFile := piSessionFilePath(w.workDir, sessionID)
+	_ = os.MkdirAll(filepath.Dir(sessionFile), 0o700)
 
 	enabledTools := append([]string{"read", "bash", "edit", "write", "grep", "find", "ls"}, bridge.toolNames()...)
 	args := []string{

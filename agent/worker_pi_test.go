@@ -331,3 +331,46 @@ func TestPiBridgeCheckpointAndJSExtensionHooks(t *testing.T) {
 		}
 	}
 }
+
+func TestPiFreshRelayAndResumeSessionDetection(t *testing.T) {
+	workDir := t.TempDir()
+	sid := WorkerRelaySessionID(1, 7, 0)
+	if workerHasPriorSession(nil, workDir, true, sid) {
+		t.Fatalf("expected false when pi session file does not exist")
+	}
+
+	sf := piSessionFilePath(workDir, sid)
+	if err := os.MkdirAll(filepath.Dir(sf), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sf, []byte(`{"type":"session"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !workerHasPriorSession(nil, workDir, true, sid) {
+		t.Fatalf("expected true when non-empty pi session file exists")
+	}
+	if workerHasPriorSession(nil, workDir, false, sid) {
+		t.Fatalf("expected false for non-pi runtime when tx is nil")
+	}
+
+	intent := &db.Node{ID: 7, Payload: json.RawMessage(`{"summary":"verify cross-app chain"}`)}
+	wp := Workpad{Stage: "probing", NextActions: []string{"test second vector"}}
+
+	// Fresh relay starts on a clean new session with WORKPAD + relay guidance.
+	freshIn := buildPiLaunchInput("OVERVIEW_BODY", intent, wp, true, false, "", "")
+	if !strings.Contains(freshIn, "OVERVIEW_BODY") || !strings.Contains(freshIn, "清爽换班续跑提示") || !strings.Contains(freshIn, "probing") {
+		t.Fatalf("unexpected freshRelay input: %s", freshIn)
+	}
+
+	// Resuming an existing pi session without freshRelay uses concise resume prompt instead of re-sending full overview.
+	resIn := buildPiLaunchInput("OVERVIEW_BODY", intent, Workpad{}, false, true, "", "")
+	if strings.Contains(resIn, "OVERVIEW_BODY") || !strings.Contains(resIn, "任务续跑") {
+		t.Fatalf("unexpected resume input: %s", resIn)
+	}
+
+	// Human message on an existing pi session sends only the targeted chat instruction.
+	chatIn := buildPiLaunchInput("OVERVIEW_BODY", intent, Workpad{}, false, true, "req-1", "try endpoint B")
+	if strings.Contains(chatIn, "OVERVIEW_BODY") || !strings.Contains(chatIn, "try endpoint B") || !strings.Contains(chatIn, "req-1") {
+		t.Fatalf("unexpected chat resume input: %s", chatIn)
+	}
+}

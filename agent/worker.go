@@ -114,6 +114,59 @@ func workerSessionHasTranscript(tx *transcript.Store, sessionID string) bool {
 	return err == nil && info.Size() > 0
 }
 
+func piSessionFilePath(workDir, sessionID string) string {
+	return filepath.Join(workDir, "pi-sessions", sessionID+".jsonl")
+}
+
+func workerPiSessionHasTranscript(workDir, sessionID string) bool {
+	if strings.TrimSpace(workDir) == "" || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	info, err := os.Stat(piSessionFilePath(workDir, sessionID))
+	return err == nil && info.Size() > 0
+}
+
+// workerHasPriorSession checks whether a prior session transcript already exists
+// for sessionID under either the active pi runtime (pi-sessions/*.jsonl) or the
+// built-in norma transcript store, so WORKPAD-backed freshRelay works identically
+// on both runtimes.
+func workerHasPriorSession(tx *transcript.Store, workDir string, usePi bool, sessionID string) bool {
+	if usePi && workerPiSessionHasTranscript(workDir, sessionID) {
+		return true
+	}
+	return workerSessionHasTranscript(tx, sessionID)
+}
+
+func buildPiLaunchInput(baseInput string, intent *db.Node, workpad Workpad, freshRelay, resumingExisting bool, requestID, message string) string {
+	if freshRelay {
+		out := baseInput + RenderWorkpadBlock(workpad) +
+			"\n\n【清爽换班续跑提示】你已在全新会话接手上一轮租约保存的 WORKPAD.json 战术黑板。请先核对 WORKPAD 的 next_actions 与已落库 facts：若目标尚未达成且仍有可执行下一步，直接继续纵深推进；仅当本意图确已收口或受新约束停止时才总结结束。"
+		if message != "" {
+			out += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
+		}
+		return out
+	}
+	if resumingExisting {
+		if message != "" {
+			return workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message +
+				"\n\n请立即按这条人工输入执行，完成后再根据上下文决定原任务是否需要继续。"
+		}
+		out := workerResumePrompt(intent)
+		if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
+			out += RenderWorkpadBlock(workpad)
+		}
+		return out
+	}
+	out := baseInput
+	if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
+		out += RenderWorkpadBlock(workpad)
+	}
+	if message != "" {
+		out += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
+	}
+	return out
+}
+
 const workerChatMarkerPrefix = "<!-- ARTEX_WORKER_CHAT:"
 
 func workerChatMarker(requestID string) string {
@@ -458,9 +511,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	tsx.SetWorkpadRunDir(runDir)
 	workpad, _ := LoadWorkpad(runDir)
+	usePi := piWorkerEnabled() && w.cfgResolver != nil
 	relaySeg := workpad.RelayCount
 	freshRelay := false
-	if message == "" && WorkpadIsSubstantive(workpad) && workerSessionHasTranscript(w.tx, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
+	if message == "" && WorkpadIsSubstantive(workpad) && workerHasPriorSession(w.tx, w.workDir, usePi, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
 		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
 			relaySeg = nextRelay
 			workpad.RelayCount = nextRelay
@@ -605,20 +659,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
 
-	if piWorkerEnabled() && w.cfgResolver != nil {
-		piInput := input
+	if usePi {
+		resumingPi := !freshRelay && workerPiSessionHasTranscript(w.workDir, sessionID)
+		piInput := buildPiLaunchInput(input, intent, workpad, freshRelay, resumingPi, requestID, message)
 		if freshRelay {
-			piInput += RenderWorkpadBlock(workpad)
 			emitWrap(db.Activity{
 				Kind:    "text",
 				Summary: fmt.Sprintf("[Workpad] 清爽换班接力 (r%d)：已加载局部战术黑板（%s）", relaySeg, WorkpadDigest(workpad)),
 				Detail:  WorkpadDigest(workpad),
 			})
-		} else if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
-			piInput += RenderWorkpadBlock(workpad)
-		}
-		if message != "" {
-			piInput += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
 		}
 		return w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, proxyAddr, sysBody, piInput, maxDur, settleWrapUpPrompt)
 	}
