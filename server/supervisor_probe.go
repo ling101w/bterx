@@ -72,8 +72,7 @@ type intentTelemetry struct {
 	repeatedToolCalls int
 	factsWritten      int
 	findingsWritten   int
-	watchdogNudged    bool
-	watchdogNudgedAt  time.Time
+	watchdogWarnedAt  time.Time
 	escalatedStage    string
 }
 

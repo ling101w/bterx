@@ -1008,6 +1008,24 @@ func plannerHeartbeatInterval(t *Task) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+// Cancel only after this writer commits done. A post-commit refresh can
+// return both won=true and an error. The committed state still wins.
+func (e *Engine) completePlannerTask(id, reason string) {
+	won, err := e.m.SetTaskStatusGuarded(id, "done")
+	switch {
+	case won:
+		if err != nil {
+			log.Printf("[planner] task %s 完成已提交，刷新状态失败: %v", id, err)
+		}
+		log.Printf("[planner] task %s 已完成: %s", id, reason)
+		e.cancelExec(id, agent.AbortGoalMet)
+	case err != nil:
+		log.Printf("[planner] task %s 完成未提交: %v", id, err)
+	default:
+		log.Printf("[planner] task %s 未取得终态写入权，保留原状态", id)
+	}
+}
+
 // resetPlannerTimer 安全重臂一个可能已触发的 Timer(标准 Stop→drain→Reset 模式)。
 func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	if !timer.Stop() {
@@ -1075,7 +1093,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+						Summary: "没有待处理目标或活动意图，任务结束"})
 				}
 			}
 			return false // goalless 分支永不进入 planner.Plan
@@ -1118,16 +1136,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				e.proxyFailure(t.ID, err)
 			}
 			planFailed = !e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status)
-		case met:
-			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
-			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
-			e.cancelExec(t.ID, agent.AbortGoalMet)
+		case met && err == nil && ectx.Err() == nil:
+			e.completePlannerTask(t.ID, reason)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
@@ -1275,9 +1285,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if alerts, detail := tm.observe(r); len(alerts) > 0 {
 			t.NotifyProbeAlert(intent.ID, alerts, detail)
 		}
-		// Only trigger early parallel fanout when a worker actually registers new
-		// independent assets (insert_assets), avoiding noisy Planner wakeups on
-		// single-target challenges where the first record_fact belongs to the same app.
+		// A successful insert_assets may be an upsert. Neither novelty nor an
+		// empty queue follows from the number of spare slots.
 		if !factFanoutNotified && r.Kind == "tool_result" && !r.IsError && r.Tool == "insert_assets" && t.Store != nil {
 			totalSlots := e.WorkerSlotCount(t.ID)
 			if totalSlots >= 2 {
@@ -1480,15 +1489,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// Progress-based lease renewal: when a worker hits its per-run wall-clock
 	// lease (ReasonTimeout) after persisting concrete graph progress (facts or
-	// findings), requeue the SAME intent to open so it resumes its warm
-	// transcript via s.Resume instead of cold-starting under a new intent.
+	// findings), requeue the same intent. The next run selects its session mode.
 	if shouldRenewWorkerLease(reason, err, wrote, e.leaseRenewalCount(intent.ID), e.isSettling(t.ID), e.taskDeadline(t), time.Now()) {
 		n := e.bumpLeaseRenewal(intent.ID)
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", "open"); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 进账续租回退 open 失败: %v", name, t.ID, intent.ID, stateErr)
 		} else {
 			iid := intent.ID
-			msg := fmt.Sprintf("[Lease] 意图 #%d 本轮租约有实质产出(%s)，自动续租保留热上下文继续推进 (%d/%d)", intent.ID, wrote, n, workerMaxLeaseRenewals)
+			msg := fmt.Sprintf("[Lease] 意图 #%d 本轮租约有实质产出(%s)，已续租并重新入队，会话模式待启动时确定 (%d/%d)", intent.ID, wrote, n, workerMaxLeaseRenewals)
 			log.Printf("[worker %s] task %s %s", name, t.ID, msg)
 			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
 			e.touch(t.ID)

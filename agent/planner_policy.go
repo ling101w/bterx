@@ -21,13 +21,32 @@ var plannerToolNames = map[string]bool{
 	"expand_digest": true, "get_worker_output": true, "get_worker_trace": true, WorkpadGetToolName: true,
 	"search_all_worker_traces": true, "list_worker_traces": true, "list_goals": true,
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
-	"steer_work": true, "report_finding": true, "list_companies": true,
-	"list_assets": true, "add_company_scope": true, "add_task_scope": true,
+	"steer_work": true, "list_companies": true,
+	"list_assets":          true,
 	"list_untested_assets": true, "TodoWrite": true, "planner_decision": true,
 	// Unified Task Commander tools (model tiering, anti-hallucination retraction, asset-scoped intel, L0 playbook, bounded deadline extension).
 	"list_llm_profiles": true, "retract_fact": true, "record_asset_note": true, "update_playbook": true, ExtendTaskDeadlineToolName: true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
+}
+
+// Final review is a narrower capability set even if an old DB binding or an
+// SDK tool is present. Keep this check common to tool exposure and invocation.
+func plannerToolAllowed(name string, final bool) bool {
+	if !plannerToolNames[name] {
+		return false
+	}
+	if !final {
+		return true
+	}
+	switch name {
+	case "graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
+		"get_worker_output", "get_worker_trace", WorkpadGetToolName,
+		"search_all_worker_traces", "list_worker_traces", "list_goals",
+		"prove_goal", "goal_met", "planner_decision":
+		return true
+	}
+	return false
 }
 
 var plannerCachedReads = map[string]bool{
@@ -89,8 +108,8 @@ func canonicalPlannerInput(in []byte) string {
 
 func (p *plannerRoundPolicy) hooks() *hook.Registry {
 	return hook.NewRegistry().On(hook.PreToolUse, func(ctx context.Context, ev hook.Event) hook.Result {
-		if !plannerToolNames[ev.ToolName] {
-			return hook.Result{Decision: "block", Message: "规划者只做证据核对与派发；命令、文件读取和联网验证请生成意图交给 worker。"}
+		if !plannerToolAllowed(ev.ToolName, p.final || taskClockFrom(ctx).Final) {
+			return hook.Result{Decision: "block", Message: "当前规划阶段未授权该工具。终局仅允许核验证据与记录判定。"}
 		}
 		broad := ev.ToolName == "list_facts" || ev.ToolName == "list_findings" || ev.ToolName == "search_all_worker_traces"
 		if !broad {
@@ -473,10 +492,10 @@ type plannerCachedTool struct {
 	cache *plannerReadCache
 }
 
-func (c *plannerReadCache) wrap(tools []actool.CoreTool) []actool.CoreTool {
+func (c *plannerReadCache) wrap(tools []actool.CoreTool, final bool) []actool.CoreTool {
 	out := make([]actool.CoreTool, 0, len(tools))
 	for _, tool := range tools {
-		if !plannerToolNames[tool.Name()] {
+		if !plannerToolAllowed(tool.Name(), final) {
 			continue
 		}
 		out = append(out, &plannerCachedTool{CoreTool: tool, cache: c})

@@ -10,7 +10,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func TestWatchdogNudgesThenRecyclesLoopingWorker(t *testing.T) {
+func TestWatchdogAuditsWithoutSteeringBeforeHardStop(t *testing.T) {
 	e := NewEngine(nil)
 	task := &Task{ID: "99"}
 	base := time.Now().Add(-3 * time.Minute)
@@ -24,28 +24,30 @@ func TestWatchdogNudgesThenRecyclesLoopingWorker(t *testing.T) {
 	tm.repeatedToolCalls = probeRepeatedToolCallLimit
 	tm.mu.Unlock()
 
-	// Stage 1: first tick emits a single mechanical nudge without cancelling.
+	// Stage 1: first tick audits the warning without steering or cancelling.
 	now1 := base.Add(3 * time.Minute)
-	nudged, recycled, _ := e.watchdogTick(task, now1)
-	if nudged != 1 || recycled != 0 {
-		t.Fatalf("stage1: nudged=%d recycled=%d, want 1,0", nudged, recycled)
+	warned, recycled, _ := e.watchdogTick(task, now1)
+	if warned != 1 || recycled != 0 {
+		t.Fatalf("stage1: warned=%d recycled=%d, want 1,0", warned, recycled)
 	}
 	if ctx.Err() != nil {
-		t.Fatal("stage1 should nudge without cancelling")
+		t.Fatal("stage1 should only log a warning")
 	}
-	msg, ok := e.drainSteer(101)
-	if !ok || msg == "" {
-		t.Fatal("expected queued watchdog steer message")
+	if msg, ok := e.drainSteer(101); ok {
+		t.Fatalf("watchdog emitted a second instruction: %q", msg)
+	}
+	if warned, _, _ := e.watchdogTick(task, now1.Add(time.Second)); warned != 0 {
+		t.Fatal("duplicate warning")
 	}
 
-	// Stage 2: still looping >=10 after post-nudge grace -> hard recycle with AbortWatchdogRecycle.
+	// Stage 2: still looping >=10 after post-warning grace -> hard recycle with AbortWatchdogRecycle.
 	tm.mu.Lock()
 	tm.repeatedToolCalls = watchdogHardLoopThreshold
 	tm.mu.Unlock()
-	now2 := now1.Add(watchdogPostNudgeGrace + time.Second)
-	nudged, recycled, _ = e.watchdogTick(task, now2)
-	if nudged != 0 || recycled != 1 {
-		t.Fatalf("stage2: nudged=%d recycled=%d, want 0,1", nudged, recycled)
+	now2 := now1.Add(watchdogPostWarningGrace + time.Second)
+	warned, recycled, _ = e.watchdogTick(task, now2)
+	if warned != 0 || recycled != 1 {
+		t.Fatalf("stage2: warned=%d recycled=%d, want 0,1", warned, recycled)
 	}
 	if !errors.Is(context.Cause(ctx), agent.AbortWatchdogRecycle) {
 		t.Fatalf("cancel cause = %v, want AbortWatchdogRecycle", context.Cause(ctx))

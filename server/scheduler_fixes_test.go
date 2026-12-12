@@ -61,6 +61,9 @@ func TestWorkerSlotCountAndNotifyFactFanout(t *testing.T) {
 	if len(evs) != 1 || evs[0].Kind != "fact_fanout" || evs[0].IntentID != 101 || !strings.Contains(evs[0].Detail, "2") {
 		t.Fatalf("unexpected fanout trigger: %+v", evs)
 	}
+	if strings.Contains(evs[0].Detail, "队列为空") {
+		t.Fatal("spare capacity does not imply an empty queue")
+	}
 }
 
 func TestPausedTaskDoesNotSettleOnTimeout(t *testing.T) {
@@ -195,6 +198,16 @@ func TestPreDeadlineWakeLeadAndOncePerDeadline(t *testing.T) {
 	if e.maybeNotifyPreDeadline(task, dl1, 5*time.Minute) {
 		t.Fatal("expected no pre-deadline wake outside 3m lead window")
 	}
+
+	// The planner alone counts as in-flight. Neither it nor another task's
+	// worker is evidence of active work on this task.
+	e.beginIntentTelemetry("other", 81, "worker", 0)
+	defer e.endIntentTelemetry(81)
+	if e.maybeNotifyPreDeadline(task, dl1, 2*time.Minute) {
+		t.Fatal("planner-only activity incorrectly counted as a worker")
+	}
+	e.beginIntentTelemetry(task.ID, 82, "worker", 0)
+	defer e.endIntentTelemetry(82)
 
 	// Inside lead window -> fires once for dl1.
 	if !e.maybeNotifyPreDeadline(task, dl1, 2*time.Minute) {

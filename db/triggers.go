@@ -271,10 +271,10 @@ ORDER BY r.id`, lastID)
 // ones it already fired for via the persisted fired-set).
 func (d *DB) MetGoals() ([]TaskEvent, error) {
 	rows, err := d.Query(`
-SELECT n.id, t.id, t.description, t.goal, n.payload
-FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
-WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL
-ORDER BY n.id`)
+SELECT g.id, t.id, t.description, t.goal, g.payload
+FROM exploration_nodes g JOIN tasks t ON t.exploration_id = g.exploration_id
+WHERE g.kind='goal' AND ` + goalProvenSQL + ` AND t.deleted_at IS NULL
+ORDER BY g.id`)
 	if err != nil {
 		return nil, err
 	}

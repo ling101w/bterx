@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -244,7 +245,7 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 
 // maybeNotifyPreDeadline fires a one-shot pre_deadline planner wake-up for
 // deadline unix dl when remaining enters the lead window and at least one
-// task operation is active. Keyed by dl so a subsequent extend_task_deadline
+// worker is active. Keyed by dl so a subsequent extend_task_deadline
 // gets one fresh pre-deadline check before the new deadline.
 func (e *Engine) maybeNotifyPreDeadline(t *Task, dl int64, remaining time.Duration) bool {
 	if t == nil || t.TimeoutSeconds <= 0 || dl <= 0 || remaining <= 0 {
@@ -257,7 +258,7 @@ func (e *Engine) maybeNotifyPreDeadline(t *Task, dl int64, remaining time.Durati
 	if lead <= 0 || remaining > lead {
 		return false
 	}
-	if e.inflightCount(t.ID) <= 0 {
+	if e.inflightCount(t.ID) <= 0 || len(e.RunningIntentTelemetry(t.ID)) == 0 {
 		return false
 	}
 	if prev, ok := e.preDeadlineNotified.Load(t.ID); ok && prev.(int64) == dl {
@@ -383,7 +384,14 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) bool {
 		status = "done"
 	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	if !won && status == "done" && errors.Is(err, db.ErrUnprovenGoals) {
+		// Evidence changed after the final review. Never convert it into success.
+		status = "timeout"
+		won, err = e.m.SetTaskStatusGuarded(t.ID, status)
+	}
 	switch {
+	case won && err != nil:
+		log.Printf("[deadline] task %s 终态 %s 已提交，刷新状态失败: %v", t.ID, status, err)
 	case err != nil:
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
 	case won:
@@ -429,6 +437,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s 终局规划出错: %v", t.ID, err)
+		return false
 	} else if met {
 		log.Printf("[deadline] task %s 终局判定目标达成: %s", t.ID, reason)
 	}

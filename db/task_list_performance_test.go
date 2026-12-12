@@ -90,10 +90,12 @@ INSERT INTO activity(
 		task.ExplorationID, resultAt, latestAt); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, state)
-VALUES ($1,'goal','{}','met'), ($1,'goal','{}','open')`, task.ExplorationID); err != nil {
-		t.Fatal(err)
+	s := d.Exploration(task.ExplorationID)
+	g := proofNode(t, s, KindGoal, "open", false)
+	proofNode(t, s, KindGoal, "open", false)
+	evidence := proofNode(t, s, KindFact, "confirmed", false)
+	if all, err := s.ProveGoal(t.Context(), g, evidence); err != nil || all {
+		t.Fatalf("expected one of two goals proven: all=%v err=%v", all, err)
 	}
 
 	all, err := d.TaskListMetricsAll()

@@ -17,7 +17,7 @@ func TestPlannerExperienceToolsSurviveFilterAndHook(t *testing.T) {
 				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
 					return actool.Text("available"), nil
 				}})
-			filtered := cache.wrap([]actool.CoreTool{tool})
+			filtered := cache.wrap([]actool.CoreTool{tool}, false)
 			if len(filtered) != 1 || filtered[0].Name() != name {
 				t.Fatal("experience tool removed by filter")
 			}

@@ -231,12 +231,12 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "probe_alert":
 			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "fact_fanout":
-			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）刚登记新资产/关键发现，且%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）的资产写入操作已返回，是否新增资产尚未核实。%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("新事实 id：%s。", fids))
 			}
 		case "pre_deadline":
-			b.WriteString(fmt.Sprintf("\n- 【终局前续时检查】%s，且仍有在跑 Worker。请立即用 get_worker_workpad / get_worker_trace 核查在跑 Worker 最新进度：若已取得实质突破并接近完成最后一步，立即调用 extend_task_deadline 申请有限续时并用 steer_work 聚焦收尾；若确实无实质进展则勿盲目续时，等待自然收束。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【终局前续时检查】%s。事件产生时有 Worker 在运行，当前状态以最新记录为准。此提醒不代表已获准调用 extend_task_deadline。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
@@ -424,9 +424,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
 	// runs in a detached goroutine so it never adds latency to this round.
-	p.compactor.OnPlannerRound(ctx, ts)
+	tc := taskClockFrom(ctx)
+	if !tc.Final {
+		p.compactor.OnPlannerRound(ctx, ts)
+	}
 	tsx := NewToolSet(ts, "planner")
-	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -446,8 +448,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
 	// Planner keeps graph decisions and Todos; workers own commands and target I/O.
-	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	policy := newPlannerRoundPolicy(ts.HasActiveIntent, ts.HasOpenGoal, taskClockFrom(ctx).Final)
+	// 资产覆盖度功能关闭时剔除 list_untested_assets。
+	policy := newPlannerRoundPolicy(ts.HasActiveIntent, ts.HasOpenGoal, tc.Final)
 	policy.setBacklogCheck(tsx.unexploredBacklogHints)
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), p.todoFor(ts.ID()).Tool())
 	base = append(base, policy.decisionTool())
@@ -457,16 +459,18 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Scope the cache to this round; fresh evidence invalidates every entry.
 	readCache := newPlannerReadCache(ts.PlannerReadRevision)
 	readCache.traceRevision = ts.PlannerTraceReadRevision
-	tools = readCache.wrap(tools)
+	tools = readCache.wrap(tools, policy.final)
 	defer readCache.report(ts.ID())
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(plannerCompactOverview(tsx.graphOverviewData()))
+	situational := renderGraphOverview(plannerCompactOverview(tsx.graphOverviewData()))
+	if !policy.final {
+		situational = renderTriggers(ts, triggers) + situational
+	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
-	tc := taskClockFrom(ctx)
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	} else if tc.DeadlineUnix > 0 {
@@ -479,7 +483,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 本任务的工作目录已在上方建好，直接注入审计上下文。
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + plannerDispatchInstruction + plannerCommanderInstruction
+	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	if !tc.Final {
+		sysBody += plannerDispatchInstruction + plannerCommanderInstruction
+	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -541,25 +548,27 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
-	// 态势（刚完成的意图 + 完整图）现在拼进本轮 user 输入（见下方 input）。user 里还有
-	// 指令 + 跨唤醒待办（todo 是模型自己的规划便签，可再生，放 user 即可）。
-	// 开场白按「本轮有无具体变动」分两种：有变动 → 指向下方【实际变动】块；无变动
-	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
-	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
-	if len(triggers) == 0 {
-		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先核对目标是否达成，再扫 running_intents 中的 alerts 与 escalation_stage：**若在跑意图均无探针告警且未触发升级阶梯、仍在健康推进，默认保持静默（NO_CHANGE）直接结束本轮，不打断 Worker、不硬凑碎片意图**；仅当出现告警、触发升级阶梯或确有独立未覆盖资产时，再按 workpad_ready 分层核查并处置："
-		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
-		// 也没排队方向)。优先补有效方向；若确因缺前提/无合理方向无法推进，调 planner_decision 如实说明，不硬凑废活。
-		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "本轮是**定时巡检（心跳到点）**的唤醒，且当前**已没有任何 open 或 running 意图**。请先核对目标是否达成、检查 recent_stopped_intents 与 retracted_facts 避免重踩死路；有未覆盖且可推进的新方向时立即 add_intent 派发，若确因缺少前置条件/权限/新证据而暂无合理方向，请调用 planner_decision 如实说明原因（不要为凑数编造无效意图）："
+	// Final review must not reconcile the playbook or request new work.
+	var input string
+	if tc.Final {
+		input = "本轮仅核对已有证据并记录最终判定。不得新增、终止或干预工作，不得扩展范围或延长时间。" + situational
+	} else {
+		lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
+		if len(triggers) == 0 {
+			lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。请先核对目标是否达成，再扫 running_intents 中的 alerts 与 escalation_stage：**若在跑意图均无探针告警且未触发升级阶梯、仍在健康推进，默认保持静默（NO_CHANGE）直接结束本轮，不打断 Worker、不硬凑碎片意图**；仅当出现告警、触发升级阶梯或确有独立未覆盖资产时，再按 workpad_ready 分层核查并处置："
+			// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
+			// 也没排队方向)。优先补有效方向；若确因缺前提/无合理方向无法推进，调 planner_decision 如实说明，不硬凑废活。
+			if active, err := ts.HasActiveIntent(); err == nil && !active {
+				lead = "本轮是**定时巡检（心跳到点）**的唤醒，且当前**已没有任何 open 或 running 意图**。请先核对目标是否达成、检查 recent_stopped_intents 与 retracted_facts 避免重踩死路；有未覆盖且可推进的新方向时立即 add_intent 派发，若确因缺少前置条件/权限/新证据而暂无合理方向，请调用 planner_decision 如实说明原因（不要为凑数编造无效意图）："
+			}
 		}
+		// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变以保 Prefix Cache；
+		// 每次唤醒把最新 PLAYBOOK.json 尾挂在最新事件快照消息尾部（并自动刷新 shared_index 与清理已解决目标）。
+		playbook, prunedTargets, _ := ReconcilePlaybook(p.workDir, taskDir, ts)
+		input = lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。若目标未达成且当前无 open/running 意图（frontier_open=0 且 running_intents 为空），请优先派发未覆盖的新方向；若确因缺少前置条件或所有已知方向已证伪而无合理新意图，调用 planner_decision 如实说明原因，禁止编造重复或无意义意图。" +
+			renderPlannerTodos(opts.Todos.List()) +
+			renderPlaybookTail(playbook, prunedTargets)
 	}
-	// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变以保 Prefix Cache；
-	// 每次唤醒把最新 PLAYBOOK.json 尾挂在最新事件快照消息尾部（并自动刷新 shared_index 与清理已解决目标）。
-	playbook, prunedTargets, _ := ReconcilePlaybook(p.workDir, taskDir, ts)
-	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。若目标未达成且当前无 open/running 意图（frontier_open=0 且 running_intents 为空），请优先派发未覆盖的新方向；若确因缺少前置条件或所有已知方向已证伪而无合理新意图，调用 planner_decision 如实说明原因，禁止编造重复或无意义意图。" +
-		renderPlannerTodos(opts.Todos.List()) +
-		renderPlaybookTail(playbook, prunedTargets)
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
 	_, _, err = captureRun(ctx, opts, input,
@@ -569,5 +578,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	tsx.goalMu.Lock()
+	defer tsx.goalMu.Unlock()
+	if err != nil || !tsx.GoalMet {
+		return false, "", err
+	}
+	// Evidence may have changed since the last tool call.
+	proven, err := ts.AllGoalsProven(ctx)
+	if err != nil || !proven {
+		return false, "", err
+	}
+	return true, tsx.Reason, nil
 }

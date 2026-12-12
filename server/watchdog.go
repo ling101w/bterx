@@ -13,17 +13,17 @@ import (
 )
 
 // Zero-policy Watchdog layer: owns purely mechanical liveness and recovery
-// (stuck/looping worker nudges & recycles, zombie running-intent sweeps,
+// (stuck/looping worker warnings & recycles, zombie running-intent sweeps,
 // quota-blocked intent auto-reopening, same-family key rotation, and planner
 // transient-error retry backoff) so the Planner stays focused strictly on
 // offensive/defensive tactics.
 const (
-	watchdogDefaultTick          = 30 * time.Second
-	watchdogSoftIdleThreshold    = 5 * time.Minute
-	watchdogHardIdleThreshold    = 10 * time.Minute
-	watchdogHardLoopThreshold    = 10
-	watchdogHardErrorThreshold   = 10
-	watchdogPostNudgeGrace          = 90 * time.Second
+	watchdogDefaultTick             = 30 * time.Second
+	watchdogSoftIdleThreshold       = 5 * time.Minute
+	watchdogHardIdleThreshold       = 10 * time.Minute
+	watchdogHardLoopThreshold       = 10
+	watchdogHardErrorThreshold      = 10
+	watchdogPostWarningGrace        = 90 * time.Second
 	watchdogMaxRestartsPerIntent    = 2
 	watchdogQuotaReopenCooldown     = 60 * time.Second
 	workerMaxLeaseRenewals          = 3
@@ -141,8 +141,8 @@ func (e *Engine) watchdogLoop(ctx context.Context, t *Task) {
 }
 
 // watchdogTick performs one zero-policy health & recovery sweep for task t.
-// Returns (nudged, recycled, reopenedQuota) for deterministic testing and logs.
-func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopenedQuota int) {
+// Returns (warned, recycled, reopenedQuota) for deterministic testing and logs.
+func (e *Engine) watchdogTick(t *Task, now time.Time) (warned, recycled, reopenedQuota int) {
 	if t == nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
 		return 0, 0, 0
 	}
@@ -153,7 +153,7 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 	// 1. Periodic zombie running-intent sweep (works even while all workers are busy).
 	e.reconcileZombieIntentsThrottled(t)
 
-	// 2. Live worker liveness / loop self-heal (nudge once → hard recycle if still wedged).
+	// 2. Live worker liveness / loop self-heal (audit once → hard recycle if still wedged).
 	e.telemetry.Range(func(_, v any) bool {
 		tm, ok := v.(*intentTelemetry)
 		if !ok || tm == nil || tm.taskID != t.ID {
@@ -168,14 +168,13 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 		findingsWritten := tm.findingsWritten
 		pinnedProfileID := tm.pinnedProfileID
 		prevEscalated := tm.escalatedStage
-		alreadyNudged := tm.watchdogNudged
-		nudgedAt := tm.watchdogNudgedAt
+		warnedAt := tm.watchdogWarnedAt
 		intentID := tm.intentID
 		tm.mu.Unlock()
 
-		// Stage 2: Hard recycle on deep silence (>=10m) or unbreakable loop/errors post-nudge.
+		// Stage 2: Hard recycle on deep silence (>=10m) or unbreakable loop/errors after warning.
 		hardIdle := idleDur >= watchdogHardIdleThreshold
-		hardLoop := alreadyNudged && now.Sub(nudgedAt) >= watchdogPostNudgeGrace &&
+		hardLoop := !warnedAt.IsZero() && now.Sub(warnedAt) >= watchdogPostWarningGrace &&
 			(repeats >= watchdogHardLoopThreshold || consecErrs >= watchdogHardErrorThreshold)
 		if hardIdle || hardLoop {
 			if e.recycleWork(intentID) {
@@ -184,7 +183,7 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 			return true
 		}
 
-		// Stage 1: Single zero-policy mechanical nudge before ever escalating or recycling.
+		// Stage 1: Audit only. A probe may already have reported this condition.
 		var reason string
 		switch {
 		case repeats >= probeRepeatedToolCallLimit:
@@ -194,30 +193,21 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 		case idleDur >= watchdogSoftIdleThreshold:
 			reason = fmt.Sprintf("检测到已静默 %d 秒无新工具产出", int(idleDur.Seconds()))
 		}
-		if reason != "" && !alreadyNudged {
+		if reason != "" && warnedAt.IsZero() {
 			tm.mu.Lock()
-			if !tm.watchdogNudged {
-				tm.watchdogNudged = true
-				tm.watchdogNudgedAt = now
-				alreadyNudged = false
-			} else {
-				alreadyNudged = true
+			first := tm.watchdogWarnedAt.IsZero()
+			if first {
+				tm.watchdogWarnedAt = now
 			}
 			tm.mu.Unlock()
-			if !alreadyNudged {
-				msg := "[Watchdog] " + reason + "。请检查上一步输出或报错，更换命令/参数或直接记录当前事实后收尾，避免原地空转。"
-				if err := e.SteerWork(intentID, msg); err == nil {
-					nudged++
-					if t.Store != nil {
-						iid := intentID
-						e.emitActivity(t, db.Activity{
-							NodeID:  &iid,
-							Worker:  "watchdog",
-							Kind:    "text",
-							Summary: "[Watchdog] " + reason + "，已自动注入机械纠偏（未打扰规划者）",
-							Detail:  msg,
-						})
-					}
+			if first {
+				warned++
+				log.Printf("[watchdog] task %s 意图 #%d: %s", t.ID, intentID, reason)
+				if t.Store != nil {
+					e.emitActivity(t, db.Activity{
+						NodeID: &intentID, Worker: "watchdog", Kind: "text",
+						Summary: "[Watchdog] " + reason + "，仅记录告警",
+					})
 				}
 			}
 		}
@@ -255,7 +245,7 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (nudged, recycled, reopene
 			}
 		}
 	}
-	return nudged, recycled, reopenedQuota
+	return warned, recycled, reopenedQuota
 }
 
 // sameFamilyHealthyProfile returns a healthy backup profile in the same model

@@ -2500,10 +2500,8 @@ func (t *Task) NotifyProbeAlert(intentID int64, alerts []string, detail string) 
 	t.Notify()
 }
 
-// NotifyFactFanout wakes the Planner once when an active worker lands its first
-// fact while other worker slots are sitting idle with an empty frontier, so the
-// Planner can fan out orthogonal branches immediately instead of waiting for the
-// periodic heartbeat.
+// NotifyFactFanout reports spare capacity after subtracting queued work.
+// A successful asset write alone does not prove that an asset is new.
 func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
 	if intentID <= 0 || idleSlots <= 0 {
 		return
@@ -2512,7 +2510,7 @@ func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
 		Kind:     "fact_fanout",
 		IntentID: intentID,
-		Detail:   fmt.Sprintf("当前有 %d 个空闲 Worker 槽位且排队队列为空", idleSlots),
+		Detail:   fmt.Sprintf("扣除运行中和排队中的工作后，预计还剩 %d 个 Worker 槽位", idleSlots),
 	})
 	t.trigMu.Unlock()
 	t.Notify()

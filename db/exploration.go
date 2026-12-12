@@ -1399,9 +1399,9 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS total,
-			       COUNT(*) FILTER (WHERE state='met') AS met
-			FROM exploration_nodes
-			WHERE exploration_id=task.exploration_id AND kind='goal'
+			       COUNT(*) FILTER (WHERE ` + goalProvenSQL + `) AS met
+			FROM exploration_nodes g
+			WHERE g.exploration_id=task.exploration_id AND g.kind='goal'
 		) goal_metrics ON true
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS running
@@ -1453,10 +1453,10 @@ func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 	rows, err := d.Query(`
 		SELECT exploration_id,
 		       COUNT(*) AS total,
-		       COUNT(*) FILTER (WHERE state = 'met') AS met
-		FROM exploration_nodes
-		WHERE kind = 'goal'
-		GROUP BY exploration_id`)
+		       COUNT(*) FILTER (WHERE ` + goalProvenSQL + `) AS met
+		FROM exploration_nodes g
+		WHERE g.kind = 'goal'
+		GROUP BY g.exploration_id`)
 	if err != nil {
 		return nil, err
 	}
