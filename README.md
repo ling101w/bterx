@@ -5,15 +5,11 @@
 
 - [当前架构与 Agent 职责](docs/architecture.md)
 - [统一任务指挥官、模型分级与防黑板污染](docs/supervisor.md)
+- [Planner 状态一致性与权限收紧](docs/planner-integrity.md)
 - [已部署优化、收益及限制](docs/optimizations.md)
 - [模型在哪些位置受到约束](docs/model-constraints.md)
 - [构建、扩展安装与验证](docs/setup.md)
-- [来源、快照和验证记录](docs/source-snapshot.md)
-- [与上游 v0.3.30 的实际区别](docs/upstream-comparison-20261117.md)
 - [v5交付、验证与发布](docs/memory-v5.md)
-- [删除阻塞与迟到写入修复](docs/runtime-stall-fix-20261118.md)
-- [后台分批删除与共享资料保护](docs/resumable-delete-20261120.md)
-- [上游原始说明](README.upstream.md)
 
 ## 协作方式
 
@@ -64,7 +60,7 @@ cp config.example.json config.json
 ./start.sh
 ```
 
-经验和链路复盘辅助程序在 `extensions/`，需要另外部署、配置工具和 Agent，见[安装说明](docs/setup.md)。`presets/` 保存无凭据的提示词、预算和工具绑定参考；它不是已经应用到新数据库的运行配置。
+经验和链路复盘辅助程序在 `extensions/`，需要另外部署、配置工具和 Agent，见[安装说明](docs/setup.md)。
 
 ## 许可证
 

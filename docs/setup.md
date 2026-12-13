@@ -26,7 +26,7 @@
 ## 链路复盘
 
 1. 将`extensions/chain-review/`的Python模块和提示词放到配置对应目录。
-2. 在ARTEX Agent管理中创建`chain_reviewer`，参考`presets/agents/chain_reviewer.md`和`presets/runtime.json`的预算。
+2. 在ARTEX Agent管理中创建`chain_reviewer`，提示词见`extensions/chain-review/复盘Agent提示词.md`。
 3. 只绑定原生`chain_review_snapshot`和`chain_review_publish`，配置900秒周期，串行、单并发。
 4. 采用可用模型配置，核对真实工具调用与发布，不以触发器启用代替工作成功。
 
@@ -46,11 +46,9 @@ python3 installer.py status
 
 已安装环境更换模块后使用`upgrade --dry-run`和`upgrade`；重复`install`按幂等规则保留现状。回滚用`rollback`，只恢复仍指向本扩展版本的提示词，保留用户后续修改和经验数据。Go白名单版本回滚与扩展配置回滚是两个步骤。
 
-## 提示词与运行配置参考
+## 提示词与运行配置
 
-`presets/agents/*.md`保存当前13个Agent的system正文，`presets/runtime.json`保存无凭据预算、启用状态、工具绑定和少量设置。它们是人工复核/配置参考，不是自动执行的数据库恢复文件；不含模型profile ID、API Key、Cookie、任务目标或历史报告。
-
-经验扩展安装器会生成对应协作段；不要把preset再重复追加一次。原生部分Agent由程序seed，链路复盘需要上述手动配置。应为自己的环境选择模型并验证工具可用性。
+原生 Agent 提示词由代码内置默认值（`agent/promptcatalog.go`、`agent/planner.go` 等）提供并可在管理界面覆盖；经验扩展安装器会生成对应协作段。链路复盘需要上述手动配置，应为自己的环境选择模型并验证工具可用性。
 
 ## 测试
 

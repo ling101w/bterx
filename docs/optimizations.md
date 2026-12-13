@@ -2,15 +2,13 @@
 
 本清单说明当前相关优化和保留机制；尚未实现的方案单列。代码能力、部署参数与实际收益是不同层次。
 
-表内历史基线主要对应11月13日。11月17日新增的宿主交付验收、原子采用记录、结果待复核与意图负向来源见[memory-v5.md](memory-v5.md)；与上游新增能力的归属区别见[版本对比](upstream-comparison-20261117.md)。
-
-11月18日修复了删除旧任务导致全局长时间持锁、意图SQL取消不生效，并补上节点外键索引，见[运行阻塞修复](runtime-stall-fix-20261118.md)。
+表内历史基线主要对应11月13日。11月17日新增的宿主交付验收、原子采用记录、结果待复核与意图负向来源见[memory-v5.md](memory-v5.md)。
 
 | 优化 | 当前行为 | 代码位置 |
 | --- | --- | --- |
 | Planner 专注派发 | 白名单保留证据、队列、目标和干预工具；禁止命令、文件和目标访问 | `agent/planner_policy.go`、`agent/planner.go` |
 | 限制空队列反复读史 | 最多六次不同宽泛查询，仍可定点取证；允许诚实说明缺前提后结束 | `plannerRoundPolicy.hooks`、`decisionTool` |
-| 规划预算和收尾 | 参考配置16轮、240秒主阶段，之后有限收尾，非严格总时限 | `agent/planner.go`、`agent/wrapup.go`、`presets/runtime.json` |
+| 规划预算和收尾 | 参考配置16轮、240秒主阶段，之后有限收尾，非严格总时限 | `agent/planner.go`、`agent/wrapup.go` |
 | 查询复用 | 单轮缓存、参数规范化、90秒TTL、64项；版本变化及写操作失效，错误不缓存 | `agent/planner_policy.go`、`db/planner_read_revision.go` |
 | 冷历史减量 | 概览digest每条前400字及原ID，完整内容仍可展开 | `plannerCompactOverview`、`agent/compaction.go` |
 | 任务列表查询修复 | 最新活动按原始时间列排序，避免别名表达式妨碍索引 | `db/exploration.go` 的 `TaskListMetricsAll` |
