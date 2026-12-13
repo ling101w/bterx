@@ -19,6 +19,13 @@ Planner 负责管理已有任务和核对证据。工具绑定只能在角色允
 - 任务列表和目标达成事件按当前有效证明计算。撤回唯一证据后，该目标不再计入达成数。原始节点状态和边保留为历史记录，不重写已提交的任务终态，不自动重启工作。旧数据中只有 `met`、缺少有效证明的目标也遵循此规则。
 - 常规完成与超时收尾共用带条件的终态写入。已提交的终态优先。只有常规完成写入成功才会以目标达成为由取消在跑工作。没有待验收目标的人工任务在队列排空后可以结束。任务的 `done` 只说明运行结束，外部评测结果需要单独记录。
 
+## 状态读取和并发约定
+
+- `db/task_progress.go` 是列表、单任务详情、stats 和完成校验的进度读模型，不需要数据库迁移。进度分母保留所有目标，`goals_met` 只计当前有效证明；`goals_review` 计历史为 met 但已无有效证明的目标。目标明细保留原始 `state`，并以 `needs_review` 标出待复核记录。读取进度失败时接口返回 503，不把数据库错误当作零进度。
+- `AllGoalsProven` 要求所有目标均有证明，不能用放弃代替证明。生命周期结束只验收未放弃的目标；无此类目标时须排空队列。证明失效且已无 open 目标时，普通检查不再反复提交 done；界面提示待复核，不自动重启工作或改写历史。
+- `db/task_terminal.go` 先锁定任务行，再检查终态、暂停和排队。done 决策随后取得与 `ProveGoal`、`RetractFact` 相同的 exploration 行锁，在锁定后用新语句快照读进度。新写入路径要遵守 task → exploration → node 的顺序，不能只看内存状态。
+- 超时收尾只重试未提交的终态写入，等待从 250ms 指数增加到最多 30s，直至提交、其他写入者先完成、暂停、删除或协调器取消。重试不会重新执行终局复核。若提交已成功、仅内存刷新失败，不再重复写入。
+
 ## 观察与通知
 
 Watchdog 软告警仅写审计记录，原有硬停止保护保留。临近截止提醒需要本任务有在运行的 Worker。资产工具返回不代表新增资产，剩余槽位不代表排队数为零。续租日志只承诺重新入队，会话模式由下一次启动时确定。
@@ -28,7 +35,7 @@ Watchdog 软告警仅写审计记录，原有硬停止保护保留。临近截�
 使用独立的 PostgreSQL 测试库，按项目约定设置 `ARTEX_PG_DSN`。以下检查使用合成数据，不需要模型或外部任务环境。
 
 ```sh
-go test -race -p 1 -v -count=1 ./db ./agent ./server -run '^Test(GoalProof|PlannerIntegrity|TaskListMetricsAll|PreDeadline|WorkerSlotCountAndNotifyFactFanout|WatchdogAudits)'
+go test -race -p 1 -v -count=1 ./db ./agent ./server -run '^Test(GoalProof|TaskListMetricsAll|TaskViews|TaskTerminal|TaskRunSegmentLifecycle|PlannerIntegrity|PausedTaskDoesNotSettle|PreDeadline|WorkerSlotCountAndNotifyFactFanout|WatchdogAudits)'
 go vet ./db ./agent ./server
 ```
 

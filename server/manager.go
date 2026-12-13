@@ -1968,7 +1968,7 @@ func (m *Manager) ExtendTaskDeadline(id string, addSeconds int) (newDeadlineUnix
 
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
-// won status on the live handle. won=false means another terminal already stuck.
+// won status on the live handle. A held task returns ErrTaskHeld without writing.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()

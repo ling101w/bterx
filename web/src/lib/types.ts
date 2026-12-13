@@ -52,6 +52,7 @@ export interface Task {
   stalled?: boolean;
   goals_total?: number;
   goals_met?: number;
+  goals_review?: number;
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
   llm_profile_id?: number; // LLM profile used; absent = default profile
@@ -493,6 +494,7 @@ export interface ExplorationNodeQuery {
 
 // 目标管理卡片用的目标(后端已把 payload 拆成 text/vulnclass)。
 export interface TaskGoal {
+  needs_review?: boolean;
   id: string;
   text: string;
   vulnclass?: string;

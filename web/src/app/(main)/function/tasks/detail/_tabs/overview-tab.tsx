@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TaskProgress } from "@/components/task-progress";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -368,8 +369,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             ? {
                 ...taskResp,
                 in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
                 engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
                 paused: activeTask.paused,
               }
@@ -416,7 +415,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
-  const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -538,7 +536,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   </div>
                 ) : (
                   <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <StatusBadge domain="goal" value={g.state} />
+                    <StatusBadge domain="goal" value={g.needs_review ? "needs_review" : g.state} />
                     <span className="min-w-0 flex-1 break-words">{g.text}</span>
                     {g.vulnclass && (
                       <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
@@ -919,12 +917,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
             </div>
           </div>
-          <div>
-            <div className="text-xs text-muted-foreground">
-              目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
-            </div>
-            <Progress value={goalsPct} className="mt-2" />
-          </div>
+          <TaskProgress task={task} />
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
               <div className="text-xs text-muted-foreground">完成时间</div>

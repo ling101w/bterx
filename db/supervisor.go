@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -25,11 +26,16 @@ func (s *ExplorationStore) RetractFact(factID int64, state, reason, by string, e
 		by = "supervisor"
 	}
 
-	tx, err := s.db.Begin()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := lockProofGraph(ctx, tx, s.expID); err != nil {
+		return nil, err
+	}
 
 	var kind, curState string
 	var rawPayload []byte

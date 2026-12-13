@@ -51,6 +51,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { DateSelect } from "@/components/date-select";
 import { RemarkEditor } from "@/components/remark-editor";
 import { StatusBadge } from "@/components/status-badge";
+import { TaskProgress } from "@/components/task-progress";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls } from "@/components/task-template-controls";
@@ -297,7 +298,7 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
   { value: "queued", label: "排队中" },
   { value: "running", label: "运行中" },
   { value: "paused", label: "已暂停" },
-  { value: "done", label: "已完成" },
+  { value: "done", label: "已结束" },
   { value: "failed", label: "失败" },
   { value: "timeout", label: "已超时" },
 ];
@@ -350,11 +351,11 @@ type TaskColumnKey =
 const TASK_COLUMNS: readonly { key: TaskColumnKey; label: string }[] = [
   ["id", "ID"],
   ["name", "名称"],
+  ["status", "状态"],
+  ["progress", "目标进度"],
   ["remark", "备注"],
   ["description", "描述"],
   ["goal", "目标"],
-  ["status", "状态"],
-  ["progress", "目标进度"],
   ["findings", "漏洞"],
   ["inFlight", "运行中 Worker"],
   ["created", "创建时间"],
@@ -423,6 +424,7 @@ function compareTasks(
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [taskReadError, setTaskReadError] = React.useState(false);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -626,13 +628,14 @@ export default function TasksPage() {
         const next = r.tasks.map((t) =>
           t.id === r.active ? { ...t, active: true } : t,
         );
+        setTaskReadError(false);
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
         setTasks(next);
       })
       .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
+        setTaskReadError(true);
       });
   }, []);
 
@@ -1038,18 +1041,22 @@ export default function TasksPage() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
       <TaskCleanupStatus />
-      <TabsList className="mx-4 lg:mx-6">
-        <TabsTrigger value="current">当前任务</TabsTrigger>
-        <TabsTrigger value="archived">已归档</TabsTrigger>
-      </TabsList>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold tracking-tight">任务</h1>
+        <TabsList aria-label="任务范围">
+          <TabsTrigger value="current">当前任务</TabsTrigger>
+          <TabsTrigger value="archived">已归档</TabsTrigger>
+        </TabsList>
+      </div>
       <TabsContent value="current">
         <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
+          <CardContent className="flex flex-col gap-4 px-0">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
               <div className="relative w-full sm:max-w-xs">
                 <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
                 <Input
-                  placeholder="搜索描述 / 目标 / ID"
+                  aria-label="搜索任务"
+                  placeholder="搜索描述、目标或 ID"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   className="pl-8"
@@ -1069,7 +1076,7 @@ export default function TasksPage() {
                 value={statusFilter}
                 onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}
               >
-                <SelectTrigger className="w-36">
+                <SelectTrigger className="w-[calc(50%-0.25rem)] sm:w-36">
                   <SelectValue placeholder="状态" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1084,7 +1091,7 @@ export default function TasksPage() {
                 </SelectContent>
               </Select>
               <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
+                <SelectTrigger className="w-[calc(50%-0.25rem)] sm:w-40">
                   <SelectValue placeholder="任务分类" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1191,7 +1198,12 @@ export default function TasksPage() {
               />
             </div>
 
-            {tasks.length === 0 ? (
+            {taskReadError && (
+              <p role="status" className="px-4 text-sm text-amber-800 dark:text-amber-300">
+                {tasks.length ? "任务刷新失败，正在显示上次读取的内容。" : "任务数据暂时不可用，稍后自动重试。"}
+              </p>
+            )}
+            {tasks.length === 0 && taskReadError ? null : tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 暂无任务，点击右上角「新建任务」开始。
               </div>
@@ -1200,7 +1212,7 @@ export default function TasksPage() {
                 没有匹配的任务。
               </div>
             ) : (
-              <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
+              <Table className="**:data-[slot='table-cell']:px-2 **:data-[slot='table-head']:px-2 lg:**:data-[slot='table-cell']:px-3 lg:**:data-[slot='table-head']:px-3">
                 <TableHeader className="[&_tr]:border-t">
                   <TableRow>
                     <TableHead className="w-10">
@@ -1224,19 +1236,6 @@ export default function TasksPage() {
                     <TableHead className={cn(!visibleColumns.name && "hidden")}>
                       名称
                     </TableHead>
-                    <TableHead
-                      className={cn("w-px", !visibleColumns.remark && "hidden")}
-                    >
-                      备注
-                    </TableHead>
-                    <TableHead
-                      className={cn(!visibleColumns.description && "hidden")}
-                    >
-                      描述
-                    </TableHead>
-                    <TableHead className={cn(!visibleColumns.goal && "hidden")}>
-                      目标
-                    </TableHead>
                     <SortableTaskHead
                       field="status"
                       label="状态"
@@ -1254,7 +1253,20 @@ export default function TasksPage() {
                       目标进度
                     </TableHead>
                     <TableHead
-                      className="text-center"
+                      className={cn("w-px", !visibleColumns.remark && "hidden")}
+                    >
+                      备注
+                    </TableHead>
+                    <TableHead
+                      className={cn(!visibleColumns.description && "hidden")}
+                    >
+                      描述
+                    </TableHead>
+                    <TableHead className={cn(!visibleColumns.goal && "hidden")}>
+                      目标
+                    </TableHead>
+                    <TableHead
+                      className={cn("text-center", !visibleColumns.findings && "hidden")}
                       title="独立漏洞：严重 / 高 / 中 / 低"
                     >
                       漏洞{" "}
@@ -1296,7 +1308,7 @@ export default function TasksPage() {
                     >
                       Token
                     </TableHead>
-                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="right-0 z-10 bg-card text-right lg:sticky lg:shadow-[-1px_0_0_var(--border)]">
                       操作
                     </TableHead>
                   </TableRow>
@@ -1632,6 +1644,17 @@ const TaskRow = React.memo(function TaskRow({
           )}
         </div>
       </TableCell>
+      <TableCell className={cn(!visibleColumns.status && "hidden")}>
+        <StatusBadge domain="task" value={task.status} dot />
+      </TableCell>
+      <TableCell
+        className={cn(
+          "text-muted-foreground text-center text-xs tabular-nums",
+          !visibleColumns.progress && "hidden",
+        )}
+      >
+        <TaskProgress task={task} compact />
+      </TableCell>
       <TableCell className={cn(!visibleColumns.remark && "hidden")}>
         <RemarkEditor
           value={task.remark}
@@ -1654,25 +1677,10 @@ const TaskRow = React.memo(function TaskRow({
         </Link>
       </TableCell>
       <TableCell
-        className="text-muted-foreground max-w-40 truncate"
+        className={cn("text-muted-foreground max-w-40 truncate", !visibleColumns.goal && "hidden")}
         title={task.goal}
       >
         {task.goal}
-      </TableCell>
-      <TableCell className={cn(!visibleColumns.status && "hidden")}>
-        <StatusBadge domain="task" value={task.status} dot />
-      </TableCell>
-      <TableCell
-        className={cn(
-          "text-muted-foreground text-center text-xs tabular-nums",
-          !visibleColumns.progress && "hidden",
-        )}
-      >
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
-          `${task.goals_met}/${task.goals_total}`
-        ) : (
-          <span className="text-muted-foreground">—</span>
-        )}
       </TableCell>
       <TableCell
         className={cn(
@@ -1787,7 +1795,7 @@ const TaskRow = React.memo(function TaskRow({
           "—"
         )}
       </TableCell>
-      <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
+      <TableCell className="right-0 z-10 bg-card text-right group-hover:bg-muted lg:sticky lg:shadow-[-1px_0_0_var(--border)]">
         <div className="flex items-center justify-end gap-0.5">
           <TaskGlobalAssetsAction task={task} onToggle={onToggleGlobalAssets} />
           <TaskActionTooltip

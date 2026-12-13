@@ -60,6 +60,7 @@ type TaskDTO struct {
 	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	GoalsTotal         int                `json:"goals_total"`
 	GoalsMet           int                `json:"goals_met"`
+	GoalsReview        int                `json:"goals_review"`
 	InFlight           int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
 	Findings           FindingSeverityDTO `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
 	LLMProfileID       *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
@@ -246,12 +247,13 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 // GoalDTO is a goal node with its payload unpacked into text/vulnclass — the shape
 // the 总览「目标管理」UI works with (vs TaskNodeDTO which carries raw payload JSON).
 type GoalDTO struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass,omitempty"`
-	State     string `json:"state"`
-	Origin    string `json:"origin,omitempty"`
-	TS        string `json:"ts"`
+	NeedsReview bool   `json:"needs_review,omitempty"`
+	ID          string `json:"id"`
+	Text        string `json:"text"`
+	VulnClass   string `json:"vulnclass,omitempty"`
+	State       string `json:"state"`
+	Origin      string `json:"origin,omitempty"`
+	TS          string `json:"ts"`
 }
 
 func goalDTO(n *db.Node) GoalDTO {
@@ -270,10 +272,12 @@ func goalDTO(n *db.Node) GoalDTO {
 	}
 }
 
-func goalDTOs(in []*db.Node) []GoalDTO {
+func goalDTOs(in []db.GoalView) []GoalDTO {
 	out := make([]GoalDTO, 0, len(in))
 	for _, n := range in {
-		out = append(out, goalDTO(n))
+		dto := goalDTO(&n.Node)
+		dto.NeedsReview = n.NeedsReview
+		out = append(out, dto)
 	}
 	return out
 }

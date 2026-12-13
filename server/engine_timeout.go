@@ -20,11 +20,11 @@ import (
 //   ④ 等在跑 worker drain(受 grace) → ⑤ 终局一轮 planner 判定 → ⑥ 定终态(带守卫)
 
 const (
-	settleDrainGrace     = 90 * time.Second  // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
-	deadlinePollInterval = 2 * time.Second   // deadline 未盖章/LLM 未就绪时的轮询间隔
-	deadlineMaxSleep     = 30 * time.Second  // 单次最长睡眠(便于周期复查终态)
-	preDeadlineMaxLead   = 3 * time.Minute   // 常规任务在截止前 3 分钟触发一次续时检查唤醒
-	preDeadlineMinLead   = 30 * time.Second  // 短超时任务的最小提前检查窗口
+	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
+	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
+	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
+	preDeadlineMaxLead   = 3 * time.Minute  // 常规任务在截止前 3 分钟触发一次续时检查唤醒
+	preDeadlineMinLead   = 30 * time.Second // 短超时任务的最小提前检查窗口
 )
 
 // preDeadlineWakeLeadFor returns how early before deadline_at the coordinator
@@ -368,38 +368,50 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) bool {
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
 	met := e.runFinalPlannerRound(ctx, t)
-	if e.IsPaused(t.ID) {
-		e.settling.Delete(t.ID)
-		return false
-	}
-	if !e.beginTaskOperation(t.ID) {
-		return true
-	}
-	defer e.decInflight(t.ID)
-
-	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
-	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
 	status := "timeout"
 	if met {
 		status = "done"
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
-	if !won && status == "done" && errors.Is(err, db.ErrUnprovenGoals) {
-		// Evidence changed after the final review. Never convert it into success.
-		status = "timeout"
-		won, err = e.m.SetTaskStatusGuarded(t.ID, status)
+	return e.persistSettlement(ctx, t.ID, status, e.m.SetTaskStatusGuarded)
+}
+
+// Only the guarded write is retried. Never replay final review or release
+// the settling barrier on a storage fault. Don't hold a deletion slot while
+// waiting. A successful commit wins even if post-commit hydration failed.
+func (e *Engine) persistSettlement(ctx context.Context, id, status string, save func(string, string) (bool, error)) bool {
+	delay := 250 * time.Millisecond
+	for ctx.Err() == nil {
+		if e.IsPaused(id) {
+			e.settling.Delete(id)
+			return false
+		}
+		if !e.beginTaskOperation(id) {
+			return true
+		}
+		won, err := save(id, status)
+		e.decInflight(id)
+		switch {
+		case won:
+			if err != nil {
+				log.Printf("[deadline] task %s 终态 %s 已提交，刷新状态失败: %v", id, status, err)
+			}
+			return true
+		case err == nil:
+			return true // Another writer committed, or the task was removed.
+		case errors.Is(err, db.ErrTaskHeld):
+			e.settling.Delete(id)
+			return false
+		case status == "done" && errors.Is(err, db.ErrUnprovenGoals):
+			status = "timeout"
+			continue
+		}
+		log.Printf("[deadline] task %s 终态 %s 未提交，%s 后重试写入: %v", id, status, delay, err)
+		if sleepCtx(ctx, delay) {
+			break
+		}
+		delay = min(2*delay, 30*time.Second)
 	}
-	switch {
-	case won && err != nil:
-		log.Printf("[deadline] task %s 终态 %s 已提交，刷新状态失败: %v", t.ID, status, err)
-	case err != nil:
-		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
-	case won:
-		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
-	default:
-		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
-	}
-	return true
+	return true // coordinator context ended
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the

@@ -63,42 +63,42 @@ These serve as the fallback; there is no separate default.css file. */
   --severity-high: #dc2626;
   --severity-medium: #d97706;
   --severity-low: #475569;
-  --radius: 0.625rem;
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
+  --radius: 0.75rem;
+  --card: #ffffff;
+  --card-foreground: #172e33;
+  --popover: #ffffff;
+  --popover-foreground: #172e33;
+  --primary: #08736a;
+  --primary-foreground: #ffffff;
+  --secondary: #edf2f3;
+  --secondary-foreground: #172e33;
+  --muted: #edf2f3;
+  --muted-foreground: #526771;
+  --accent: #e0f4ef;
+  --accent-foreground: #095e58;
   --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
+  --border: #dce5e7;
+  --input: #dce5e7;
+  --ring: #08736a;
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
+  --sidebar: #ffffff;
+  --sidebar-foreground: #172e33;
+  --sidebar-primary: #08736a;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e0f4ef;
+  --sidebar-accent-foreground: #095e58;
+  --sidebar-border: #dce5e7;
+  --sidebar-ring: #08736a;
 
   /* fonts */
   --font-sans: var(--font-geist);
   --font-mono: var(--font-geist-mono);
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
+  --background: #f4f7f8;
+  --foreground: #172e33;
 }
 
 .dark {
@@ -106,37 +106,44 @@ These serve as the fallback; there is no separate default.css file. */
   --severity-high: #f87171;
   --severity-medium: #fbbf24;
   --severity-low: #94a3b8;
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  --background: #0d171c;
+  --foreground: #e2edf0;
+  --card: #152329;
+  --card-foreground: #e2edf0;
+  --popover: #152329;
+  --popover-foreground: #e2edf0;
+  --primary: #5ce0c4;
+  --primary-foreground: #072721;
+  --secondary: #203137;
+  --secondary-foreground: #e2edf0;
+  --muted: #203137;
+  --muted-foreground: #9eb5bd;
+  --accent: #173f3b;
+  --accent-foreground: #8af0da;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  --border: #2b4048;
+  --input: #2b4048;
+  --ring: #5ce0c4;
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --sidebar: #152329;
+  --sidebar-foreground: #e2edf0;
+  --sidebar-primary: #5ce0c4;
+  --sidebar-primary-foreground: #072721;
+  --sidebar-accent: #173f3b;
+  --sidebar-accent-foreground: #8af0da;
+  --sidebar-border: #2b4048;
+  --sidebar-ring: #5ce0c4;
+}
+
+.auth-canvas {
+  background:
+    radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--primary) 10%, transparent), transparent 65%),
+    radial-gradient(color-mix(in srgb, var(--muted-foreground) 13%, transparent) 0.8px, transparent 0.9px)
+    center / 20px 20px;
 }
 
 @layer base {

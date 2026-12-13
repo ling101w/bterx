@@ -62,10 +62,10 @@ function MainContentInner({ children }: { children: ReactNode }) {
       <header
         className={cn(
           "flex h-12 shrink-0 items-center gap-2 border-b transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12",
-          "[html[data-navbar-style=sticky]_&]:sticky [html[data-navbar-style=sticky]_&]:top-0 [html[data-navbar-style=sticky]_&]:z-50 [html[data-navbar-style=sticky]_&]:overflow-hidden [html[data-navbar-style=sticky]_&]:rounded-t-[inherit] [html[data-navbar-style=sticky]_&]:bg-background/50 [html[data-navbar-style=sticky]_&]:backdrop-blur-md",
+          "[html[data-navbar-style=sticky]_&]:sticky [html[data-navbar-style=sticky]_&]:top-0 [html[data-navbar-style=sticky]_&]:z-50 [html[data-navbar-style=sticky]_&]:overflow-hidden [html[data-navbar-style=sticky]_&]:rounded-t-[inherit] [html[data-navbar-style=sticky]_&]:bg-background/90 [html[data-navbar-style=sticky]_&]:backdrop-blur-md",
         )}
       >
-        <div className="flex min-w-0 w-full items-center gap-3 px-4 lg:gap-4 lg:px-6">
+        <div className="flex min-w-0 w-full items-center gap-1 px-3 sm:gap-3 lg:px-6">
           <div className="flex shrink-0 items-center gap-1 lg:gap-2">
             <SidebarTrigger className="-ml-1" />
             <Separator
@@ -78,9 +78,9 @@ function MainContentInner({ children }: { children: ReactNode }) {
             <EgressIpNavbar />
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <LiveClock />
+            <LiveClock className="border-0 bg-transparent sm:hidden xl:inline-flex" />
             {version && (
-              <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
+              <span className="hidden max-w-32 truncate text-xs tabular-nums text-muted-foreground lg:inline" title={version}>v{version}</span>
             )}
             <UpdateBadge />
             <LayoutControls />

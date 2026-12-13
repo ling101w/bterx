@@ -21,7 +21,7 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	goals, err := t.Store.ListByKind(db.KindGoal, 10000)
+	goals, err := t.Store.GoalViews(r.Context())
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

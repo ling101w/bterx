@@ -144,8 +144,8 @@ type Engine struct {
 	deadline            sync.Map // taskID -> int64 unix, 绝对截止时刻(首次运行时盖章;0/缺省=不限)
 	preDeadlineNotified sync.Map // taskID -> int64 deadlineUnix, 该截止时刻是否已触发终局前续时唤醒
 	stamped             sync.Map // taskID -> bool, first_run_at 是否已盖章(本进程内只盖一次)
-	inflight     sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
-	coordStarted sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
+	inflight            sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
+	coordStarted        sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -157,8 +157,8 @@ type Engine struct {
 	slotPlans            sync.Map // task -> map[slot name]profile ID; immutable for a run
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
-	readiness       func() bool
-	proxyFailure    func(taskID string, err error)
+	readiness        func() bool
+	proxyFailure     func(taskID string, err error)
 	telemetry        sync.Map // intentID (int64) -> *intentTelemetry
 	lastZombieCheck  sync.Map // taskID -> time.Time, throttles zombie running-intent sweeps
 	lastQuotaReopen  sync.Map // taskID -> time.Time, throttles llm_quota blocked-intent reopens
@@ -1080,23 +1080,25 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			return false
 		}
 		e.reconcileZombieIntentsThrottled(t)
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
-		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
-		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
-			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
-			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
-				// pause/delete/超时收尾的状态转换。
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
-				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "没有待处理目标或活动意图，任务结束"})
-				}
+		// A recorded met goal can lose its last proof. Keep it visible for
+		// review instead of repeatedly attempting a rejected completion.
+		progress, err := t.Store.TaskProgress(ctx)
+		if err != nil {
+			log.Printf("[progress] task %s 无法读取进度: %v", t.ID, err)
+			return false
+		}
+		if progress.OpenGoals == 0 {
+			t.drainTriggers()
+			if progress.ReviewGoals > 0 || progress.ActiveIntents > 0 {
+				return false
 			}
-			return false // goalless 分支永不进入 planner.Plan
+			if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); won {
+				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+					Summary: "没有待处理目标或活动意图，任务结束"})
+			} else if err != nil && !errors.Is(err, db.ErrTaskHeld) {
+				log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
+			}
+			return false
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return false

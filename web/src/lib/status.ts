@@ -51,7 +51,7 @@ const task: Record<string, StatusMeta> = {
   queued: { label: "排队中", tone: "amber" },
   running: { label: "运行中", tone: "blue" },
   paused: { label: "已暂停", tone: "amber" },
-  done: { label: "已完成", tone: "green" },
+  done: { label: "已结束", tone: "green" },
   failed: { label: "失败", tone: "red" },
   timeout: { label: "已超时", tone: "amber" },
 };
@@ -93,6 +93,7 @@ const engine: Record<string, StatusMeta> = {
 const goal: Record<string, StatusMeta> = {
   open: { label: "进行中", tone: "blue" },
   met: { label: "已达成", tone: "green" },
+  needs_review: { label: "待复核", tone: "amber" },
   abandoned: { label: "已放弃", tone: "slate" },
 };
 

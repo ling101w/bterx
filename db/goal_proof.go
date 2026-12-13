@@ -33,6 +33,16 @@ func (s *ExplorationStore) AllGoalsProven(ctx context.Context) (bool, error) {
 	return proven, err
 }
 
+// A proof, its retraction and a done decision must serialize on the same
+// graph. Take this lock before any node locks and read proofs afterwards.
+func lockProofGraph(ctx context.Context, tx *sql.Tx, expID int64) error {
+	var id int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, expID).Scan(&id); err != nil {
+		return fmt.Errorf("lock exploration: %w", err)
+	}
+	return nil
+}
+
 // ProveGoal commits the proof and the goal state together. Its bool reports
 // whether the entire goal set had valid evidence at the time of this proof.
 func (s *ExplorationStore) ProveGoal(ctx context.Context, goalID, evidenceID int64) (bool, error) {
@@ -47,8 +57,8 @@ func (s *ExplorationStore) ProveGoal(ctx context.Context, goalID, evidenceID int
 	// Serialize proofs of different goals in this exploration. Otherwise two
 	// concurrent last proofs can each see the other's goal as still open.
 	var id int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&id); err != nil {
-		return false, fmt.Errorf("lock exploration: %w", err)
+	if err := lockProofGraph(ctx, tx, s.expID); err != nil {
+		return false, err
 	}
 	var state string
 	err = tx.QueryRowContext(ctx, `SELECT state FROM exploration_nodes

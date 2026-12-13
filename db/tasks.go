@@ -664,54 +664,6 @@ UPDATE tasks
 	return active, started, err
 }
 
-// SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
-// terminal, so a completed↔timeout race resolves to the first writer (won=true).
-// Returns won=false (no error) when another terminal status already stuck — the
-// caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
-func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
-	_, _, won, err = d.SetTerminalStatusGuardedRuntime(id, status)
-	return won, err
-}
-
-// SetTerminalStatusGuardedRuntime is the runtime-returning form used by the
-// Manager so it can mirror the terminal clock before any follow-up hydration.
-func (d *DB) SetTerminalStatusGuardedRuntime(id int64, status string) (active int64, started *time.Time, won bool, err error) {
-	// Recheck at the point of writing: an earlier proof may have been
-	// retracted. A drained manual task may have no goals or only abandoned
-	// goals. Neither case is a planner proof (see AllGoalsProven).
-	err = d.QueryRow(`
-UPDATE tasks
-   SET status = $1,
-       pause_reason = '',
-       completed_at = COALESCE(completed_at, now()),
-       active_run_seconds = active_run_seconds + CASE WHEN run_segment_started_at IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - run_segment_started_at)))::bigint) ELSE 0 END,
-       run_segment_started_at = NULL
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')
-   AND ($1 <> 'done' OR (
-       SELECT COALESCE(bool_and(`+goalProvenSQL+`), NOT EXISTS (
-           SELECT 1 FROM exploration_nodes i WHERE i.exploration_id=tasks.exploration_id
-             AND i.kind='intent' AND i.state IN ('open','running')
-       ))
-       FROM exploration_nodes g WHERE g.exploration_id=tasks.exploration_id
-         AND g.kind='goal' AND g.state <> 'abandoned'
-   ))
- RETURNING active_run_seconds, run_segment_started_at`, status, id).Scan(&active, &started)
-	if err == sql.ErrNoRows {
-		// Preserve the authoritative runtime fields for the losing terminal
-		// writer. The guarded transition itself is still a no-op.
-		var current string
-		err = d.QueryRow(`SELECT active_run_seconds, run_segment_started_at, status FROM tasks WHERE id=$1`, id).Scan(&active, &started, &current)
-		if err == sql.ErrNoRows {
-			return 0, nil, false, nil
-		}
-		if err == nil && status == "done" && !IsTerminal(current) {
-			return active, started, false, ErrUnprovenGoals
-		}
-		return active, started, false, err
-	}
-	return active, started, err == nil, err
-}
-
 // ClearOpenTaskRunSegments drops execution segments that were live when the
 // process stopped. Their wall time is unknowable after a crash or deploy, so
 // startup deliberately begins with no live segment; the engine starts a fresh

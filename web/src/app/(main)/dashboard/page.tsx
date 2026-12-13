@@ -19,9 +19,11 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 
+import { MetricCard } from "./metric-card";
 import { StatusBadge } from "@/components/status-badge";
+import { TaskProgress } from "@/components/task-progress";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
@@ -165,6 +167,7 @@ function SectionTitle({
 export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [taskReadError, setTaskReadError] = React.useState(false);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
@@ -209,13 +212,14 @@ export default function DashboardPage() {
       try {
         const tr = await api.tasks();
         if (!alive) return;
+        setTaskReadError(false);
         const nextSignature = JSON.stringify(tr.tasks);
         if (nextSignature !== signature) {
           signature = nextSignature;
           setTasks(tr.tasks);
         }
       } catch {
-        /* transient errors — next poll retries */
+        if (alive) setTaskReadError(true);
       } finally {
         loading = false;
       }
@@ -543,99 +547,57 @@ export default function DashboardPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 pb-6">
       {/* ── Header ── */}
-      <div>
-        <div className="flex items-center gap-6">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">总览</h1>
-          <p className="text-xs text-muted-foreground">系统全局状态 · 实时刷新</p>
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-1">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight">工作台总览</h1>
+          <p className="text-sm text-muted-foreground">任务状态与资源用量</p>
         </div>
-          <SystemResourceStatus metrics={systemMetrics} />
-        </div>
+        <SystemResourceStatus metrics={systemMetrics} />
       </div>
 
+      {taskReadError && (
+        <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+          {tasks.length ? "任务刷新失败，正在显示上次读取的内容。" : "任务数据暂时不可用，稍后自动重试。"}
+        </p>
+      )}
       {/* ── Row 1: 5 stat cards ── */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {/* 活跃任务 */}
-        <Card className="gap-1">
-          <CardHeader className="pb-0">
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <TargetIcon className="size-3" /> 活跃任务
-            </div>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
-            </div>
-          </CardHeader>
-          <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">探索 {tasksByStatus.running}</span>}
-            {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>}
-            {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">完成 {tasksByStatus.done}</span>}
-            {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
-          </CardContent>
-        </Card>
-
-        {/* 确认发现 */}
-        <Card className="gap-1">
-          <CardHeader className="pb-0">
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <BugIcon className="size-3" /> 确认发现
-            </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
-          </CardHeader>
-          <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
-            <span className="text-rose-500">严重 {findingsBySev.critical}</span>
-            <span className="text-red-400">高危 {findingsBySev.high}</span>
-            <span className="text-amber-400">中危 {findingsBySev.medium}</span>
-            <span className="text-slate-400">低危 {findingsBySev.low}</span>
-          </CardContent>
-        </Card>
-
-        {/* 资产节点 */}
-        <Card className="gap-1">
-          <CardHeader className="pb-0">
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <NetworkIcon className="size-3" /> 资产节点
-            </div>
-            <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
-          </CardHeader>
-          <CardContent className="text-[10px] text-muted-foreground">跨任务共享</CardContent>
-        </Card>
-
-        {/* 流量交互 */}
-        <Card className="gap-1">
-          <CardHeader className="pb-0">
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <ActivityIcon className="size-3" /> 流量交互
-            </div>
-            <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
-          </CardHeader>
-          <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-            {settings?.traffic_capture ? (
-              <>
-                <LiveDot />
-                <span>录制中</span>
-              </>
-            ) : (
-              <span>捕获未开启</span>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* LLM 用量 */}
-        <Card className="gap-1">
-          <CardHeader className="pb-0">
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <ZapIcon className="size-3" /> Token 用量
-            </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
-            </div>
-          </CardHeader>
-          <CardContent className="text-[10px] text-muted-foreground">
-            入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
-            {fmtTokens(displayedTokens.output)}
-          </CardContent>
-        </Card>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+        <MetricCard
+          icon={TargetIcon}
+          label="活跃任务"
+          value={
+            <>
+              {taskReadError && !tasks.length ? "—" : (tasksByStatus.running ?? 0)}
+              {(!taskReadError || tasks.length > 0) && <span className="text-sm font-normal text-muted-foreground">/ {tasks.length}</span>}
+            </>
+          }
+        >
+          {tasks.length === 0 ? (taskReadError ? "读取失败" : "暂无任务") : (
+            <>
+              <span>暂停 {tasksByStatus.paused ?? 0}</span>
+              <span>结束 {tasksByStatus.done ?? 0}</span>
+            </>
+          )}
+        </MetricCard>
+        <MetricCard icon={BugIcon} label="确认发现" value={findings.length}>
+          <span className="text-severity-critical">严重 {findingsBySev.critical}</span>
+          <span className="text-severity-high">高危 {findingsBySev.high}</span>
+          <span>中危 {findingsBySev.medium}</span>
+          <span>低危 {findingsBySev.low}</span>
+        </MetricCard>
+        <MetricCard icon={NetworkIcon} label="资产节点" value={totalAssets}>跨任务共享</MetricCard>
+        <MetricCard icon={ActivityIcon} label="流量交互" value={traffic.length}>
+          {settings?.traffic_capture ? <><LiveDot />录制中</> : "捕获未开启"}
+        </MetricCard>
+        <MetricCard
+          icon={ZapIcon}
+          label="Token 用量"
+          value={fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+        >
+          <span>输入 {fmtTokens(displayedTokens.input)}</span>
+          <span>缓存 {fmtTokens(displayedTokens.cacheRead)}</span>
+          <span>输出 {fmtTokens(displayedTokens.output)}</span>
+        </MetricCard>
       </div>
 
       {/* ── Row 2: LLM Token 消耗 ── */}
@@ -1013,7 +975,7 @@ export default function DashboardPage() {
             任务
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{tasks.length} 个任务</span>
+            <span className="text-[10px] text-muted-foreground">{taskReadError && !tasks.length ? "—" : tasks.length} 个任务</span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
@@ -1022,7 +984,8 @@ export default function DashboardPage() {
             </Link>
           </div>
         </div>
-        <table className="w-full border-collapse text-xs">
+        <div className="overflow-x-auto">
+        <table className="w-full min-w-[42rem] border-collapse text-xs">
           <thead>
             <tr className="border-b">
               {["任务", "状态", "引擎", "目标进度", "在途", "最近活动"].map((h) => (
@@ -1039,12 +1002,11 @@ export default function DashboardPage() {
             {sortedTasks.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
-                  暂无任务
+                  {taskReadError ? "任务数据暂时不可用" : "暂无任务"}
                 </td>
               </tr>
             ) : (
               sortedTasks.map((t) => {
-                const goalsPct = t.goals_total ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100) : null;
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
@@ -1064,16 +1026,7 @@ export default function DashboardPage() {
                       />
                     </td>
                     <td className="px-4 py-3">
-                      {goalsPct !== null ? (
-                        <div className="flex items-center gap-2">
-                          <Progress value={goalsPct} className="h-1 w-14" />
-                          <span className="tabular-nums text-muted-foreground">
-                            {t.goals_met ?? 0}/{t.goals_total}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
+                      <TaskProgress task={t} compact />
                     </td>
                     <td className="px-4 py-3 tabular-nums">
                       {(t.in_flight ?? 0) > 0 ? (
@@ -1091,6 +1044,7 @@ export default function DashboardPage() {
             )}
           </tbody>
         </table>
+        </div>
       </Card>
 
       {/* ── Row 5: 资产分布 | 流量状态码 | 拦截 & 待审批 ── */}
