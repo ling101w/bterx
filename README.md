@@ -6,6 +6,7 @@
 - [当前架构与 Agent 职责](docs/architecture.md)
 - [统一任务指挥官、模型分级与防黑板污染](docs/supervisor.md)
 - [Planner 状态一致性与权限收紧](docs/planner-integrity.md)
+- [Worker 运行时：按需留证代理、原生 pi 与机理知识库](docs/worker-runtime-and-mechanisms.md)
 - [已部署优化、收益及限制](docs/optimizations.md)
 - [模型在哪些位置受到约束](docs/model-constraints.md)
 - [构建、扩展安装与验证](docs/setup.md)

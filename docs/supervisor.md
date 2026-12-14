@@ -33,10 +33,11 @@
 - `classifyFactInitialState` 对声称 `observed` 或高影响结论（如鉴权绕过、越权、未授权访问、有效凭据等）但缺少文本 `evidence` 且无有效非错误 `evidence_activity_id` 的事实，自动降级为 `unverified`。
 - `graph_overview` 过滤 `retracted` 事实（仅在 `retracted_facts` 与 `chain_view.tombstones` 留墓碑），显式标注 `unverified` / `disputed`；`add_intent` 拒绝以 `retracted` 事实作为 `parent_ids`。
 
-## 5. 同资产实时共享与确定性短避坑卡（Push）
+## 5. 同资产实时共享、确定性避坑卡与机理核查卡（Push + Pull）
 
 - `Worker.execute` 在装配系统提示时，自动查询本任务 `AssetNotesForAssets(intentAssetIDs)` 并注入同资产实时共享备注（`confirmed` 且排除 `retracted` / `disputed`）。
 - `agent/pitfall_cards.go` 按目标资产指纹、技术栈与意图文本做确定性匹配（内置轻量核验卡，并支持从 `<workDir>/pitfall-cards/*.json` 扩展自定义 JSON 卡片），最多推送 3 条，零模型调用开销。
+- `agent/mechanism_cards.go` 同步扫描 `knowledge/mechanisms/*.md` 的 Frontmatter 触发条件（`triggers.techs` / `triggers.signals`），自动推送最多 3 条机理与差分核查卡的路径指针与摘要；Worker 也可通过 `kb_query(query, tech, signal, category)` 按需检索并用 `read(path, offset, limit)` 精读全文（详见 [worker-runtime-and-mechanisms.md](worker-runtime-and-mechanisms.md)）。
 
 ## 6. 跨任务只读/督战工具（可选）
 
