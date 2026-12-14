@@ -86,10 +86,12 @@ type Worker struct {
 	// directly into bterx's multi-profile LLM selection and llm_usage metering.
 	cfgResolver   WorkerConfigResolver
 	usageRecorder WorkerUsageRecorder
+	skillDir      string // optional host skill directory passed to native pi via --skill
 }
 
 func (w *Worker) SetConfigResolver(fn WorkerConfigResolver) { w.cfgResolver = fn }
 func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)   { w.usageRecorder = fn }
+func (w *Worker) SetSkillDir(dir string)                    { w.skillDir = strings.TrimSpace(dir) }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the

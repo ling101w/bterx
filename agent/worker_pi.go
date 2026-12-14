@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,6 +69,209 @@ func resolvePiBinary(workDir string) (string, error) {
 		return p, nil
 	}
 	return "", errors.New("pi binary not found (set ARTEX_PI_BIN or install @mariozechner/pi-coding-agent under pi-runtime/)")
+}
+
+func piStrictIsolation() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_PI_STRICT_ISOLATION")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func piContextFilesEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_PI_CONTEXT_FILES")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func splitEnvPathList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == os.PathListSeparator || r == ','
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// resolvePiSkillDirs returns deduplicated existing skill directories mounted
+// into native pi via --skill, letting pi natively discover SKILL.md resources.
+func resolvePiSkillDirs(workDir, configuredSkillDir string) []string {
+	var candidates []string
+	candidates = append(candidates, splitEnvPathList(os.Getenv("ARTEX_PI_SKILL_DIRS"))...)
+	candidates = append(candidates, splitEnvPathList(os.Getenv("ARTEX_SKILL_DIR"))...)
+	if s := strings.TrimSpace(configuredSkillDir); s != "" {
+		candidates = append(candidates, s)
+	}
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		candidates = append(candidates,
+			filepath.Join(wd, "skills"),
+			filepath.Join(filepath.Dir(wd), "skills"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	var out []string
+	for _, c := range candidates {
+		abs, err := filepath.Abs(c)
+		if err != nil {
+			abs = filepath.Clean(c)
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		if st, err := os.Stat(abs); err == nil && st.IsDir() {
+			out = append(out, abs)
+		}
+	}
+	return out
+}
+
+func isPiExtFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".js", ".mjs", ".ts", ".mts":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolvePiExtensionPaths collects optional user/project pi extensions
+// (ARTEX_PI_EXTENSIONS, ARTEX_PI_EXTENSIONS_DIR, <workDir>/pi-extensions,
+// <workDir>/../pi-extensions) so native pi workers can attach rich domain tools.
+func resolvePiExtensionPaths(workDir string) []string {
+	seen := map[string]bool{}
+	var out []string
+	addFile := func(p string) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = filepath.Clean(p)
+		}
+		if seen[abs] {
+			return
+		}
+		if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+			seen[abs] = true
+			out = append(out, abs)
+		}
+	}
+	for _, p := range splitEnvPathList(os.Getenv("ARTEX_PI_EXTENSIONS")) {
+		addFile(p)
+	}
+	var dirs []string
+	dirs = append(dirs, splitEnvPathList(os.Getenv("ARTEX_PI_EXTENSIONS_DIR"))...)
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		dirs = append(dirs,
+			filepath.Join(wd, "pi-extensions"),
+			filepath.Join(filepath.Dir(wd), "pi-extensions"),
+		)
+	}
+	seenDir := map[string]bool{}
+	for _, d := range dirs {
+		absDir, err := filepath.Abs(d)
+		if err != nil {
+			absDir = filepath.Clean(d)
+		}
+		if seenDir[absDir] {
+			continue
+		}
+		seenDir[absDir] = true
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			if isPiExtFile(e.Name()) {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			addFile(filepath.Join(absDir, n))
+		}
+	}
+	return out
+}
+
+// canonicalPiHookToolName maps pi's lowercase built-in tool names to the
+// canonical BTERX/norma names expected by guard and intercept rules.
+func canonicalPiHookToolName(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash":
+		return "Bash"
+	case "write":
+		return "Write"
+	case "edit":
+		return "Edit"
+	case "read":
+		return "Read"
+	case "grep":
+		return "Grep"
+	case "find":
+		return "Glob"
+	case "ls":
+		return "LS"
+	case "webfetch":
+		return "WebFetch"
+	default:
+		return strings.TrimSpace(name)
+	}
+}
+
+// buildPiArgs constructs the CLI flags for `pi --mode rpc`.
+// By default (strictIsolation=false), native pi capabilities stay enabled:
+// built-in extensions, MCP, prompt templates, BTERX skill directories (--skill),
+// and user pi-extensions (-e) are all available without a restrictive --tools
+// allowlist; only --no-themes, --offline, and (unless opted in) --no-context-files
+// are kept for clean headless execution.
+func buildPiArgs(
+	sessionFile, model, thinkingLevel, sysPath, bridgeExtPath string,
+	bridgeTools, skillDirs, extraExts []string,
+	strictIsolation, enableContextFiles bool,
+) []string {
+	args := []string{
+		"--mode", "rpc",
+		"--session", sessionFile,
+		"--no-themes",
+		"--offline",
+	}
+	if !enableContextFiles {
+		args = append(args, "--no-context-files")
+	}
+	if strictIsolation {
+		args = append(args, "--no-extensions", "--no-skills", "--no-prompt-templates")
+	}
+	args = append(args,
+		"--provider", "bterx",
+		"--model", model,
+		"--thinking", thinkingLevel,
+	)
+	if strictIsolation {
+		enabledTools := append([]string{"read", "bash", "edit", "write", "grep", "find", "ls"}, bridgeTools...)
+		args = append(args, "--tools", strings.Join(enabledTools, ","))
+	} else {
+		for _, sd := range skillDirs {
+			if strings.TrimSpace(sd) != "" {
+				args = append(args, "--skill", sd)
+			}
+		}
+	}
+	args = append(args, "--append-system-prompt", sysPath, "-e", bridgeExtPath)
+	if !strictIsolation {
+		for _, ex := range extraExts {
+			if strings.TrimSpace(ex) != "" && ex != bridgeExtPath {
+				args = append(args, "-e", ex)
+			}
+		}
+	}
+	return args
 }
 
 // isPiNativeShadowedTool identifies norma built-in shell/file tools that pi
@@ -179,13 +383,76 @@ export default async function (pi) {
     });
   }
 
-  // Anti-decay hook 1: spill large tool_result payloads (>24KB) to .tool-results/
-  // so long outputs never flood context while keeping full data greppable on disk.
+  // Guardrail hook: route EVERY tool call (including native bash/write/edit
+  // and custom pi extensions) through bterx's PreToolUse pipeline (guard scope,
+  // intercept rules/judge review, and live planner steer_work).
+  pi.on("tool_call", async (event) => {
+    if (!event || !event.toolName) return undefined;
+    try {
+      const resp = await fetch(baseUrl + "/hook/pre-tool", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          tool_name: String(event.toolName),
+          input: event.input ?? {},
+        }),
+      });
+      if (!resp.ok) {
+        return {
+          block: true,
+          reason: "bterx pre-tool guardrail HTTP " + resp.status,
+        };
+      }
+      const data = await resp.json().catch(() => null);
+      if (data && data.block) {
+        return {
+          block: true,
+          reason: typeof data.reason === "string" && data.reason ? data.reason : "blocked by bterx policy",
+        };
+      }
+      if (data && data.modified_input && typeof data.modified_input === "object" && !Array.isArray(data.modified_input) && event.input && typeof event.input === "object") {
+        for (const k of Object.keys(event.input)) delete event.input[k];
+        Object.assign(event.input, data.modified_input);
+      }
+      return undefined;
+    } catch (err) {
+      return {
+        block: true,
+        reason: "bterx pre-tool guardrail unreachable: " + String(err?.message || err || "unknown error"),
+      };
+    }
+  });
+
+  // Anti-decay + audit hook: forward PostToolUse audit and spill large
+  // tool_result payloads (>24KB) to .tool-results/ so long outputs never flood
+  // context while keeping full data greppable on disk.
   const maxInline = Number(process.env.BTERX_PI_MAX_INLINE_CHARS || DEFAULT_MAX_INLINE_CHARS) || DEFAULT_MAX_INLINE_CHARS;
   pi.on("tool_result", async (event) => {
     try {
-      if (!event || shouldSkipSpill(event.toolName, event.input)) return;
+      if (!event) return;
       const serialized = serializeToolContent(event.content);
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        try {
+          await fetch(baseUrl + "/hook/post-tool", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              tool_name: String(event.toolName || ""),
+              input: event.input ?? {},
+              result: serialized.text.slice(0, 8192),
+              is_error: Boolean(event.isError),
+            }),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        // PostToolUse audit is best-effort; never fail the tool result.
+      }
+      if (shouldSkipSpill(event.toolName, event.input)) return;
       if (!serialized.hasContent || serialized.text.length <= maxInline) return;
 
       const outDir = join(process.cwd(), ".tool-results");
@@ -291,13 +558,18 @@ type piBridgeServer struct {
 	specs        []piBridgeToolSpec
 	toolCtx      *actool.ToolContext
 	checkpointFn func() string
+	hooks        harness.HookRunner
 }
 
 func startPiBridgeServer(runCtx context.Context, tools []actool.CoreTool, runDir string) (*piBridgeServer, error) {
-	return startPiBridgeServerWithCheckpoint(runCtx, tools, runDir, nil)
+	return startPiBridgeServerWithOptions(runCtx, tools, runDir, nil, nil)
 }
 
 func startPiBridgeServerWithCheckpoint(runCtx context.Context, tools []actool.CoreTool, runDir string, checkpointFn func() string) (*piBridgeServer, error) {
+	return startPiBridgeServerWithOptions(runCtx, tools, runDir, checkpointFn, nil)
+}
+
+func startPiBridgeServerWithOptions(runCtx context.Context, tools []actool.CoreTool, runDir string, checkpointFn func() string, hooks harness.HookRunner) (*piBridgeServer, error) {
 	var rawTok [24]byte
 	if _, err := rand.Read(rawTok[:]); err != nil {
 		return nil, err
@@ -332,9 +604,78 @@ func startPiBridgeServerWithCheckpoint(runCtx context.Context, tools []actool.Co
 		specs:        specs,
 		toolCtx:      &actool.ToolContext{WorkingDir: runDir},
 		checkpointFn: checkpointFn,
+		hooks:        hooks,
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/hook/pre-tool", func(w http.ResponseWriter, r *http.Request) {
+		if !b.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ToolName string          `json:"tool_name"`
+			Input    json.RawMessage `json:"input"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"block": true, "reason": "invalid pre-tool payload: " + err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if b.hooks == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"block": false})
+			return
+		}
+		inputBytes := req.Input
+		if len(inputBytes) == 0 || string(inputBytes) == "null" {
+			inputBytes = json.RawMessage(`{}`)
+		}
+		callCtx, cancel := context.WithCancel(runCtx)
+		defer cancel()
+		go func() {
+			select {
+			case <-r.Context().Done():
+				cancel()
+			case <-callCtx.Done():
+			}
+		}()
+		blocked, reason, modified := b.hooks.PreToolUse(callCtx, canonicalPiHookToolName(req.ToolName), inputBytes)
+		resp := map[string]any{"block": blocked}
+		if strings.TrimSpace(reason) != "" {
+			resp["reason"] = reason
+		}
+		if len(modified) > 0 && json.Valid(modified) {
+			resp["modified_input"] = json.RawMessage(modified)
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("/hook/post-tool", func(w http.ResponseWriter, r *http.Request) {
+		if !b.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ToolName string          `json:"tool_name"`
+			Input    json.RawMessage `json:"input"`
+			Result   string          `json:"result"`
+			IsError  bool            `json:"is_error"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if b.hooks != nil {
+			inputBytes := req.Input
+			if len(inputBytes) == 0 || string(inputBytes) == "null" {
+				inputBytes = json.RawMessage(`{}`)
+			}
+			b.hooks.PostToolUse(runCtx, canonicalPiHookToolName(req.ToolName), inputBytes, []byte(req.Result), req.IsError)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
 	mux.HandleFunc("/tools", func(w http.ResponseWriter, r *http.Request) {
 		if !b.authorized(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -843,9 +1184,9 @@ func (w *Worker) executeWithPi(
 		return harness.ReasonModelError, tsx.Writes(), err
 	}
 
-	bridge, err := startPiBridgeServerWithCheckpoint(ctx, tools, runDir, func() string {
+	bridge, err := startPiBridgeServerWithOptions(ctx, tools, runDir, func() string {
 		return buildPiCheckpoint(ts, intent, runDir)
-	})
+	}, hooks)
 	if err != nil {
 		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge start: %w", err)
 	}
@@ -857,23 +1198,20 @@ func (w *Worker) executeWithPi(
 	sessionFile := piSessionFilePath(w.workDir, sessionID)
 	_ = os.MkdirAll(filepath.Dir(sessionFile), 0o700)
 
-	enabledTools := append([]string{"read", "bash", "edit", "write", "grep", "find", "ls"}, bridge.toolNames()...)
-	args := []string{
-		"--mode", "rpc",
-		"--session", sessionFile,
-		"--no-extensions",
-		"--no-skills",
-		"--no-prompt-templates",
-		"--no-themes",
-		"--no-context-files",
-		"--offline",
-		"--provider", "bterx",
-		"--model", cfg.Model,
-		"--thinking", thinkingLevel,
-		"--tools", strings.Join(enabledTools, ","),
-		"--append-system-prompt", sysPath,
-		"-e", extPath,
-	}
+	skillDirs := resolvePiSkillDirs(w.workDir, w.skillDir)
+	extraExts := resolvePiExtensionPaths(w.workDir)
+	args := buildPiArgs(
+		sessionFile,
+		cfg.Model,
+		thinkingLevel,
+		sysPath,
+		extPath,
+		bridge.toolNames(),
+		skillDirs,
+		extraExts,
+		piStrictIsolation(),
+		piContextFilesEnabled(),
+	)
 
 	cmd := exec.Command(piBin, args...)
 	cmd.Dir = runDir

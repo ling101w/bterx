@@ -415,3 +415,185 @@ func TestPiFreshRelayAndResumeSessionDetection(t *testing.T) {
 		t.Fatalf("unexpected chat resume input: %s", chatIn)
 	}
 }
+
+type mockPiHookRunner struct {
+	mu           sync.Mutex
+	preCalls     []string
+	postCalls    []string
+	blockTool    string
+	blockReason  string
+	rewriteInput []byte
+}
+
+func (m *mockPiHookRunner) PreToolUse(_ context.Context, name string, input []byte) (bool, string, []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.preCalls = append(m.preCalls, name+":"+string(input))
+	if name == m.blockTool {
+		return true, m.blockReason, nil
+	}
+	if len(m.rewriteInput) > 0 {
+		return false, "", m.rewriteInput
+	}
+	return false, "", nil
+}
+
+func (m *mockPiHookRunner) PostToolUse(_ context.Context, name string, input, result []byte, isErr bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.postCalls = append(m.postCalls, name+":"+string(result))
+}
+
+func (m *mockPiHookRunner) Stop(_ context.Context, _ []llm.Message) (bool, []string, string) {
+	return false, nil, ""
+}
+
+func TestPiNativeArgsAndResourceDiscovery(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "data")
+	skillsDir := filepath.Join(root, "skills")
+	extDir := filepath.Join(workDir, "pi-extensions")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(extDir, "01-http-diff.mjs")
+	if err := os.WriteFile(extFile, []byte("export default function() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_SKILL_DIRS", "")
+	t.Setenv("ARTEX_SKILL_DIR", "")
+	t.Setenv("ARTEX_PI_EXTENSIONS", "")
+	t.Setenv("ARTEX_PI_EXTENSIONS_DIR", "")
+
+	gotSkills := resolvePiSkillDirs(workDir, "")
+	if len(gotSkills) != 1 || gotSkills[0] != skillsDir {
+		t.Fatalf("resolvePiSkillDirs = %v, want [%s]", gotSkills, skillsDir)
+	}
+	gotExts := resolvePiExtensionPaths(workDir)
+	if len(gotExts) != 1 || gotExts[0] != extFile {
+		t.Fatalf("resolvePiExtensionPaths = %v, want [%s]", gotExts, extFile)
+	}
+
+	// Default native mode: unlocks skills, extensions, prompt templates, and full toolset.
+	nativeArgs := buildPiArgs("/tmp/s.jsonl", "gpt-5", "high", "/tmp/sys.md", "/tmp/bridge.mjs", []string{"record_fact"}, gotSkills, gotExts, false, false)
+	joined := strings.Join(nativeArgs, " ")
+	for _, forbidden := range []string{"--no-extensions", "--no-skills", "--no-prompt-templates", "--tools"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("native pi args must not contain %q: %s", forbidden, joined)
+		}
+	}
+	for _, want := range []string{"--no-themes", "--offline", "--no-context-files", "--skill " + skillsDir, "-e /tmp/bridge.mjs", "-e " + extFile} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("native pi args missing %q: %s", want, joined)
+		}
+	}
+
+	// Context files opt-in omits --no-context-files.
+	ctxArgs := strings.Join(buildPiArgs("/tmp/s.jsonl", "gpt-5", "high", "/tmp/sys.md", "/tmp/bridge.mjs", nil, nil, nil, false, true), " ")
+	if strings.Contains(ctxArgs, "--no-context-files") {
+		t.Fatalf("enableContextFiles=true should omit --no-context-files: %s", ctxArgs)
+	}
+
+	// Strict isolation mode preserves legacy locked-down flags.
+	strictArgs := strings.Join(buildPiArgs("/tmp/s.jsonl", "gpt-5", "high", "/tmp/sys.md", "/tmp/bridge.mjs", []string{"record_fact"}, gotSkills, gotExts, true, false), " ")
+	for _, want := range []string{"--no-extensions", "--no-skills", "--no-prompt-templates", "--tools read,bash,edit,write,grep,find,ls,record_fact"} {
+		if !strings.Contains(strictArgs, want) {
+			t.Fatalf("strict pi args missing %q: %s", want, strictArgs)
+		}
+	}
+	if strings.Contains(strictArgs, extFile) {
+		t.Fatalf("strict pi args must not attach extra extensions: %s", strictArgs)
+	}
+}
+
+func TestPiBridgePreAndPostToolHooks(t *testing.T) {
+	hookRunner := &mockPiHookRunner{
+		blockTool:   "Bash",
+		blockReason: "out-of-scope target blocked by guard",
+	}
+	srv, err := startPiBridgeServerWithOptions(context.Background(), nil, t.TempDir(), nil, hookRunner)
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithOptions: %v", err)
+	}
+	defer srv.Close()
+
+	// Unauthorized pre-tool -> 401
+	unauth, err := http.Post(srv.url+"/hook/pre-tool", "application/json", strings.NewReader(`{"tool_name":"bash","input":{"command":"id"}}`))
+	if err != nil {
+		t.Fatalf("POST /hook/pre-tool: %v", err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauth.StatusCode)
+	}
+
+	// Native lowercase "bash" is normalized to "Bash" and blocked by guard/intercept hook.
+	req, _ := http.NewRequest(http.MethodPost, srv.url+"/hook/pre-tool", strings.NewReader(`{"tool_name":"bash","input":{"command":"curl https://forbidden.example"}}`))
+	req.Header.Set("Authorization", "Bearer "+srv.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authorized /hook/pre-tool: %v", err)
+	}
+	defer resp.Body.Close()
+	var preResp struct {
+		Block  bool   `json:"block"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&preResp); err != nil {
+		t.Fatalf("decode pre-tool resp: %v", err)
+	}
+	if !preResp.Block || !strings.Contains(preResp.Reason, "out-of-scope") {
+		t.Fatalf("expected blocked bash call, got %+v", preResp)
+	}
+
+	// Allowed tool with input rewrite returns modified_input.
+	hookRunner.rewriteInput = []byte(`{"path":"safe.txt"}`)
+	req2, _ := http.NewRequest(http.MethodPost, srv.url+"/hook/pre-tool", strings.NewReader(`{"tool_name":"read","input":{"path":"raw.txt"}}`))
+	req2.Header.Set("Authorization", "Bearer "+srv.token)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("authorized /hook/pre-tool rewrite: %v", err)
+	}
+	defer resp2.Body.Close()
+	var preResp2 struct {
+		Block         bool           `json:"block"`
+		ModifiedInput map[string]any `json:"modified_input"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&preResp2); err != nil {
+		t.Fatalf("decode pre-tool rewrite resp: %v", err)
+	}
+	if preResp2.Block || preResp2.ModifiedInput["path"] != "safe.txt" {
+		t.Fatalf("expected rewritten input, got %+v", preResp2)
+	}
+
+	// Post-tool audit normalizes "write" -> "Write".
+	postReq, _ := http.NewRequest(http.MethodPost, srv.url+"/hook/post-tool", strings.NewReader(`{"tool_name":"write","input":{"path":"a.txt"},"result":"ok","is_error":false}`))
+	postReq.Header.Set("Authorization", "Bearer "+srv.token)
+	postReq.Header.Set("Content-Type", "application/json")
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /hook/post-tool: %v", err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /hook/post-tool, got %d", postResp.StatusCode)
+	}
+	hookRunner.mu.Lock()
+	postCalls := append([]string{}, hookRunner.postCalls...)
+	hookRunner.mu.Unlock()
+	if len(postCalls) != 1 || postCalls[0] != "Write:ok" {
+		t.Fatalf("expected normalized Write PostToolUse audit, got %v", postCalls)
+	}
+
+	// Verify embedded JS bridge wires tool_call guardrail and post-tool audit.
+	for _, want := range []string{`pi.on("tool_call"`, `/hook/pre-tool`, `/hook/post-tool`} {
+		if !strings.Contains(bterxPiBridgeJS, want) {
+			t.Fatalf("bterxPiBridgeJS missing %q", want)
+		}
+	}
+}

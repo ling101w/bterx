@@ -650,6 +650,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetSubtaskProvider(s.subtaskFastProvider)     // delegate_subtask 默认走快模型，减轻旗舰上下文与费用
 	wk.SetConfigResolver(workerRuntime.activeProfileConfig)
 	wk.SetUsageRecorder(s.recordExternalLLMUsage)
+	wk.SetSkillDir(s.skillDir)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -769,6 +770,7 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetSubtaskProvider(s.subtaskFastProvider)
 	worker.SetConfigResolver(runtime.activeProfileConfig)
 	worker.SetUsageRecorder(s.recordExternalLLMUsage)
+	worker.SetSkillDir(s.skillDir)
 	bundle.pinnedWorkers[id] = worker
 	return worker, nil
 }
