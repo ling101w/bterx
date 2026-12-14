@@ -117,17 +117,23 @@ type kbFileEntry struct {
 }
 
 type kbDoc struct {
-	Root    string
-	AbsPath string
-	RelPath string
-	Title   string
-	Body    string
+	Root        string
+	AbsPath     string
+	RelPath     string
+	Title       string
+	Body        string
+	Frontmatter KBFrontmatter
 }
 
 type kbMatch struct {
 	Doc     kbDoc
 	Score   int
 	Snippet string
+}
+
+type kbSearchFilter struct {
+	Techs   []string
+	Signals []string
 }
 
 // listKBFiles walks KB directories without reading file bodies, keeping
@@ -372,25 +378,99 @@ func truncateKBOutput(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "\n...(truncated)"
 }
 
+func scoreKBFrontmatter(fm KBFrontmatter, tokens []string, filter kbSearchFilter) (score int, filterMatched bool) {
+	if len(filter.Techs) == 0 && len(filter.Signals) == 0 {
+		filterMatched = true
+	}
+	techSet := strings.Join(fm.Techs, " ")
+	sigSet := strings.Join(fm.Signals, " ")
+	catLow := strings.ToLower(fm.Category)
+	idLow := strings.ToLower(fm.ID)
+	sumLow := strings.ToLower(fm.Summary)
+
+	if len(filter.Techs) > 0 {
+		techHit := false
+		for _, want := range filter.Techs {
+			if strings.Contains(techSet, want) || strings.Contains(idLow, want) {
+				score += 20
+				techHit = true
+			}
+		}
+		if techHit {
+			filterMatched = true
+		}
+	}
+	if len(filter.Signals) > 0 {
+		sigHit := false
+		for _, want := range filter.Signals {
+			if strings.Contains(sigSet, want) || strings.Contains(sumLow, want) {
+				score += 14
+				sigHit = true
+			}
+		}
+		if sigHit {
+			filterMatched = true
+		}
+	}
+
+	for _, tok := range tokens {
+		if strings.Contains(techSet, tok) {
+			score += 14
+		}
+		if strings.Contains(sigSet, tok) {
+			score += 10
+		}
+		if catLow != "" && strings.Contains(catLow, tok) {
+			score += 8
+		}
+		if sumLow != "" && strings.Contains(sumLow, tok) {
+			score += 6
+		}
+	}
+	if score > 0 && fm.IsStructured() {
+		score += 6 + fm.Priority
+	}
+	return score, filterMatched
+}
+
 func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) string {
 	var b strings.Builder
 	if len(entries) <= kbSmallListThreshold {
 		b.WriteString(fmt.Sprintf("Available local knowledge/skill cards (%d):\n", len(entries)))
 		for _, e := range entries {
 			title := e.RelPath
+			metaTag := ""
 			if raw, err := os.ReadFile(e.AbsPath); err == nil {
-				title = extractKBTitle(string(raw), e.RelPath)
+				fm, body := parseKBFrontmatter(string(raw))
+				if fm.Title != "" {
+					title = fm.Title
+				} else {
+					title = extractKBTitle(body, e.RelPath)
+				}
+				if fm.IsStructured() {
+					var parts []string
+					if len(fm.Techs) > 0 {
+						parts = append(parts, "techs:"+strings.Join(fm.Techs, ","))
+					}
+					if len(fm.Skills) > 0 {
+						parts = append(parts, "skills:"+strings.Join(fm.Skills, ","))
+					}
+					if len(parts) > 0 {
+						metaTag = " {" + strings.Join(parts, " | ") + "}"
+					}
+				}
 			}
-			b.WriteString(fmt.Sprintf("- [%s/%s] %s (path: %s)\n", e.Root, e.RelPath, title, e.AbsPath))
+			b.WriteString(fmt.Sprintf("- [%s/%s] %s%s (path: %s)\n", e.Root, e.RelPath, title, metaTag, e.AbsPath))
 		}
 	} else {
 		// Group large corpora (HackTricks / PayloadsAllTheThings) by top-level bucket
-		// so listing stays compact while surfacing custom cards directly.
+		// so listing stays compact while surfacing mechanism & custom cards directly.
 		type bucket struct {
 			key   string
 			count int
 		}
 		counts := map[string]int{}
+		var mechanisms []kbFileEntry
 		var custom []kbFileEntry
 		for _, e := range entries {
 			seg := e.RelPath
@@ -399,7 +479,10 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) 
 			}
 			bk := e.Root + "/" + seg
 			counts[bk]++
-			if strings.HasPrefix(strings.ToLower(e.RelPath), "custom/") {
+			lowRel := strings.ToLower(e.RelPath)
+			if strings.HasPrefix(lowRel, "mechanisms/") && !strings.HasSuffix(lowRel, "/readme.md") {
+				mechanisms = append(mechanisms, e)
+			} else if strings.HasPrefix(lowRel, "custom/") {
 				custom = append(custom, e)
 			}
 		}
@@ -416,6 +499,12 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) 
 		b.WriteString(fmt.Sprintf("Offline knowledge corpus (%d docs across %d buckets):\n", len(entries), len(buckets)))
 		for _, bk := range buckets {
 			b.WriteString(fmt.Sprintf("- %s (%d docs)\n", bk.key, bk.count))
+		}
+		if len(mechanisms) > 0 {
+			b.WriteString("\nStructured mechanism & differential cards:\n")
+			for _, e := range mechanisms {
+				b.WriteString(fmt.Sprintf("- [%s/%s] path: %s\n", e.Root, e.RelPath, e.AbsPath))
+			}
 		}
 		if len(custom) > 0 {
 			b.WriteString("\nCustom quick cards:\n")
@@ -453,11 +542,25 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) 
 	return truncateKBOutput(b.String(), kbQueryMaxChars)
 }
 
-func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q string, tokens []string, limit int) []kbMatch {
+func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q string, tokens []string, filter kbSearchFilter, limit int) []kbMatch {
 	fullPhrase := strings.ToLower(strings.TrimSpace(q))
 	byAbs := make(map[string]kbFileEntry, len(entries))
 	for _, e := range entries {
 		byAbs[e.AbsPath] = e
+	}
+
+	// Build unified search tokens including explicit tech/signal filters so
+	// ripgrep also catches structured mechanism cards cleanly.
+	rgTokens := make([]string, 0, len(tokens)+len(filter.Techs)+len(filter.Signals))
+	seenTok := map[string]bool{}
+	for _, list := range [][]string{tokens, filter.Techs, filter.Signals} {
+		for _, t := range list {
+			if t == "" || seenTok[t] {
+				continue
+			}
+			seenTok[t] = true
+			rgTokens = append(rgTokens, t)
+		}
 	}
 
 	type cand struct {
@@ -476,23 +579,33 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 		}
 	}
 
-	// Stage 1: path/filename matches (CyberPenda pattern: technique names live in paths).
+	// Always include structured mechanism cards in candidate evaluation when
+	// tech/signal filters are specified so frontmatter triggers never miss.
+	if len(filter.Techs) > 0 || len(filter.Signals) > 0 {
+		for _, e := range entries {
+			if strings.HasPrefix(strings.ToLower(e.RelPath), "mechanisms/") {
+				addScore(e, 1)
+			}
+		}
+	}
+
+	// Stage 1: path/filename matches (technique names live in paths).
 	for _, e := range entries {
-		if ps := scoreKBPath(e, fullPhrase, tokens); ps > 0 {
+		if ps := scoreKBPath(e, fullPhrase, rgTokens); ps > 0 {
 			addScore(e, ps)
 		}
 	}
 
 	// Stage 2: content matches (rg fast path -> pure-Go fallback).
 	rgBin, _ := exec.LookPath("rg")
-	if hits, ok := rgContentMatches(ctx, rgBin, dirs, tokens); ok {
+	if hits, ok := rgContentMatches(ctx, rgBin, dirs, rgTokens); ok {
 		for absPath, tokHits := range hits {
 			e, exists := byAbs[absPath]
 			if !exists {
 				continue
 			}
 			delta := tokHits * 6
-			if len(tokens) > 1 && tokHits >= len(tokens) {
+			if len(rgTokens) > 1 && tokHits >= len(rgTokens) {
 				delta += 12
 			}
 			addScore(e, delta)
@@ -505,20 +618,43 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 			if err != nil {
 				continue
 			}
-			body := string(raw)
-			title := extractKBTitle(body, e.RelPath)
-			sc := scoreKBPath(e, fullPhrase, tokens) + scoreKBDocBody(body, title, tokens)
+			fm, body := parseKBFrontmatter(string(raw))
+			title := fm.Title
+			if title == "" {
+				title = extractKBTitle(body, e.RelPath)
+			}
+			fmScore, filterOK := scoreKBFrontmatter(fm, tokens, filter)
+			bodyScore := scoreKBPath(e, fullPhrase, rgTokens) + scoreKBDocBody(body, title, rgTokens)
+			sc := fmScore + bodyScore
+			if !filterOK && bodyScore == 0 {
+				continue
+			}
+			if (len(filter.Techs) > 0 || len(filter.Signals) > 0) && !filterOK {
+				// Allow non-frontmatter docs to match explicit tech/signal filters if body contains them.
+				lowAll := strings.ToLower(e.RelPath + " " + title + " " + body)
+				matchedAny := false
+				for _, t := range append(append([]string{}, filter.Techs...), filter.Signals...) {
+					if strings.Contains(lowAll, t) {
+						matchedAny = true
+						break
+					}
+				}
+				if !matchedAny {
+					continue
+				}
+			}
 			if sc > 0 {
 				matches = append(matches, kbMatch{
 					Doc: kbDoc{
-						Root:    e.Root,
-						AbsPath: e.AbsPath,
-						RelPath: e.RelPath,
-						Title:   title,
-						Body:    body,
+						Root:        e.Root,
+						AbsPath:     e.AbsPath,
+						RelPath:     e.RelPath,
+						Title:       title,
+						Body:        body,
+						Frontmatter: fm,
 					},
 					Score:   sc,
-					Snippet: extractKBSnippet(body, tokens, 480),
+					Snippet: extractKBSnippet(body, rgTokens, 480),
 				})
 			}
 		}
@@ -534,7 +670,7 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 		return matches
 	}
 
-	// Stage 3: lazily read only the top candidate files to refine title/body rank and build previews.
+	// Stage 3: lazily read only the top candidate files to refine frontmatter/title/body rank and build previews.
 	cands := make([]cand, 0, len(candMap))
 	for _, c := range candMap {
 		cands = append(cands, *c)
@@ -548,9 +684,9 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 		}
 		return cands[i].entry.RelPath < cands[j].entry.RelPath
 	})
-	readCap := limit * 3
-	if readCap < 18 {
-		readCap = 18
+	readCap := limit * 4
+	if readCap < 24 {
+		readCap = 24
 	}
 	if len(cands) > readCap {
 		cands = cands[:readCap]
@@ -562,19 +698,41 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 		if err != nil {
 			continue
 		}
-		body := string(raw)
-		title := extractKBTitle(body, c.entry.RelPath)
-		finalScore := c.score + scoreKBDocBody(body, title, tokens)
+		fm, body := parseKBFrontmatter(string(raw))
+		title := fm.Title
+		if title == "" {
+			title = extractKBTitle(body, c.entry.RelPath)
+		}
+		fmScore, filterOK := scoreKBFrontmatter(fm, tokens, filter)
+		bodyScore := scoreKBDocBody(body, title, rgTokens)
+		if (len(filter.Techs) > 0 || len(filter.Signals) > 0) && !filterOK {
+			lowAll := strings.ToLower(c.entry.RelPath + " " + title + " " + body)
+			matchedAny := false
+			for _, t := range append(append([]string{}, filter.Techs...), filter.Signals...) {
+				if strings.Contains(lowAll, t) {
+					matchedAny = true
+					break
+				}
+			}
+			if !matchedAny {
+				continue
+			}
+		}
+		finalScore := c.score + fmScore + bodyScore
+		if finalScore <= 1 && fmScore == 0 && bodyScore == 0 {
+			continue
+		}
 		matches = append(matches, kbMatch{
 			Doc: kbDoc{
-				Root:    c.entry.Root,
-				AbsPath: c.entry.AbsPath,
-				RelPath: c.entry.RelPath,
-				Title:   title,
-				Body:    body,
+				Root:        c.entry.Root,
+				AbsPath:     c.entry.AbsPath,
+				RelPath:     c.entry.RelPath,
+				Title:       title,
+				Body:        body,
+				Frontmatter: fm,
 			},
 			Score:   finalScore,
-			Snippet: extractKBSnippet(body, tokens, 460),
+			Snippet: extractKBSnippet(body, rgTokens, 460),
 		})
 	}
 	sort.Slice(matches, func(i, j int) bool {
@@ -590,18 +748,23 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 }
 
 // NewKBQueryTool creates a fast two-stage read-only local knowledge/skill search
-// tool (rg-accelerated when available, returning absolute paths + focused snippets
-// so workers can read full reference sections on demand with zero prompt bloat).
+// tool (rg-accelerated when available, frontmatter-aware for structured
+// mechanism cards, returning absolute paths + focused snippets so workers can
+// read full reference sections on demand with zero prompt bloat).
 func NewKBQueryTool(workDir string) actool.CoreTool {
 	schema := obj(map[string]any{
-		"query":    str("Keywords to search in offline knowledge/skills references (empty or '*' lists corpus buckets and wordlists path)."),
-		"category": str("Optional path/topic filter substring (e.g. 'hacktricks', 'payloads', 'custom', 'web')."),
+		"query":    str("Keywords to search in offline mechanism cards, checklists, and skills (empty or '*' lists corpus buckets and wordlists path)."),
+		"tech":     str("Optional technology/component filter (comma-separated, e.g. 'nginx,spring' or 'jwt,oidc'); boosts matching mechanism card frontmatter triggers."),
+		"signal":   str("Optional observed response/behavior signal filter (comma-separated, e.g. '403,path_prefix' or 'waf,json')."),
+		"category": str("Optional path/topic filter substring (e.g. 'mechanisms', 'hacktricks', 'custom', 'skills')."),
 		"limit":    intp("Maximum matched documents to return (default 6, max 12)."),
 	})
-	desc := "Search offline read-only technical references (HackTricks, PayloadsAllTheThings, custom checklists, skills) with path-first ranking. Returns absolute paths + previews; use read(path, offset, limit) on promising matches for full details. Pass '*' to see available buckets and standalone wordlists directory."
+	desc := "Search offline read-only mechanism & differential review cards, checklists, and skills with frontmatter-aware + path-first ranking. Supports optional tech/signal filters (e.g. tech='nginx,spring', signal='403'). Returns absolute paths + structured metadata + previews; use read(path, offset, limit) on promising matches for full principle & variation axes. Pass '*' to see available buckets and standalone wordlists directory."
 	return readTool("kb_query", desc, schema, func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 		var in struct {
 			Query    string `json:"query"`
+			Tech     string `json:"tech"`
+			Signal   string `json:"signal"`
 			Category string `json:"category"`
 			Limit    int    `json:"limit"`
 		}
@@ -622,7 +785,12 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 		}
 		entries := listKBFiles(dirs, in.Category)
 		q := strings.TrimSpace(in.Query)
-		if q == "" || q == "*" || strings.EqualFold(q, "list") {
+		filter := kbSearchFilter{
+			Techs:   tokenizeKBQuery(in.Tech),
+			Signals: tokenizeKBQuery(in.Signal),
+		}
+		hasFilter := len(filter.Techs) > 0 || len(filter.Signals) > 0
+		if !hasFilter && (q == "" || q == "*" || strings.EqualFold(q, "list")) {
 			if len(entries) == 0 && wlDir == "" {
 				return actool.Text("No matching knowledge cards found."), nil
 			}
@@ -632,22 +800,57 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 			return actool.Text("No matching knowledge cards found."), nil
 		}
 
-		tokens := tokenizeKBQuery(q)
-		if len(tokens) == 0 {
-			tokens = []string{strings.ToLower(q)}
+		var tokens []string
+		if q != "" && q != "*" && !strings.EqualFold(q, "list") {
+			tokens = tokenizeKBQuery(q)
+			if len(tokens) == 0 {
+				tokens = []string{strings.ToLower(q)}
+			}
 		}
-		matches := searchKBFiles(ctx, dirs, entries, q, tokens, limit)
+		matches := searchKBFiles(ctx, dirs, entries, q, tokens, filter, limit)
 		if len(matches) == 0 {
 			var b strings.Builder
-			b.WriteString(fmt.Sprintf("No keyword match for %q.\n", q))
+			b.WriteString(fmt.Sprintf("No match for query=%q tech=%q signal=%q.\n", q, in.Tech, in.Signal))
 			b.WriteString(formatKBListing(entries, dirs, wlDir))
 			return actool.Text(truncateKBOutput(b.String(), kbQueryMaxChars)), nil
 		}
 
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf("Found %d matching reference(s) for %q:\n", len(matches), q))
+		b.WriteString(fmt.Sprintf("Found %d matching reference(s)", len(matches)))
+		if q != "" {
+			b.WriteString(fmt.Sprintf(" for %q", q))
+		}
+		if in.Tech != "" {
+			b.WriteString(fmt.Sprintf(" [tech=%s]", in.Tech))
+		}
+		if in.Signal != "" {
+			b.WriteString(fmt.Sprintf(" [signal=%s]", in.Signal))
+		}
+		b.WriteString(":\n")
 		for _, m := range matches {
-			b.WriteString(fmt.Sprintf("\n### [%s/%s] %s\npath: %s\n%s\n", m.Doc.Root, m.Doc.RelPath, m.Doc.Title, m.Doc.AbsPath, m.Snippet))
+			b.WriteString(fmt.Sprintf("\n### [%s/%s] %s\npath: %s\n", m.Doc.Root, m.Doc.RelPath, m.Doc.Title, m.Doc.AbsPath))
+			if m.Doc.Frontmatter.IsStructured() {
+				var meta []string
+				if m.Doc.Frontmatter.ID != "" {
+					meta = append(meta, "id="+m.Doc.Frontmatter.ID)
+				}
+				if len(m.Doc.Frontmatter.Techs) > 0 {
+					meta = append(meta, "techs="+strings.Join(m.Doc.Frontmatter.Techs, ","))
+				}
+				if len(m.Doc.Frontmatter.Signals) > 0 {
+					meta = append(meta, "signals="+strings.Join(m.Doc.Frontmatter.Signals, ","))
+				}
+				if len(m.Doc.Frontmatter.Skills) > 0 {
+					meta = append(meta, "skills="+strings.Join(m.Doc.Frontmatter.Skills, ","))
+				}
+				if len(meta) > 0 {
+					b.WriteString("meta: " + strings.Join(meta, " | ") + "\n")
+				}
+				if m.Doc.Frontmatter.Summary != "" {
+					b.WriteString("summary: " + m.Doc.Frontmatter.Summary + "\n")
+				}
+			}
+			b.WriteString(m.Snippet + "\n")
 		}
 		b.WriteString("\nTip: Matched files are read-only offline references — use read(path, offset, limit) or grep on promising paths for full details.")
 		if wlDir != "" {

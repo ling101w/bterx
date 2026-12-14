@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -126,5 +127,101 @@ func TestKBQueryLargeCorpusBucketListingAndWordlistsIsolation(t *testing.T) {
 	out = res.Flatten()
 	if !strings.Contains(out, "ssrf-bypass.md") || strings.Contains(out, "wordlists/common.txt") {
 		t.Fatalf("unexpected search result:\n%s", out)
+	}
+}
+
+func TestKBFrontmatterMechanismQueryAndDeterministicPush(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "data")
+	kbDir := filepath.Join(root, "knowledge")
+	mechDir := filepath.Join(kbDir, "mechanisms")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mechDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	card1 := `---
+id: proxy-path-norm
+title: Reverse Proxy vs App Path Normalization Differential
+category: parser-differential
+summary: Compare edge proxy path decoding against application router canonicalization before concluding an access policy is consistent.
+priority: 2
+skills: [api-recon]
+triggers:
+  techs: [nginx, spring, tomcat]
+  signals:
+    - 403
+    - path_prefix
+---
+# Reverse Proxy vs App Path Normalization Differential
+
+Check encoding layers, segment normalization, and baseline error differentials.
+`
+	card2 := `---
+id: token-trust-boundary
+title: Auth Token Issuer and Audience Scope Verification
+category: auth-boundary
+summary: Verify issuer, audience, key-source, and tenant scoping across gateway and downstream services.
+triggers:
+  techs: [jwt, oidc, keycloak]
+  signals: [401, token, auth]
+---
+# Auth Token Issuer and Audience Scope Verification
+
+Inspect token validation middleware boundaries across services.
+`
+	if err := os.WriteFile(filepath.Join(mechDir, "proxy-path-norm.md"), []byte(card1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mechDir, "token-trust-boundary.md"), []byte(card2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Plain unannotated doc mentioning nginx once should rank below structured mechanism card.
+	if err := os.WriteFile(filepath.Join(kbDir, "plain-note.md"), []byte("# Plain Note\nNginx default port is 80.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Frontmatter parser checks both inline list and dashed list forms.
+	fm, body := parseKBFrontmatter(card1)
+	if !fm.IsStructured() || fm.ID != "proxy-path-norm" || fm.Priority != 2 {
+		t.Fatalf("unexpected parsed frontmatter: %+v", fm)
+	}
+	if len(fm.Techs) != 3 || len(fm.Signals) != 2 || len(fm.Skills) != 1 || fm.Skills[0] != "api-recon" {
+		t.Fatalf("unexpected parsed lists: techs=%v signals=%v skills=%v", fm.Techs, fm.Signals, fm.Skills)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(body), "# Reverse Proxy") {
+		t.Fatalf("frontmatter body not stripped cleanly: %q", body)
+	}
+
+	// 2. kb_query supports tech + signal filtering without requiring free-text query.
+	t.Setenv("ARTEX_KB_DIR", kbDir)
+	tool := NewKBQueryTool(workDir)
+	res, err := tool.Call(context.Background(), json.RawMessage(`{"tech":"nginx,spring","signal":"403","limit":3}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("tech/signal kb_query failed: %v", err)
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "id=proxy-path-norm") || !strings.Contains(out, "skills=api-recon") {
+		t.Fatalf("expected structured mechanism metadata in kb_query output:\n%s", out)
+	}
+	if strings.Index(out, "proxy-path-norm.md") > strings.Index(out, "plain-note.md") && strings.Contains(out, "plain-note.md") {
+		t.Fatalf("expected structured mechanism card to outrank plain note:\n%s", out)
+	}
+
+	// 3. Deterministic worker push matches assets & intent without LLM calls.
+	assets := []*db.Asset{
+		{ID: 1, URL: "https://gw.corp.test/api/v1/admin", Technologies: []string{"Nginx", "Spring Boot"}},
+	}
+	pushed := MatchMechanismCards(assets, "核查反代路径前缀 403 访问边界", []string{kbDir}, 3)
+	if len(pushed) != 1 || pushed[0].ID != "proxy-path-norm" {
+		t.Fatalf("expected proxy-path-norm matched deterministically, got %+v", pushed)
+	}
+	rendered := RenderMechanismCardsBlock(pushed)
+	for _, want := range []string{"自动匹配的机理与差分核查卡", "proxy-path-norm", "api-recon", "proxy-path-norm.md"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered mechanism block missing %q:\n%s", want, rendered)
+		}
 	}
 }

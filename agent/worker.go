@@ -474,7 +474,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
-		"\n**本地知识检索（kb_query，两段式按需精读）**：摸清目标技术栈或遇到持续卡点时，优先调 `kb_query` 检索离线知识库（HackTricks / PayloadsAllTheThings / 自定义卡片；传 `*` 看目录与字典路径，传关键词取命中文件绝对路径+预览）；命中高相关文档后，务必用原生 `read(path, offset, limit)` 或 `grep` 精读关键章节（核心绕过与边界细节常在文档中后段）。" +
+		"\n**本地知识检索（kb_query，两段式按需精读）**：摸清目标技术栈或遇到持续卡点时，优先调 `kb_query(query, tech, signal, category)` 检索结构化机理与差分核查卡（支持按 `tech` 组件与 `signal` 特征精确匹配，传 `*` 看目录与字典路径）；命中高相关机理卡后，用原生 `read(path, offset, limit)` 精读底层解析原理、等价变形轴与排误判据，再结合当前目标现场编写验证脚本。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -712,6 +712,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if cards := MatchPitfallCards(targetAssets, intentSummaryText(intent), filepath.Join(w.workDir, "pitfall-cards"), 3); len(cards) > 0 {
 		sysBody += RenderPitfallCardsBlock(cards)
+	}
+	if mechCards := MatchMechanismCards(targetAssets, intentSummaryText(intent), resolveKBDirs(w.workDir), 3); len(mechCards) > 0 {
+		sysBody += RenderMechanismCardsBlock(mechCards)
 	}
 	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)
