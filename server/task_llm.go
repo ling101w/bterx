@@ -639,8 +639,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	wk.SetProxyProvider(s.m.ProxyAddr)
+	wk.SetProxy(s.m.EgressProxyAddr(), "")
+	wk.SetProxyProvider(s.m.EgressProxyAddr)
+	wk.SetRecordingProxy(s.m.RecordingProxyAddr(), s.m.ProxyCACert())
+	wk.SetRecordingProxyProvider(func() (string, string) {
+		return s.m.RecordingProxyAddr(), s.m.ProxyCACert()
+	})
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	wk.SetSubtaskProvider(s.subtaskFastProvider)     // delegate_subtask 默认走快模型，减轻旗舰上下文与费用
@@ -754,8 +758,12 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetMaxTokens(runtime.maxTokens)
 	worker.SetNoaEnabled(s.m.NoaCompactionEnabled)
 	worker.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	worker.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	worker.SetProxyProvider(s.m.ProxyAddr)
+	worker.SetProxy(s.m.EgressProxyAddr(), "")
+	worker.SetProxyProvider(s.m.EgressProxyAddr)
+	worker.SetRecordingProxy(s.m.RecordingProxyAddr(), s.m.ProxyCACert())
+	worker.SetRecordingProxyProvider(func() (string, string) {
+		return s.m.RecordingProxyAddr(), s.m.ProxyCACert()
+	})
 	worker.SetWebSearch(s.webSearchFor("worker"))
 	worker.SetConstraintInject(s.constraintInjectWorker)
 	worker.SetSubtaskProvider(s.subtaskFastProvider)

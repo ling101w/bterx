@@ -50,15 +50,56 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 		t.Fatalf("unexpected glm models.json (lvl=%q): %s", lvlZai, string(rawZai))
 	}
 
-	env := buildPiEnv([]string{"PATH=/usr/bin", "HTTP_PROXY=http://old:8080"}, "", "", "/tmp/ag", "http://127.0.0.1:9999", "tok123")
+	t.Setenv("ARTEX_FORCE_MITM_PROXY", "")
+	env := buildPiEnv(
+		[]string{"PATH=/usr/bin", "HTTP_PROXY=http://old:8080", "SSL_CERT_FILE=/stale/ca.pem"},
+		"",
+		"http://127.0.0.1:8788",
+		"/data/ca.pem",
+		"/tmp/run/.bin",
+		"https://api.deepseek.com/v1",
+		"/tmp/ag",
+		"http://127.0.0.1:9999",
+		"tok123",
+	)
 	joined := strings.Join(env, "\n")
-	if strings.Contains(joined, "http://old:8080") {
-		t.Fatalf("stale HTTP_PROXY should be stripped when proxyAddr is empty")
-	}
-	for _, want := range []string{"NO_PROXY=127.0.0.1,localhost,::1", "PI_CODING_AGENT_DIR=/tmp/ag", "BTERX_BRIDGE_URL=http://127.0.0.1:9999", "BTERX_BRIDGE_TOKEN=tok123"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("missing %q in env: %s", want, joined)
+	for _, forbidden := range []string{"http://old:8080", "HTTP_PROXY=", "HTTPS_PROXY=", "SSL_CERT_FILE=", "NODE_EXTRA_CA_CERTS="} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("pi env must not leak stale/MITM %q by default:\n%s", forbidden, joined)
 		}
+	}
+	for _, want := range []string{
+		"NO_PROXY=127.0.0.1,localhost,::1,api.deepseek.com",
+		"no_proxy=127.0.0.1,localhost,::1,api.deepseek.com",
+		"ARTEX_RECORD_PROXY=http://127.0.0.1:8788",
+		"ARTEX_RECORD_CA=/data/ca.pem",
+		"PATH=/tmp/run/.bin:/usr/bin",
+		"PI_CODING_AGENT_DIR=/tmp/ag",
+		"BTERX_BRIDGE_URL=http://127.0.0.1:9999",
+		"BTERX_BRIDGE_TOKEN=tok123",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in env:\n%s", want, joined)
+		}
+	}
+
+	// Even when a plain egress proxy is set, LLM host stays bypassed via NO_PROXY and MITM CA is not injected.
+	egEnv := strings.Join(buildPiEnv(
+		[]string{"PATH=/usr/bin"},
+		"http://127.0.0.1:19999",
+		"http://127.0.0.1:8788",
+		"/data/ca.pem",
+		"/tmp/run/.bin",
+		"https://llm.internal.example/v1",
+		"/tmp/ag",
+		"http://127.0.0.1:9999",
+		"tok123",
+	), "\n")
+	if !strings.Contains(egEnv, "HTTPS_PROXY=http://127.0.0.1:19999") || !strings.Contains(egEnv, "NO_PROXY=127.0.0.1,localhost,::1,llm.internal.example") {
+		t.Fatalf("expected plain egress + LLM NO_PROXY bypass:\n%s", egEnv)
+	}
+	if strings.Contains(egEnv, "SSL_CERT_FILE=") {
+		t.Fatalf("plain egress mode must not inject MITM CA into pi:\n%s", egEnv)
 	}
 }
 
@@ -234,7 +275,7 @@ for line in sys.stdin:
 	reason, _, err := w.executeWithPi(
 		context.Background(), "work#1", 42, nil, intent, tsx,
 		[]actool.CoreTool{mockTool}, nil, emitWrap,
-		runDir, "exp1-worker-i7", "", "sys prompt", "start task", 15*time.Second, settleWrapUpPrompt,
+		runDir, "exp1-worker-i7", "", "", "", "", "sys prompt", "start task", 15*time.Second, settleWrapUpPrompt,
 	)
 	if err != nil {
 		t.Fatalf("executeWithPi failed: %v", err)

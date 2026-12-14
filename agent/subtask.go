@@ -98,7 +98,7 @@ func subtaskTools(readOnly bool) []actool.CoreTool {
 	return defaultToolsExcept("MultiEdit", "Glob", "Grep")
 }
 
-func subtaskSystemPrompt(role, runDir, proxyAddr, constraintText string, readOnly bool) string {
+func subtaskSystemPrompt(role, runDir, egressAddr, recordAddr, constraintText string, readOnly bool) string {
 	var sb strings.Builder
 	sb.WriteString("你是渗透测试主 Worker 临时委派的 1 层短命副手（角色：")
 	sb.WriteString(role)
@@ -112,8 +112,11 @@ func subtaskSystemPrompt(role, runDir, proxyAddr, constraintText string, readOnl
 	} else {
 		sb.WriteString("3. 如需保存临时脚本或结果文件，一律写到工作目录 " + runDir + " 下，禁止写 /tmp。\n")
 	}
-	if proxyAddr != "" {
-		sb.WriteString("4. 目标 HTTP 流量已通过环境变量默认走记录代理 " + proxyAddr + "。\n")
+	if egressAddr != "" {
+		sb.WriteString("4. 目标流量默认经出口代理 " + egressAddr + " 转发（不经 MITM 干扰）。\n")
+	}
+	if recordAddr != "" {
+		sb.WriteString("5. 若需将某次验证请求录进流量库留证，请在命令前加 `bterx-capture `（或使用 `$ARTEX_RECORD_PROXY`）。\n")
 	}
 	if strings.TrimSpace(constraintText) != "" {
 		sb.WriteString(constraintText)
@@ -243,7 +246,7 @@ func (t *ToolSet) delegateSubtask() actool.CoreTool {
 		})
 }
 
-func (w *Worker) newSubtaskRunner(parentName string, intentID int64, runDir, proxyAddr, constraintText string, hooks harness.HookRunner, emit func(db.Activity)) SubtaskRunner {
+func (w *Worker) newSubtaskRunner(parentName string, intentID int64, runDir, egressAddr, recordAddr, recordCA, captureBinDir, constraintText string, hooks harness.HookRunner, emit func(db.Activity)) SubtaskRunner {
 	var used atomic.Int32
 	return func(ctx context.Context, req SubtaskRequest) (string, error) {
 		n := int(used.Add(1))
@@ -284,15 +287,19 @@ func (w *Worker) newSubtaskRunner(parentName string, intentID int64, runDir, pro
 			Detail:  req.Task,
 		})
 
+		wfProxy, wfCA := egressAddr, ""
+		if forceWorkerMITMProxy() && recordAddr != "" {
+			wfProxy, wfCA = recordAddr, recordCA
+		}
 		opts := agentcore.Options{
 			Provider:       prov,
-			SystemPrompt:   []string{subtaskSystemPrompt(role, runDir, proxyAddr, constraintText, req.ReadOnly)},
+			SystemPrompt:   []string{subtaskSystemPrompt(role, runDir, egressAddr, recordAddr, constraintText, req.ReadOnly)},
 			Tools:          subtaskTools(req.ReadOnly),
 			PermissionMode: permission.ModeBypass,
 			EnableWebFetch: true,
-			WebFetchProxy:  proxyAddr,
-			WebFetchCACert: w.proxyCACert,
-			BashEnv:        proxyEnv(proxyAddr, w.proxyCACert),
+			WebFetchProxy:  wfProxy,
+			WebFetchCACert: wfCA,
+			BashEnv:        workerBashEnv(egressAddr, recordAddr, recordCA, captureBinDir),
 			WorkingDir:     runDir,
 			MaxTurns:       subtaskMaxTurns,
 			MaxDuration:    timeout,

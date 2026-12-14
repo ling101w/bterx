@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -621,27 +622,75 @@ func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
 	return raw, thinkingLevel, err
 }
 
-func buildPiEnv(baseEnv []string, proxyAddr, caCert, agentDir, bridgeURL, bridgeToken string) []string {
+func piNoProxyList(llmBaseURL string) string {
+	hosts := []string{"127.0.0.1", "localhost", "::1"}
+	if raw := strings.TrimSpace(llmBaseURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			h := strings.TrimSpace(u.Hostname())
+			if h != "" && h != "127.0.0.1" && h != "localhost" && h != "::1" {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return strings.Join(hosts, ",")
+}
+
+// buildPiEnv builds the environment for the pi --mode rpc subprocess:
+//   - Strips stale proxy and MITM CA variables so pi's own LLM calls never get
+//     hijacked by the MITM recording proxy.
+//   - Adds the LLM provider host to NO_PROXY/no_proxy even when a plain global
+//     egress proxy is configured for target scans.
+//   - Exposes opt-in ARTEX_RECORD_PROXY / ARTEX_RECORD_CA and prepends
+//     captureBinDir (`bterx-capture`) to PATH for on-demand evidence capture.
+func buildPiEnv(baseEnv []string, egressAddr, recordAddr, recordCA, captureBinDir, llmBaseURL, agentDir, bridgeURL, bridgeToken string) []string {
 	drop := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "all_proxy": true,
 		"NO_PROXY": true, "no_proxy": true,
+		"NODE_USE_ENV_PROXY": true,
+		"SSL_CERT_FILE": true, "CURL_CA_BUNDLE": true, "REQUESTS_CA_BUNDLE": true,
+		"GIT_SSL_CAINFO": true, "NODE_EXTRA_CA_CERTS": true,
+		"ARTEX_RECORD_PROXY": true, "ARTEX_RECORD_CA": true,
 		"PI_CODING_AGENT_DIR": true, "PI_OFFLINE": true, "PI_TELEMETRY": true,
 		"BTERX_BRIDGE_URL": true, "BTERX_BRIDGE_TOKEN": true,
 	}
-	env := make([]string, 0, len(baseEnv)+16)
+	env := make([]string, 0, len(baseEnv)+20)
+	basePath := ""
 	for _, kv := range baseEnv {
-		if k, _, ok := strings.Cut(kv, "="); ok && drop[k] {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			env = append(env, kv)
+			continue
+		}
+		if drop[k] {
+			continue
+		}
+		if k == "PATH" {
+			basePath = v
 			continue
 		}
 		env = append(env, kv)
 	}
-	if penv := proxyEnv(proxyAddr, caCert); len(penv) > 0 {
-		env = append(env, penv...)
+	if captureBinDir != "" {
+		env = append(env, "PATH="+prependPathEnv(basePath, captureBinDir))
+	} else if basePath != "" {
+		env = append(env, "PATH="+basePath)
 	}
+	if forceWorkerMITMProxy() && recordAddr != "" {
+		env = append(env, proxyEnv(recordAddr, recordCA)...)
+	} else if egressAddr != "" {
+		env = append(env, proxyEnv(egressAddr, "")...)
+	}
+	if recordAddr != "" {
+		env = append(env, "ARTEX_RECORD_PROXY="+recordAddr)
+		if recordCA != "" {
+			env = append(env, "ARTEX_RECORD_CA="+recordCA)
+		}
+	}
+	noProxy := piNoProxyList(llmBaseURL)
 	env = append(env,
-		"NO_PROXY=127.0.0.1,localhost,::1",
-		"no_proxy=127.0.0.1,localhost,::1",
+		"NO_PROXY="+noProxy,
+		"no_proxy="+noProxy,
 		"PI_CODING_AGENT_DIR="+agentDir,
 		"PI_OFFLINE=1",
 		"PI_TELEMETRY=0",
@@ -744,7 +793,10 @@ func (w *Worker) executeWithPi(
 	emitWrap func(db.Activity),
 	runDir string,
 	sessionID string,
-	proxyAddr string,
+	egressAddr string,
+	recordAddr string,
+	recordCA string,
+	captureBinDir string,
 	sysBody string,
 	input string,
 	maxDur time.Duration,
@@ -825,7 +877,7 @@ func (w *Worker) executeWithPi(
 
 	cmd := exec.Command(piBin, args...)
 	cmd.Dir = runDir
-	cmd.Env = buildPiEnv(os.Environ(), proxyAddr, w.proxyCACert, agentDir, bridge.url, bridge.token)
+	cmd.Env = buildPiEnv(os.Environ(), egressAddr, recordAddr, recordCA, captureBinDir, cfg.BaseURL, agentDir, bridge.url, bridge.token)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdinPipe, err := cmd.StdinPipe()

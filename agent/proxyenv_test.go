@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -47,5 +50,75 @@ func TestProxyEnvInjectsCAWhenRecording(t *testing.T) {
 		if !has(want) {
 			t.Errorf("proxyEnv with CA missing %s: %v", want, env)
 		}
+	}
+}
+
+func TestWorkerBashEnvOptInRecordingAndCaptureWrapper(t *testing.T) {
+	t.Setenv("ARTEX_FORCE_MITM_PROXY", "")
+	runDir := t.TempDir()
+	binDir := installCaptureWrapper(runDir, "http://127.0.0.1:8788", "/data/ca.pem")
+	if binDir == "" {
+		t.Fatalf("expected non-empty capture bin dir")
+	}
+
+	// Default mode: no egress proxy, recording proxy enabled -> MUST NOT force HTTP_PROXY or CA globally.
+	env := workerBashEnv("", "http://127.0.0.1:8788", "/data/ca.pem", binDir)
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{"HTTP_PROXY=", "HTTPS_PROXY=", "SSL_CERT_FILE=", "CURL_CA_BUNDLE="} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("opt-in workerBashEnv must not inject global %s: %v", forbidden, env)
+		}
+	}
+	for _, want := range []string{"ARTEX_RECORD_PROXY=http://127.0.0.1:8788", "ARTEX_RECORD_CA=/data/ca.pem", "PATH=" + binDir} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("opt-in workerBashEnv missing %q: %v", want, env)
+		}
+	}
+
+	// Execute bterx-capture wrapper to verify per-command opt-in MITM env works.
+	wrapper := filepath.Join(binDir, "bterx-capture")
+	out, err := exec.Command(wrapper, "sh", "-c", "printf '%s|%s' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\"").CombinedOutput()
+	if err != nil {
+		t.Fatalf("bterx-capture failed: %v (%s)", err, string(out))
+	}
+	if string(out) != "http://127.0.0.1:8788|/data/ca.pem" {
+		t.Fatalf("unexpected bterx-capture env output: %q", string(out))
+	}
+
+	// Plain egress proxy + opt-in recording proxy: default commands use plain egress (no CA), recording stays opt-in.
+	egressEnv := workerBashEnv("socks5://10.0.0.1:1080", "http://127.0.0.1:8788", "/data/ca.pem", binDir)
+	egressJoined := strings.Join(egressEnv, "\n")
+	if !strings.Contains(egressJoined, "ALL_PROXY=socks5://10.0.0.1:1080") || !strings.Contains(egressJoined, "ARTEX_RECORD_PROXY=http://127.0.0.1:8788") {
+		t.Fatalf("expected plain egress + opt-in record vars: %v", egressEnv)
+	}
+	if strings.Contains(egressJoined, "SSL_CERT_FILE=") {
+		t.Fatalf("plain egress mode must not inject MITM CA globally: %v", egressEnv)
+	}
+
+	// Escape hatch: ARTEX_FORCE_MITM_PROXY=1 restores legacy forced MITM env.
+	t.Setenv("ARTEX_FORCE_MITM_PROXY", "1")
+	forced := strings.Join(workerBashEnv("", "http://127.0.0.1:8788", "/data/ca.pem", binDir), "\n")
+	if !strings.Contains(forced, "HTTPS_PROXY=http://127.0.0.1:8788") || !strings.Contains(forced, "SSL_CERT_FILE=/data/ca.pem") {
+		t.Fatalf("ARTEX_FORCE_MITM_PROXY=1 should inject MITM proxy + CA: %s", forced)
+	}
+
+	// Worker.resolveWorkerProxies keeps legacy SetProxy(mitm, ca) non-intrusive by default.
+	t.Setenv("ARTEX_FORCE_MITM_PROXY", "")
+	w := NewWorker(nil, "m", runDir, nil, 0, 0)
+	w.SetProxy("http://127.0.0.1:8788", "/data/ca.pem")
+	eg, rec, ca := w.resolveWorkerProxies()
+	if eg != "" || rec != "http://127.0.0.1:8788" || ca != "/data/ca.pem" {
+		t.Fatalf("legacy SetProxy should resolve to opt-in recording proxy: eg=%q rec=%q ca=%q", eg, rec, ca)
+	}
+	// Explicit separation preserves both.
+	w.SetProxy("http://127.0.0.1:19999", "")
+	w.SetRecordingProxy("http://127.0.0.1:8788", "/data/ca.pem")
+	eg, rec, ca = w.resolveWorkerProxies()
+	if eg != "http://127.0.0.1:19999" || rec != "http://127.0.0.1:8788" || ca != "/data/ca.pem" {
+		t.Fatalf("explicit separation failed: eg=%q rec=%q ca=%q", eg, rec, ca)
+	}
+	// Verify wrapper exists with executable bits.
+	if st, err := os.Stat(wrapper); err != nil || st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable bterx-capture wrapper, err=%v mode=%v", err, st)
 	}
 }

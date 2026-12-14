@@ -48,8 +48,11 @@ type Worker struct {
 	workDir         string
 	proxyAddr       string
 	proxyAddrFn     func() string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
+	proxyCACert     string                        // legacy CA cert path when SetProxy supplies a MITM proxy directly
+	recordProxyAddr string                        // opt-in MITM recording proxy for targeted PoC/evidence capture
+	recordProxyCA   string                        // CA cert path for recordProxyAddr
+	recordProxyFn   func() (addr, caCert string)  // dynamic resolver for recording proxy
+	webSearch       WebSearchOpts                 // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
 	window          int               // context window in tokens (for compaction)
 	windowFn        func() int        // optional dynamic task-chain minimum
@@ -255,12 +258,126 @@ func (w *Worker) compactionWindow() int {
 	return w.window
 }
 
-// SetProxy configures the recording proxy address that workers route target
-// traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
-// that MITM proxy. Empty addr disables the hint.
+// SetProxy configures the default egress proxy address for worker target traffic
+// (plain forwarding proxy with empty caCert, or legacy MITM when caCert is set).
 func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
 
 func (w *Worker) SetProxyProvider(fn func() string) { w.proxyAddrFn = fn }
+
+// SetRecordingProxy configures the opt-in MITM recording proxy used ONLY when
+// the worker explicitly captures evidence (via bterx-capture / ARTEX_RECORD_PROXY)
+// rather than forcing every background scan/command through MITM interception.
+func (w *Worker) SetRecordingProxy(addr, caCert string) {
+	w.recordProxyAddr, w.recordProxyCA = addr, caCert
+}
+
+// SetRecordingProxyProvider wires a dynamic resolver for the opt-in MITM
+// recording proxy and its CA cert path (re-read per intent run so UI toggles
+// take effect immediately).
+func (w *Worker) SetRecordingProxyProvider(fn func() (addr, caCert string)) {
+	w.recordProxyFn = fn
+}
+
+// forceWorkerMITMProxy returns true when operators explicitly opt back into
+// routing all worker commands through the MITM recording proxy.
+func forceWorkerMITMProxy() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_FORCE_MITM_PROXY")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func (w *Worker) resolveWorkerProxies() (egressAddr, recordAddr, recordCA string) {
+	egressAddr = w.proxyAddr
+	if w.proxyAddrFn != nil {
+		egressAddr = w.proxyAddrFn()
+	}
+	recordAddr, recordCA = w.recordProxyAddr, w.recordProxyCA
+	if w.recordProxyFn != nil {
+		recordAddr, recordCA = w.recordProxyFn()
+	}
+	// Legacy compatibility: callers that only called SetProxy(mitmAddr, caCert)
+	// still get opt-in recording proxy by default (instead of forced MITM) unless
+	// ARTEX_FORCE_MITM_PROXY=1 is explicitly set.
+	if recordAddr == "" && w.proxyCACert != "" && egressAddr != "" {
+		recordAddr = egressAddr
+		recordCA = w.proxyCACert
+		egressAddr = ""
+	}
+	return egressAddr, recordAddr, recordCA
+}
+
+// installCaptureWrapper writes a per-intent `bterx-capture` executable helper
+// into <runDir>/.bin so the worker can opt into MITM traffic recording on a
+// per-command basis (e.g. `bterx-capture curl -i https://...` or
+// `bterx-capture python3 poc.py`) without interfering with routine scans or
+// protocol-sensitive probes.
+func installCaptureWrapper(runDir, recordAddr, recordCA string) string {
+	if strings.TrimSpace(runDir) == "" || strings.TrimSpace(recordAddr) == "" {
+		return ""
+	}
+	binDir := filepath.Join(runDir, ".bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("#!/usr/bin/env sh\nset -eu\n")
+	sb.WriteString("if [ \"$#\" -eq 0 ]; then\n  echo \"usage: bterx-capture <command> [args...]\" >&2\n  exit 2\nfi\n")
+	sb.WriteString("_proxy=\"${ARTEX_RECORD_PROXY:-" + strings.ReplaceAll(recordAddr, `"`, `\"`) + "}\"\n")
+	sb.WriteString("export HTTP_PROXY=\"$_proxy\" HTTPS_PROXY=\"$_proxy\" http_proxy=\"$_proxy\" https_proxy=\"$_proxy\" ALL_PROXY=\"$_proxy\" all_proxy=\"$_proxy\" NODE_USE_ENV_PROXY=1\n")
+	if strings.TrimSpace(recordCA) != "" {
+		sb.WriteString("_ca=\"${ARTEX_RECORD_CA:-" + strings.ReplaceAll(recordCA, `"`, `\"`) + "}\"\n")
+		sb.WriteString("if [ -n \"$_ca\" ]; then\n  export SSL_CERT_FILE=\"$_ca\" CURL_CA_BUNDLE=\"$_ca\" REQUESTS_CA_BUNDLE=\"$_ca\" GIT_SSL_CAINFO=\"$_ca\" NODE_EXTRA_CA_CERTS=\"$_ca\"\nfi\n")
+	}
+	sb.WriteString("exec \"$@\"\n")
+	wrapperPath := filepath.Join(binDir, "bterx-capture")
+	if err := os.WriteFile(wrapperPath, []byte(sb.String()), 0o755); err != nil {
+		return ""
+	}
+	return binDir
+}
+
+func prependPathEnv(basePath, dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return basePath
+	}
+	if strings.TrimSpace(basePath) == "" {
+		return dir
+	}
+	for _, p := range filepath.SplitList(basePath) {
+		if p == dir {
+			return basePath
+		}
+	}
+	return dir + string(os.PathListSeparator) + basePath
+}
+
+// workerBashEnv builds the subprocess environment for Worker Bash commands:
+//   - Routine probes run direct or via the plain egress proxy (NO MITM CA/intercept).
+//   - When traffic recording is enabled, opt-in vars ARTEX_RECORD_PROXY /
+//     ARTEX_RECORD_CA and PATH-mounted `bterx-capture` are provided so the worker
+//     can capture targeted PoC/evidence traffic on demand.
+//   - Setting ARTEX_FORCE_MITM_PROXY=1 restores the legacy global-MITM behavior.
+func workerBashEnv(egressAddr, recordAddr, recordCA, captureBinDir string) []string {
+	var env []string
+	if forceWorkerMITMProxy() && recordAddr != "" {
+		env = append(env, proxyEnv(recordAddr, recordCA)...)
+	} else if egressAddr != "" {
+		env = append(env, proxyEnv(egressAddr, "")...)
+	}
+	if recordAddr != "" {
+		env = append(env, "ARTEX_RECORD_PROXY="+recordAddr)
+		if recordCA != "" {
+			env = append(env, "ARTEX_RECORD_CA="+recordCA)
+		}
+		if captureBinDir != "" {
+			env = append(env, "PATH="+prependPathEnv(os.Getenv("PATH"), captureBinDir))
+		}
+	}
+	if len(env) == 0 {
+		return nil
+	}
+	return env
+}
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
@@ -329,7 +446,10 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**流量工具**：\n- traffic_search / traffic_get / traffic_blob：回看响应、找已访问过的资源，**先查流量、不要重复 curl 同一 URL**。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，需要更多显式调大 limit；可用 body_contains 在请求/响应正文里做全文搜索(至少 3 字符，支持子串和中文，如找密码/密钥/报错/内网地址)；要看某条原文用 traffic_get(id)，其中超大正文显示为 @blob sha256:<hash>，用 traffic_blob(hash) 分段取全文。"
+	return "\n\n**按需流量留证与查询工具（默认直连，不干扰探测）**：\n" +
+		"- **默认直连 / 不全局 MITM**：常规扫描、字典爆破、协议/TLS 探测直接运行，**不经过 MITM 代理**，避免代理锁竞争、自签 CA 报错或 HTTP 改写干扰。\n" +
+		"- **按需留证（`bterx-capture`）**：当你复现确认漏洞、或需要把关键基线/利用请求落盘供 `bind_finding_traffic` 绑定证据时，在命令前加 `bterx-capture `（如 `bterx-capture curl -i https://...` 或 `bterx-capture python3 poc.py`，也可用环境变量 `$ARTEX_RECORD_PROXY` / `$ARTEX_RECORD_CA`），仅将这一次请求路由经录制代理抓包。\n" +
+		"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 }
 
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every
@@ -522,15 +642,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	sessionID := WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)
-	proxyAddr := w.proxyAddr
-	if w.proxyAddrFn != nil {
-		proxyAddr = w.proxyAddrFn()
-	}
+	egressAddr, recordAddr, recordCA := w.resolveWorkerProxies()
+	captureBinDir := installCaptureWrapper(runDir, recordAddr, recordCA)
 	constraintText := ""
 	if w.wantConstraints() {
 		constraintText = constraintBlock(ts)
 	}
-	tsx.SetSubtaskRunner(w.newSubtaskRunner(name, intent.ID, runDir, proxyAddr, constraintText, hooks, emit))
+	tsx.SetSubtaskRunner(w.newSubtaskRunner(name, intent.ID, runDir, egressAddr, recordAddr, recordCA, captureBinDir, constraintText, hooks, emit))
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -551,7 +669,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(proxyAddr, w.proxyCACert, w.workDir, runDir)
+	displayProxy := egressAddr
+	if displayProxy == "" && forceWorkerMITMProxy() {
+		displayProxy = recordAddr
+	}
+	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir)
 	if constraintText != "" {
 		sysBody += constraintText // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -606,11 +728,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
+		// WebFetch 默认走直连或纯出口代理（不经 MITM 干扰）；仅显式开启 ARTEX_FORCE_MITM_PROXY=1 时走录制代理。
 		EnableWebFetch: true,
-		WebFetchProxy:  proxyAddr,
-		WebFetchCACert: w.proxyCACert,
+		WebFetchProxy: func() string {
+			if forceWorkerMITMProxy() && recordAddr != "" {
+				return recordAddr
+			}
+			return egressAddr
+		}(),
+		WebFetchCACert: func() string {
+			if forceWorkerMITMProxy() && recordAddr != "" {
+				return recordCA
+			}
+			return ""
+		}(),
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    w.webSearch.Enabled && w.webSearch.Backend != "deepseek",
@@ -618,8 +749,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		BraveSearchAPIKey:  w.webSearch.BraveKey,
 		TavilySearchAPIKey: w.webSearch.TavilyKey,
 		WebSearchProxy:     w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(proxyAddr, w.proxyCACert),
+		// Bash 子命令默认不强塞 MITM 代理；按需通过 bterx-capture / ARTEX_RECORD_PROXY 留证。
+		BashEnv:    workerBashEnv(egressAddr, recordAddr, recordCA, captureBinDir),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
@@ -669,7 +800,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				Detail:  WorkpadDigest(workpad),
 			})
 		}
-		return w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, proxyAddr, sysBody, piInput, maxDur, settleWrapUpPrompt)
+		return w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。

@@ -1022,6 +1022,30 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// EgressProxyAddr returns ONLY the plain forwarding egress proxy address
+// (global proxy / proxy pool via forwardProxy, or "" for direct). It NEVER
+// returns the MITM recording proxy, so high-volume scans and protocol-sensitive
+// worker commands run without MITM latency, CA friction, or HTTP rewriting.
+func (m *Manager) EgressProxyAddr() string {
+	m.mu.RLock()
+	global := m.globalProxy
+	m.mu.RUnlock()
+	if (global != "" || m.proxyPoolConfigured.Load()) && m.forwardProxy != nil {
+		return m.forwardProxy.Addr()
+	}
+	return maskSecrets(global)
+}
+
+// RecordingProxyAddr returns the local MITM recording proxy address when traffic
+// capture is enabled, or "" when disabled. Workers use this opt-in (via
+// bterx-capture / ARTEX_RECORD_PROXY) for targeted PoC & evidence capture.
+func (m *Manager) RecordingProxyAddr() string {
+	if m.traffic == nil || !m.TrafficEnabled() {
+		return ""
+	}
+	return m.traffic.ProxyAddr()
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -1031,16 +1055,10 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
-		return m.traffic.ProxyAddr()
+	if rec := m.RecordingProxyAddr(); rec != "" {
+		return rec
 	}
-	m.mu.RLock()
-	global := m.globalProxy
-	m.mu.RUnlock()
-	if (global != "" || m.proxyPoolConfigured.Load()) && m.forwardProxy != nil {
-		return m.forwardProxy.Addr()
-	}
-	return maskSecrets(global)
+	return m.EgressProxyAddr()
 }
 
 // ProxyCACert returns the CA cert path agents must trust to verify HTTPS through
