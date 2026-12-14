@@ -11,7 +11,9 @@ import (
 // Reading another task's graph does not confer authority to close a local goal.
 // A shared note may originate from a hint, even when it is stored as confirmed.
 const eligibleEvidenceSQL = `e.kind IN ('fact','finding')
-	AND e.state='confirmed' AND COALESCE(e.payload->>'asset_note','') <> 'true'`
+	AND e.state='confirmed'
+	AND COALESCE(e.payload->>'asset_note','') <> 'true'
+	AND COALESCE(e.payload->>'asset_triage','') <> 'true'`
 
 // g is the goal being checked. Test the current evidence, not just the edge:
 // a fact can be retracted after the original proof was recorded.

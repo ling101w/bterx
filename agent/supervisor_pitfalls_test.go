@@ -145,7 +145,10 @@ func TestBuildLayeredChainViewAndTombstones(t *testing.T) {
 	untested := []chainAssetMeta{
 		{ID: 30, Label: "https://sso.corp.test/login", Technologies: []string{"Keycloak"}},
 	}
-	chain := buildLayeredChainView(intents, facts, findings, edges, anchors, tm, assetMeta, untested)
+	chain, inbox := buildLayeredChainView(intents, facts, findings, edges, anchors, tm, assetMeta, untested, nil)
+	if len(inbox) != 1 || inbox[0].AssetID != 30 {
+		t.Fatalf("expected unscored asset 30 in unscored_inbox, got %+v", inbox)
+	}
 	if len(chain) != 3 {
 		t.Fatalf("expected 3 branches (2 active + 1 untested dangling), got %d: %+v", len(chain), chain)
 	}
@@ -187,7 +190,10 @@ func TestChainViewReservesQuotaForDanglingLeads(t *testing.T) {
 		anchors[i] = []int64{100 + i}
 	}
 	untested := []chainAssetMeta{{ID: 999, Label: "https://new-admin.corp.test"}}
-	chain := buildLayeredChainView(intents, nil, nil, nil, anchors, nil, nil, untested)
+	chain, inbox := buildLayeredChainView(intents, nil, nil, nil, anchors, nil, nil, untested, nil)
+	if len(inbox) != 1 || inbox[0].AssetID != 999 {
+		t.Fatalf("expected unscored asset #999 in unscored_inbox, got %+v", inbox)
+	}
 	if len(chain) != 12 {
 		t.Fatalf("expected cap 12, got %d", len(chain))
 	}

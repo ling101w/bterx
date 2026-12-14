@@ -254,32 +254,39 @@ func TestEscalationLadderStageAndWatchdogWake(t *testing.T) {
 		t.Fatalf("with finding stage = %q, want empty", got)
 	}
 
-	// Verify watchdogTick wakes Planner strictly once per stage transition on unpinned intents.
+	// Verify watchdogTick rings the zero-policy progress_checkin alarm once per checkInInterval
+	// and suppresses duplicate alarms within the same interval.
 	e := NewEngine(nil)
 	task := &Task{ID: "120", notify: make(chan struct{}, 4)}
 	now := time.Now()
 	tm := &intentTelemetry{
-		taskID:    task.ID,
-		intentID:  501,
-		worker:    "work#1",
-		startedAt: now.Add(-16 * time.Minute),
-		lastActAt: now.Add(-10 * time.Second),
+		taskID:          task.ID,
+		intentID:        501,
+		worker:          "work#1",
+		startedAt:       now.Add(-16 * time.Minute),
+		lastActAt:       now.Add(-10 * time.Second),
+		lastProgressAt:  now.Add(-16 * time.Minute),
+		checkInInterval: 15 * time.Minute,
 	}
 	e.telemetry.Store(int64(501), tm)
 	e.watchdogTick(task, now)
 	evs := task.drainTriggers()
-	if len(evs) != 1 || evs[0].Kind != "escalation_ladder" || !strings.Contains(evs[0].Detail, EscalationStage2Orthogonal) {
-		t.Fatalf("expected stage2 escalation trigger at 16m, got %+v", evs)
+	if len(evs) != 1 || evs[0].Kind != "progress_checkin" || !strings.Contains(evs[0].Detail, "第 1 次复查闹钟") {
+		t.Fatalf("expected 1st progress_checkin trigger at 16m, got %+v", evs)
 	}
-	// Repeat tick at 17m -> suppressed.
+	// Repeat tick at +1m -> suppressed within interval.
 	e.watchdogTick(task, now.Add(time.Minute))
 	if evs := task.drainTriggers(); len(evs) != 0 {
-		t.Fatalf("expected duplicate stage2 trigger suppressed, got %+v", evs)
+		t.Fatalf("expected duplicate progress_checkin trigger suppressed, got %+v", evs)
 	}
-	// Advance to 21m -> fires stage3 flagship escalation once.
-	e.watchdogTick(task, now.Add(5*time.Minute))
-	evs3 := task.drainTriggers()
-	if len(evs3) != 1 || evs3[0].Kind != "escalation_ladder" || !strings.Contains(evs3[0].Detail, EscalationStage3Flagship) {
-		t.Fatalf("expected stage3 flagship escalation trigger at 21m, got %+v", evs3)
+	// Advance +15m with worker still calling tools (not silent-idle) but still no new progress -> fires 2nd check-in alarm.
+	now2 := now.Add(15 * time.Minute)
+	tm.mu.Lock()
+	tm.lastActAt = now2.Add(-5 * time.Second)
+	tm.mu.Unlock()
+	e.watchdogTick(task, now2)
+	evs2 := task.drainTriggers()
+	if len(evs2) != 1 || evs2[0].Kind != "progress_checkin" || !strings.Contains(evs2[0].Detail, "第 2 次复查闹钟") {
+		t.Fatalf("expected 2nd progress_checkin trigger at +15m, got %+v", evs2)
 	}
 }

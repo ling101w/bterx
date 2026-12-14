@@ -40,7 +40,8 @@ func TestWatchdogAuditsWithoutSteeringBeforeHardStop(t *testing.T) {
 		t.Fatal("duplicate warning")
 	}
 
-	// Stage 2: still looping >=10 after post-warning grace -> hard recycle with AbortWatchdogRecycle.
+	// Stage 2: still looping >=10 after post-warning grace -> hard stop with AbortWatchdogLoopStop
+	// (logical loops hand straight to Planner as exhausted instead of replaying the same loop).
 	tm.mu.Lock()
 	tm.repeatedToolCalls = watchdogHardLoopThreshold
 	tm.mu.Unlock()
@@ -49,8 +50,8 @@ func TestWatchdogAuditsWithoutSteeringBeforeHardStop(t *testing.T) {
 	if warned != 0 || recycled != 1 {
 		t.Fatalf("stage2: warned=%d recycled=%d, want 0,1", warned, recycled)
 	}
-	if !errors.Is(context.Cause(ctx), agent.AbortWatchdogRecycle) {
-		t.Fatalf("cancel cause = %v, want AbortWatchdogRecycle", context.Cause(ctx))
+	if !errors.Is(context.Cause(ctx), agent.AbortWatchdogLoopStop) {
+		t.Fatalf("cancel cause = %v, want AbortWatchdogLoopStop", context.Cause(ctx))
 	}
 }
 

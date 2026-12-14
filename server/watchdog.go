@@ -24,7 +24,7 @@ const (
 	watchdogHardLoopThreshold       = 10
 	watchdogHardErrorThreshold      = 10
 	watchdogPostWarningGrace        = 90 * time.Second
-	watchdogMaxRestartsPerIntent    = 2
+	watchdogMaxRestartsPerIntent    = 1 // 1 auto-requeue for pure silent/infra hang; logical loops hand straight to Planner
 	watchdogQuotaReopenCooldown     = 60 * time.Second
 	workerMaxLeaseRenewals          = 3
 	workerMinRemainingForLeaseRenew = 90 * time.Second
@@ -55,14 +55,25 @@ func (e *Engine) watchdogTickDuration() time.Duration {
 }
 
 func (e *Engine) bumpWatchdogRestart(intentID int64) int {
+	return e.bumpWatchdogRestartWithPrior(intentID, 0)
+}
+
+func (e *Engine) bumpWatchdogRestartWithPrior(intentID int64, prior int) int {
+	if prior < 0 {
+		prior = 0
+	}
 	for {
-		cur, loaded := e.watchdogRestarts.LoadOrStore(intentID, 1)
+		cur, loaded := e.watchdogRestarts.LoadOrStore(intentID, prior+1)
 		if !loaded {
-			return 1
+			return prior + 1
 		}
 		n := cur.(int)
-		if e.watchdogRestarts.CompareAndSwap(intentID, n, n+1) {
-			return n + 1
+		base := n
+		if prior > base {
+			base = prior
+		}
+		if e.watchdogRestarts.CompareAndSwap(intentID, n, base+1) {
+			return base + 1
 		}
 	}
 }
@@ -75,14 +86,25 @@ func (e *Engine) leaseRenewalCount(intentID int64) int {
 }
 
 func (e *Engine) bumpLeaseRenewal(intentID int64) int {
+	return e.bumpLeaseRenewalWithPrior(intentID, 0)
+}
+
+func (e *Engine) bumpLeaseRenewalWithPrior(intentID int64, prior int) int {
+	if prior < 0 {
+		prior = 0
+	}
 	for {
-		cur, loaded := e.leaseRenewals.LoadOrStore(intentID, 1)
+		cur, loaded := e.leaseRenewals.LoadOrStore(intentID, prior+1)
 		if !loaded {
-			return 1
+			return prior + 1
 		}
 		n := cur.(int)
-		if e.leaseRenewals.CompareAndSwap(intentID, n, n+1) {
-			return n + 1
+		base := n
+		if prior > base {
+			base = prior
+		}
+		if e.leaseRenewals.CompareAndSwap(intentID, n, base+1) {
+			return base + 1
 		}
 	}
 }
@@ -116,15 +138,22 @@ func shouldRenewWorkerLease(
 	return true
 }
 
-func (e *Engine) recycleWork(intentID int64) bool {
+func (e *Engine) recycleWorkWithCause(intentID int64, cause error) bool {
 	e.workMu.Lock()
 	run := e.work[intentID]
 	e.workMu.Unlock()
 	if run == nil {
 		return false
 	}
-	run.cancel(agent.AbortWatchdogRecycle)
+	if cause == nil {
+		cause = agent.AbortWatchdogRecycle
+	}
+	run.cancel(cause)
 	return true
+}
+
+func (e *Engine) recycleWork(intentID int64) bool {
+	return e.recycleWorkWithCause(intentID, agent.AbortWatchdogRecycle)
 }
 
 func (e *Engine) watchdogLoop(ctx context.Context, t *Task) {
@@ -162,22 +191,40 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (warned, recycled, reopene
 		tm.mu.Lock()
 		idleDur := now.Sub(tm.lastActAt)
 		runDur := now.Sub(tm.startedAt)
+		progressBase := tm.lastProgressAt
+		if progressBase.IsZero() {
+			progressBase = tm.startedAt
+		}
+		sinceProg := now.Sub(progressBase)
+		checkInInterval := tm.checkInInterval
+		if checkInInterval <= 0 {
+			checkInInterval = effectiveCheckInInterval(0, tm.pinnedProfileID)
+		}
+		lastCheckIn := tm.lastCheckInAt
+		toolCallsSinceProg := tm.toolCallsSinceProgress
 		consecErrs := tm.consecutiveErrors
 		repeats := tm.repeatedToolCalls
 		factsWritten := tm.factsWritten
 		findingsWritten := tm.findingsWritten
 		pinnedProfileID := tm.pinnedProfileID
-		prevEscalated := tm.escalatedStage
 		warnedAt := tm.watchdogWarnedAt
 		intentID := tm.intentID
 		tm.mu.Unlock()
 
-		// Stage 2: Hard recycle on deep silence (>=10m) or unbreakable loop/errors after warning.
+		// Stage 2: Hard stop split:
+		// - Deep silence (>=10m) -> AbortWatchdogRecycle (bounded infra auto-requeue).
+		// - Unbreakable loop/errors after grace -> AbortWatchdogLoopStop (hand straight to Planner as exhausted, no silent same-model replay).
 		hardIdle := idleDur >= watchdogHardIdleThreshold
 		hardLoop := !warnedAt.IsZero() && now.Sub(warnedAt) >= watchdogPostWarningGrace &&
 			(repeats >= watchdogHardLoopThreshold || consecErrs >= watchdogHardErrorThreshold)
-		if hardIdle || hardLoop {
-			if e.recycleWork(intentID) {
+		if hardLoop {
+			if e.recycleWorkWithCause(intentID, agent.AbortWatchdogLoopStop) {
+				recycled++
+			}
+			return true
+		}
+		if hardIdle {
+			if e.recycleWorkWithCause(intentID, agent.AbortWatchdogRecycle) {
 				recycled++
 			}
 			return true
@@ -212,20 +259,36 @@ func (e *Engine) watchdogTick(t *Task, now time.Time) (warned, recycled, reopene
 			}
 		}
 
-		// Stage 3 (Escalation Ladder): proactively wake Planner once at 15m and
-		// 20m when a default-tier (unpinned) worker still has zero findings.
-		stage := escalationStageFor(runDur, factsWritten, findingsWritten, pinnedProfileID)
-		shouldWakeEscalation := pinnedProfileID == 0 &&
-			(stage == EscalationStage2Orthogonal || stage == EscalationStage3Flagship) &&
-			stage != prevEscalated
-		if shouldWakeEscalation {
+		// Stage 3 (Zero-Policy Progress Check-In Alarm): wake Planner purely as an
+		// alarm clock whenever any running intent (fast or pinned, regardless of
+		// prior finding count) goes checkInInterval without persisting new progress.
+		// Planner owns 100% of the keep/steer/pivot/upgrade/downgrade/park decision.
+		dueCheckIn := sinceProg >= checkInInterval &&
+			(lastCheckIn.IsZero() || now.Sub(lastCheckIn) >= checkInInterval)
+		if dueCheckIn {
 			tm.mu.Lock()
-			if tm.escalatedStage != stage {
-				tm.escalatedStage = stage
+			stillDue := now.Sub(func() time.Time {
+				if !tm.lastProgressAt.IsZero() {
+					return tm.lastProgressAt
+				}
+				return tm.startedAt
+			}()) >= checkInInterval && (tm.lastCheckInAt.IsZero() || now.Sub(tm.lastCheckInAt) >= checkInInterval)
+			if stillDue {
+				tm.lastCheckInAt = now
+				tm.checkInCount++
+				cnt := tm.checkInCount
 				tm.mu.Unlock()
-				detail := fmt.Sprintf("默认模型已运行 %d 分钟、已写事实 %d 条、确认漏洞 0 条", int(runDur.Minutes()), factsWritten)
-				log.Printf("[watchdog] task %s 意图 #%d 触发升级阶梯 %s (%s)", t.ID, intentID, stage, detail)
-				t.NotifyEscalation(intentID, stage, detail)
+				if t.Store != nil {
+					_ = t.Store.MergeIntentRuntimeMeta(intentID, map[string]any{"check_in_count": cnt})
+				}
+				tierTag := "默认快模型"
+				if pinnedProfileID > 0 {
+					tierTag = fmt.Sprintf("pinned#%d", pinnedProfileID)
+				}
+				detail := fmt.Sprintf("第 %d 次复查闹钟：%s 已运行 %d 分钟，距上次新进展已 %d 分钟（期间工具调用 %d 次、累计事实 %d 条、累计发现 %d 条）",
+					cnt, tierTag, int(runDur.Minutes()), int(sinceProg.Minutes()), toolCallsSinceProg, factsWritten, findingsWritten)
+				log.Printf("[watchdog] task %s 意图 #%d 触发无进展复查闹钟 (%s)", t.ID, intentID, detail)
+				t.NotifyProgressCheckIn(intentID, detail)
 			} else {
 				tm.mu.Unlock()
 			}

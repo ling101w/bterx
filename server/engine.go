@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -164,9 +166,65 @@ type Engine struct {
 	lastQuotaReopen  sync.Map // taskID -> time.Time, throttles llm_quota blocked-intent reopens
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
+	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
 	watchdogInterval time.Duration
 	sameFamilyRotate func(pinnedID int64) (int64, string)
 	deadlineExtender func(taskID string, addSeconds int) (int64, int, int, error)
+}
+
+type hostCooldownEntry struct {
+	until  time.Time
+	reason string
+}
+
+func hostCooldownKey(taskID, host string) string {
+	return taskID + "\x00" + normalizeHostString(host)
+}
+
+func (e *Engine) setHostWAFCooldown(taskID, host string, d time.Duration, reason string) {
+	h := normalizeHostString(host)
+	if h == "" || d <= 0 {
+		return
+	}
+	e.hostCooldowns.Store(hostCooldownKey(taskID, h), hostCooldownEntry{
+		until:  time.Now().Add(d),
+		reason: reason,
+	})
+}
+
+func (e *Engine) isHostInWAFCooldown(taskID, host string, now time.Time) (bool, string) {
+	h := normalizeHostString(host)
+	if h == "" {
+		return false, ""
+	}
+	v, ok := e.hostCooldowns.Load(hostCooldownKey(taskID, h))
+	if !ok {
+		return false, ""
+	}
+	entry := v.(hostCooldownEntry)
+	if now.Before(entry.until) {
+		return true, entry.reason
+	}
+	e.hostCooldowns.Delete(hostCooldownKey(taskID, h))
+	return false, ""
+}
+
+// shouldSkipPlannerRound implements the Go-layer Quiet Gate: when active work
+// is already running cleanly and no state-transition event or alarm fired,
+// skip waking Planner (0 LLM calls / 0 tokens).
+func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActiveIntent bool) bool {
+	if !hasActiveIntent || src == "watchdog_retry" {
+		return false
+	}
+	for _, ev := range triggers {
+		switch ev.Kind {
+		case "done", "finding", "probe_alert", "progress_checkin", "escalation_ladder",
+			"goal", "hint", "goal_deleted", "goal_edited", "cancelled",
+			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout":
+			return false
+		}
+	}
+	return len(triggers) == 0
 }
 
 func (e *Engine) SetProxyFailureHandler(fn func(string, error)) { e.proxyFailure = fn }
@@ -319,6 +377,13 @@ func (e *Engine) StopTask(taskID string) {
 		keyText, ok := key.(string)
 		if ok && strings.HasPrefix(keyText, taskID+"/") {
 			e.slotState.Delete(key)
+		}
+		return true
+	})
+	e.hostCooldowns.Range(func(key, _ any) bool {
+		keyText, ok := key.(string)
+		if ok && strings.HasPrefix(keyText, taskID+"\x00") {
+			e.hostCooldowns.Delete(key)
 		}
 		return true
 	})
@@ -1098,6 +1163,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 			return false // goalless 分支永不进入 planner.Plan
 		}
+		// Go-layer Quiet Gate: drain accumulated triggers after lifecycle guards;
+		// if active work is running cleanly and no hard state-transition event or
+		// alarm fired, skip this wake-up completely (0 LLM calls, 0 activity noise).
+		triggers := t.drainTriggers()
+		if hasActive, err := t.Store.HasActiveIntent(); err == nil && shouldSkipPlannerRound(src, triggers, hasActive) {
+			log.Printf("[planner] task %s quiet gate: active work healthy, skipping %s round", t.ID, src)
+			return false
+		}
 		if !e.beginTaskOperation(t.ID) {
 			return false
 		}
@@ -1122,9 +1195,6 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// UI can separate rounds in the transcript (kind='round').
 		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
-		// what fired this round (worker done / finding; may be several — debounce
-		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
@@ -1270,7 +1340,12 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
-	tm := e.beginIntentTelemetry(t.ID, intent.ID, name, intentPinnedProfileID(intent))
+	lane, hostLock, targetHost, checkInMin := intentSchedulingMeta(intent)
+	if targetHost == "" {
+		targetHost = e.resolveIntentHost(t, intent)
+	}
+	priorCheckIns := db.IntentRuntimeInt(intent, "check_in_count")
+	tm := e.beginIntentTelemetryWithMeta(t.ID, intent.ID, name, intentPinnedProfileID(intent), lane, hostLock, targetHost, checkInMin, priorCheckIns)
 	defer e.endIntentTelemetry(intent.ID)
 	defer func() {
 		if err := t.Store.SealIntentExperiences(intent.ID); err != nil {
@@ -1280,21 +1355,50 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
-	factFanoutNotified := false
+	notifiedFanoutHosts := map[string]bool{}
+	notifiedRevisits := map[string]bool{}
 	emit := func(r db.Activity) {
-		if alerts, detail := tm.observe(r); len(alerts) > 0 {
+		alerts, detail, wafTripped := tm.observeWithSignals(r)
+		if len(alerts) > 0 {
 			t.NotifyProbeAlert(intent.ID, alerts, detail)
 		}
-		// A successful insert_assets may be an upsert. Neither novelty nor an
-		// empty queue follows from the number of spare slots.
-		if !factFanoutNotified && r.Kind == "tool_result" && !r.IsError && r.Tool == "insert_assets" && t.Store != nil {
+		if wafTripped && targetHost != "" {
+			e.setHostWAFCooldown(t.ID, targetHost, wafDefaultCooldown, detail)
+			t.NotifyWAFCooldown(intent.ID, targetHost, wafDefaultCooldown, detail)
+		}
+		// Only wake Planner for fact_fanout when insert_assets introduces a host
+		// distinct from the running intent's targetHost and idle slots exist.
+		if r.Kind == "tool_result" && !r.IsError && r.Tool == "insert_assets" && t.Store != nil {
 			totalSlots := e.WorkerSlotCount(t.ID)
 			if totalSlots >= 2 {
 				running := len(e.RunningIntentTelemetryForPlanner(t.ID))
 				if openCount, err := t.Store.CountOpenIntents(); err == nil {
 					if idle := totalSlots - running - openCount; idle > 0 {
-						factFanoutNotified = true
-						t.NotifyFactFanout(intent.ID, idle)
+						newHost := e.distinctInsertedHost(t, r.Detail, r.Summary, targetHost, notifiedFanoutHosts)
+						if newHost != "" {
+							notifiedFanoutHosts[newHost] = true
+							t.NotifyFactFanout(intent.ID, idle)
+						}
+					}
+				}
+			}
+		}
+		// Match newly persisted facts against parked hypotheses' revisit_condition.
+		if r.Kind == "tool_result" && !r.IsError && (r.Tool == "record_fact" || r.Tool == "report_finding") && e.m != nil && strings.TrimSpace(e.m.dir) != "" {
+			taskDir := filepath.Join(e.m.dir, "tasks", t.ID)
+			if pb, err := agent.LoadPlaybook(taskDir); err == nil {
+				if hits := agent.MatchParkedRevisitConditions(pb, r.Summary+" "+r.Detail); len(hits) > 0 {
+					var notices []string
+					for _, h := range hits {
+						key := strings.ToLower(h.TargetID + "\x00" + h.Path)
+						if notifiedRevisits[key] {
+							continue
+						}
+						notifiedRevisits[key] = true
+						notices = append(notices, fmt.Sprintf("%s（路径：%s，条件：%s）", h.TargetID, h.Path, h.RevisitCondition))
+					}
+					if len(notices) > 0 {
+						t.NotifyRevisitTriggered("新事实命中挂起分支重开条件：" + strings.Join(notices, "；"))
 					}
 				}
 			}
@@ -1444,18 +1548,34 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.touch(t.ID)
 		return true
 	}
-	// recycled by zero-policy Watchdog (hung/looping worker): automatically return
-	// to frontier (open) up to watchdogMaxRestartsPerIntent times so a fresh worker
-	// resumes with a re-sent mission brief without waking Planner; escalate only
-	// after exhausting automatic restarts.
+	// Logical loop/error-streak hard stop from Watchdog: do NOT silently replay
+	// the exact same broken intent on the same model; mark exhausted with a clear
+	// stop reason and wake Planner immediately so it can inspect WORKPAD and pivot.
+	if errors.Is(workCause, agent.AbortWatchdogLoopStop) {
+		iid := intent.ID
+		reasonText := "Watchdog 检测到死循环或连续硬报错，已停止原地重试并移交规划者结合 WORKPAD 换正交角度/换模型"
+		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
+			log.Printf("[watchdog] task %s 意图 #%d 死循环收口 exhausted 失败: %v", t.ID, intent.ID, err)
+		}
+		_ = t.Store.SetIntentStopReason(intent.ID, reasonText)
+		log.Printf("[watchdog] task %s 意图 #%d %s", t.ID, intent.ID, reasonText)
+		e.emitActivity(t, db.Activity{NodeID: &iid, Worker: "watchdog", Kind: "text", IsError: true, Summary: "[Watchdog] " + reasonText, Detail: reasonText})
+		e.touch(t.ID)
+		t.NotifyDone(intent.ID)
+		return true
+	}
+	// Recycled by zero-policy Watchdog (silent/infra hang): allow at most
+	// watchdogMaxRestartsPerIntent durable automatic requeue, then escalate to
+	// Planner as blocked.
 	if errors.Is(workCause, agent.AbortWatchdogRecycle) {
-		n := e.bumpWatchdogRestart(intent.ID)
+		n := e.bumpWatchdogRestartWithPrior(intent.ID, db.IntentRuntimeInt(intent, "watchdog_restarts"))
+		_ = t.Store.MergeIntentRuntimeMeta(intent.ID, map[string]any{"watchdog_restarts": n})
 		iid := intent.ID
 		if n <= watchdogMaxRestartsPerIntent {
 			if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 				log.Printf("[watchdog] task %s 意图 #%d 自动重开回退失败: %v", t.ID, intent.ID, err)
 			} else {
-				msg := fmt.Sprintf("[Watchdog] 意图 #%d 疑似卡死/死循环，已自动退回队列等待新 Worker 重发任务书接续 (%d/%d)", intent.ID, n, watchdogMaxRestartsPerIntent)
+				msg := fmt.Sprintf("[Watchdog] 意图 #%d 静默挂死，已自动退回队列等待新 Worker 重发任务书接续 (%d/%d)", intent.ID, n, watchdogMaxRestartsPerIntent)
 				log.Printf("[watchdog] task %s %s", t.ID, msg)
 				e.emitActivity(t, db.Activity{NodeID: &iid, Worker: "watchdog", Kind: "text", Summary: msg, Detail: msg})
 			}
@@ -1465,7 +1585,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "blocked"); err != nil {
 			log.Printf("[watchdog] task %s 意图 #%d 超限标记 blocked 失败: %v", t.ID, intent.ID, err)
 		}
-		msg := fmt.Sprintf("[Watchdog] 意图 #%d 自动重启已达上限(%d次)仍异常，标记 blocked 移交规划者处理", intent.ID, watchdogMaxRestartsPerIntent)
+		msg := fmt.Sprintf("[Watchdog] 意图 #%d 静默自动重启已达上限(%d次)仍异常，标记 blocked 移交规划者处理", intent.ID, watchdogMaxRestartsPerIntent)
 		log.Printf("[watchdog] task %s %s", t.ID, msg)
 		e.emitActivity(t, db.Activity{NodeID: &iid, Worker: "watchdog", Kind: "text", IsError: true, Summary: msg, Detail: msg})
 		e.touch(t.ID)
@@ -1489,9 +1609,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// Progress-based lease renewal: when a worker hits its per-run wall-clock
 	// lease (ReasonTimeout) after persisting concrete graph progress (facts or
-	// findings), requeue the same intent. The next run selects its session mode.
-	if shouldRenewWorkerLease(reason, err, wrote, e.leaseRenewalCount(intent.ID), e.isSettling(t.ID), e.taskDeadline(t), time.Now()) {
-		n := e.bumpLeaseRenewal(intent.ID)
+	// findings), requeue the same intent silently (do NOT wake Planner with an
+	// empty-trigger fake heartbeat).
+	priorRenewals := db.IntentRuntimeInt(intent, "lease_renewals")
+	usedRenewals := e.leaseRenewalCount(intent.ID)
+	if priorRenewals > usedRenewals {
+		usedRenewals = priorRenewals
+	}
+	if shouldRenewWorkerLease(reason, err, wrote, usedRenewals, e.isSettling(t.ID), e.taskDeadline(t), time.Now()) {
+		n := e.bumpLeaseRenewalWithPrior(intent.ID, priorRenewals)
+		_ = t.Store.MergeIntentRuntimeMeta(intent.ID, map[string]any{"lease_renewals": n})
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", "open"); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 进账续租回退 open 失败: %v", name, t.ID, intent.ID, stateErr)
 		} else {
@@ -1500,7 +1627,6 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s %s", name, t.ID, msg)
 			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
 			e.touch(t.ID)
-			t.Notify()
 			return true
 		}
 	}
@@ -1650,9 +1776,118 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 	}
 }
 
+func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
+	locked := map[string]bool{}
+	e.telemetry.Range(func(_, v any) bool {
+		tm, ok := v.(*intentTelemetry)
+		if !ok || tm == nil || tm.taskID != taskID {
+			return true
+		}
+		tm.mu.Lock()
+		if tm.hostLock && tm.targetHost != "" {
+			locked[tm.targetHost] = true
+		}
+		tm.mu.Unlock()
+		return true
+	})
+	return locked
+}
+
+func (e *Engine) resolveIntentHost(t *Task, intent *db.Node) string {
+	if intent == nil {
+		return ""
+	}
+	_, _, host, _ := intentSchedulingMeta(intent)
+	if host != "" {
+		return host
+	}
+	if e.m == nil || e.m.assets == nil || t == nil {
+		return ""
+	}
+	var p struct {
+		AssetIDs []int64 `json:"asset_ids"`
+	}
+	if json.Unmarshal(intent.Payload, &p) != nil || len(p.AssetIDs) == 0 {
+		return ""
+	}
+	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+	if taskIDInt <= 0 {
+		return ""
+	}
+	assets, err := e.m.assets.GetByIDsInScope(taskIDInt, p.AssetIDs[:1])
+	if err != nil || len(assets) == 0 {
+		return ""
+	}
+	return normalizeHostFromAsset(assets[0])
+}
+
+func (e *Engine) distinctInsertedHost(t *Task, detail, summary, currentHost string, already map[string]bool) string {
+	raw := strings.TrimSpace(detail)
+	if raw == "" {
+		raw = strings.TrimSpace(summary)
+	}
+	if raw == "" {
+		return ""
+	}
+	var res struct {
+		Results []struct {
+			ID int64 `json:"id"`
+		} `json:"results"`
+	}
+	if json.Unmarshal([]byte(raw), &res) != nil || len(res.Results) == 0 {
+		return ""
+	}
+	if e.m == nil || e.m.assets == nil || t == nil {
+		return ""
+	}
+	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+	if taskIDInt <= 0 {
+		return ""
+	}
+	ids := make([]int64, 0, len(res.Results))
+	for _, r := range res.Results {
+		if r.ID > 0 {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	assets, err := e.m.assets.GetByIDsInScope(taskIDInt, ids)
+	if err != nil {
+		return ""
+	}
+	cur := normalizeHostString(currentHost)
+	for _, a := range assets {
+		h := normalizeHostFromAsset(a)
+		if h == "" || h == cur || already[h] {
+			continue
+		}
+		return h
+	}
+	return ""
+}
+
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	fr, _ := t.Store.Frontier(20)
+	if len(fr) == 0 {
+		return nil
+	}
+	now := time.Now()
+	lockedHosts := e.activeLockedHosts(t.ID)
 	for _, in := range fr {
+		_, hostLock, host, _ := intentSchedulingMeta(in)
+		if host == "" {
+			host = e.resolveIntentHost(t, in)
+		}
+		if host != "" {
+			if cooled, _ := e.isHostInWAFCooldown(t.ID, host, now); cooled {
+				continue
+			}
+			if hostLock && lockedHosts[host] {
+				continue
+			}
+		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
 			return in
 		}

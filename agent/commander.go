@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -21,22 +22,87 @@ type PlannerLLMProfile struct {
 	IsDefault bool   `json:"is_default,omitempty"`
 }
 
+const (
+	TriageAssetsToolName = "triage_assets"
+
+	AssetTierS      = "S"
+	AssetTierA      = "A"
+	AssetTierB      = "B"
+	AssetTierC      = "C"
+	AssetTierIgnore = "ignore"
+)
+
+// NormalizeAssetValueTier validates Planner's semantic SRC value tier.
+func NormalizeAssetValueTier(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	switch strings.ToUpper(s) {
+	case AssetTierS:
+		return AssetTierS, nil
+	case AssetTierA:
+		return AssetTierA, nil
+	case AssetTierB:
+		return AssetTierB, nil
+	case AssetTierC:
+		return AssetTierC, nil
+	case "IGNORE":
+		return AssetTierIgnore, nil
+	default:
+		return "", fmt.Errorf("asset_value_tier 必须是 S / A / B / C / ignore 之一，收到 %q", raw)
+	}
+}
+
+func assetTierRank(tier string) int {
+	switch tier {
+	case AssetTierS:
+		return 5
+	case AssetTierA:
+		return 4
+	case AssetTierB:
+		return 3
+	case AssetTierC:
+		return 2
+	case AssetTierIgnore:
+		return 0
+	default:
+		return 1
+	}
+}
+
+func isAssetTriagePayload(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var p struct {
+		AssetTriage bool `json:"asset_triage"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.AssetTriage
+}
+
 // IntentTelemetryInfo carries live zero-cost runtime health metrics for a
 // running worker intent into the Planner's graph overview.
 type IntentTelemetryInfo struct {
-	IntentID          int64    `json:"intent_id"`
-	Worker            string   `json:"worker"`
-	PinnedProfileID   int64    `json:"pinned_profile_id,omitempty"`
-	RunningSeconds    int64    `json:"running_seconds"`
-	IdleSeconds       int64    `json:"idle_seconds"`
-	ToolCalls         int      `json:"tool_calls"`
-	ToolErrors        int      `json:"tool_errors"`
-	ConsecutiveErrors int      `json:"consecutive_errors"`
-	RepeatedToolCalls int      `json:"repeated_tool_calls"`
-	FactsWritten      int      `json:"facts_written"`
-	FindingsWritten   int      `json:"findings_written"`
-	Alerts            []string `json:"alerts,omitempty"`
-	EscalationStage   string   `json:"escalation_stage,omitempty"`
+	IntentID                 int64    `json:"intent_id"`
+	Worker                   string   `json:"worker"`
+	Lane                     string   `json:"lane,omitempty"`
+	TargetHost               string   `json:"target_host,omitempty"`
+	PinnedProfileID          int64    `json:"pinned_profile_id,omitempty"`
+	RunningSeconds           int64    `json:"running_seconds"`
+	IdleSeconds              int64    `json:"idle_seconds"`
+	SinceLastProgressSeconds int64    `json:"since_last_progress_seconds"`
+	ToolCalls                int      `json:"tool_calls"`
+	ToolCallsSinceProgress   int      `json:"tool_calls_since_progress"`
+	ToolErrors               int      `json:"tool_errors"`
+	ConsecutiveErrors        int      `json:"consecutive_errors"`
+	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
+	FactsWritten             int      `json:"facts_written"`
+	FindingsWritten          int      `json:"findings_written"`
+	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`
+	CheckInCount             int      `json:"check_in_count,omitempty"`
+	Alerts                   []string `json:"alerts,omitempty"`
+	EscalationStage          string   `json:"escalation_stage,omitempty"`
 }
 
 func (t *ToolSet) retractFactTool() actool.CoreTool {
@@ -184,6 +250,77 @@ func (t *ToolSet) recordAssetNoteTool() actool.CoreTool {
 		})
 }
 
+func (t *ToolSet) triageAssetsTool() actool.CoreTool {
+	return t.writeExpTool(TriageAssetsToolName,
+		"由规划者结合业务语义给本任务内的资产做 SRC 价值评级（S 极高危核心/边缘后台/鉴权越权面、A 高价值业务、B 常规、C 低价值、ignore 静态/CDN 噪音剪枝）。评级持久保存在本任务内，控制 chain_view 排序并允许主动剪枝低价值资产（不再占视野也不阻拦早停）。",
+		obj(map[string]any{
+			"updates": map[string]any{
+				"type":     "array",
+				"minItems": 1,
+				"maxItems": 40,
+				"items": obj(map[string]any{
+					"asset_id": idp("必填：本任务可见范围内的资产 id"),
+					"tier":     map[string]any{"type": "string", "enum": []string{AssetTierS, AssetTierA, AssetTierB, AssetTierC, AssetTierIgnore}, "description": "语义价值档位：S | A | B | C | ignore"},
+					"reason":   str("一句话语义依据（如 核心订单越权接口 / 静态官网营销页）"),
+				}, "asset_id", "tier"),
+			},
+		}, "updates"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var req struct {
+				Updates []struct {
+					AssetID json.RawMessage `json:"asset_id"`
+					Tier    string          `json:"tier"`
+					Reason  string          `json:"reason"`
+				} `json:"updates"`
+			}
+			if err := json.Unmarshal(in, &req); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			if len(req.Updates) == 0 {
+				return actool.Errorf("updates 不能为空"), nil
+			}
+			aids := make([]int64, 0, len(req.Updates))
+			for _, u := range req.Updates {
+				if id := pid(u.AssetID); id > 0 {
+					aids = append(aids, id)
+				}
+			}
+			aids = dedupInt64(aids)
+			if len(aids) == 0 {
+				return actool.Errorf("updates 中缺少有效 asset_id"), nil
+			}
+			if t.as != nil && t.taskID > 0 {
+				visible, err := t.as.GetByIDsInScope(t.taskID, aids)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("资产范围校验失败: %v", err)), nil
+				}
+				if len(visible) != len(aids) {
+					return actool.Errorf("部分 asset_id 不属于本任务可见范围"), nil
+				}
+			}
+			updated := make([]map[string]any, 0, len(req.Updates))
+			for _, u := range req.Updates {
+				id := pid(u.AssetID)
+				if id <= 0 {
+					return actool.Errorf("每条更新必须提供正整数 asset_id"), nil
+				}
+				tier, err := NormalizeAssetValueTier(u.Tier)
+				if err != nil || tier == "" {
+					if err == nil {
+						err = fmt.Errorf("tier 不能为空")
+					}
+					return actool.Errorf(err.Error()), nil
+				}
+				reason := truncateRunes(strings.TrimSpace(u.Reason), 140)
+				if _, err := t.ts.UpsertAssetTriage(id, tier, reason, "planner"); err != nil {
+					return actool.Errorf(fmt.Sprintf("保存资产 #%d 评级失败: %v", id, err)), nil
+				}
+				updated = append(updated, map[string]any{"asset_id": id, "tier": tier, "reason": reason})
+			}
+			return jsonResult(map[string]any{"ok": true, "updated": updated})
+		})
+}
+
 func dedupInt64(ids []int64) []int64 {
 	seen := make(map[int64]bool, len(ids))
 	out := make([]int64, 0, len(ids))
@@ -201,19 +338,87 @@ func dedupInt64(ids []int64) []int64 {
 // queue round without dispatching any intent.
 func (t *ToolSet) unexploredBacklogHints() []string {
 	var hints []string
-	if t.as != nil && t.taskID > 0 && !t.coverageDisabled {
-		if untested, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, "", 3, 0); err == nil && total > 0 {
-			labels := make([]string, 0, len(untested))
-			for _, u := range untested {
-				if lbl := strings.TrimSpace(u.Label); lbl != "" {
-					labels = append(labels, fmt.Sprintf("#%d(%s)", u.ID, truncateRunes(lbl, 40)))
+	triageMap := map[int64]db.AssetTriage{}
+	if t.ts != nil {
+		if tm, err := t.ts.AssetTriageMap(); err == nil {
+			triageMap = tm
+		}
+	}
+	isPrunedAsset := func(aid int64) bool {
+		if tr, ok := triageMap[aid]; ok {
+			return tr.Tier == AssetTierIgnore || tr.Tier == AssetTierC
+		}
+		return false
+	}
+	// Resolve exact hosts of Planner-ignored assets so auto-created sibling
+	// subdomain rows for the exact same host (e.g. subdomain static.corp.test
+	// paired with ignored service https://static.corp.test) do not nag Planner
+	// twice, while never suppressing parent root domains or higher-rated hosts.
+	ignoredHosts := map[string]bool{}
+	if t.as != nil && t.taskID > 0 && len(triageMap) > 0 {
+		var ignIDs, activeIDs []int64
+		for aid, tr := range triageMap {
+			if tr.Tier == AssetTierIgnore {
+				ignIDs = append(ignIDs, aid)
+			} else if tr.Tier != AssetTierC {
+				activeIDs = append(activeIDs, aid)
+			}
+		}
+		hostOf := func(a *db.Asset) string {
+			if a == nil {
+				return ""
+			}
+			if raw := strings.TrimSpace(a.URL); raw != "" {
+				if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+					return strings.ToLower(strings.TrimSpace(u.Hostname()))
 				}
 			}
-			sample := strings.Join(labels, "、")
-			if sample != "" {
-				hints = append(hints, fmt.Sprintf("仍有 %d 个未测资产（如 %s）", total, sample))
-			} else {
-				hints = append(hints, fmt.Sprintf("仍有 %d 个未测资产（可用 list_untested_assets 查看）", total))
+			return strings.ToLower(strings.TrimSpace(a.Domain))
+		}
+		if len(ignIDs) > 0 {
+			if assets, err := t.as.GetByIDsInScope(t.taskID, ignIDs); err == nil {
+				for _, a := range assets {
+					if h := hostOf(a); h != "" {
+						ignoredHosts[h] = true
+					}
+				}
+			}
+		}
+		if len(activeIDs) > 0 && len(ignoredHosts) > 0 {
+			if assets, err := t.as.GetByIDsInScope(t.taskID, activeIDs); err == nil {
+				for _, a := range assets {
+					if h := hostOf(a); h != "" {
+						delete(ignoredHosts, h)
+					}
+				}
+			}
+		}
+	}
+	if t.as != nil && t.taskID > 0 && !t.coverageDisabled {
+		if untested, _, err := t.as.ListUntestedAssetsWithSources(t.taskID, "", 12, 0); err == nil && len(untested) > 0 {
+			labels := make([]string, 0, 3)
+			eligible := 0
+			for _, u := range untested {
+				if isPrunedAsset(u.ID) {
+					continue
+				}
+				if _, explicitlyRated := triageMap[u.ID]; !explicitlyRated && u.Type == "subdomain" && ignoredHosts[strings.ToLower(strings.TrimSpace(u.Label))] {
+					continue
+				}
+				eligible++
+				if len(labels) < 3 {
+					if lbl := strings.TrimSpace(u.Label); lbl != "" {
+						labels = append(labels, fmt.Sprintf("#%d(%s)", u.ID, truncateRunes(lbl, 40)))
+					}
+				}
+			}
+			if eligible > 0 {
+				sample := strings.Join(labels, "、")
+				if sample != "" {
+					hints = append(hints, fmt.Sprintf("仍有 %d 个未评级/高价值未测资产（如 %s；若为静态噪音请用 triage_assets 标 ignore 剪枝）", eligible, sample))
+				} else {
+					hints = append(hints, fmt.Sprintf("仍有 %d 个未评级/高价值未测资产（可用 list_untested_assets 查看或 triage_assets 剪枝）", eligible))
+				}
 			}
 		}
 	}
@@ -221,6 +426,9 @@ func (t *ToolSet) unexploredBacklogHints() []string {
 		if facts, err := t.ts.ListByKind(db.KindFact, 40); err == nil {
 			var unverifiedIDs []string
 			for _, f := range facts {
+				if isAssetTriagePayload(f.Payload) {
+					continue
+				}
 				if f.State == db.StateFactUnverified || f.State == db.StateFactDisputed {
 					if len(unverifiedIDs) < 3 {
 						unverifiedIDs = append(unverifiedIDs, fmt.Sprintf("#%d", f.ID))
@@ -237,35 +445,58 @@ func (t *ToolSet) unexploredBacklogHints() []string {
 				if n.State != "exhausted" && n.State != "blocked" {
 					continue
 				}
-				var p map[string]any
+				var p struct {
+					PinnedProfileID any     `json:"pinned_profile_id"`
+					AssetIDs        []int64 `json:"asset_ids"`
+				}
 				_ = json.Unmarshal(n.Payload, &p)
-				if p["pinned_profile_id"] == nil && len(retryable) < 3 {
+				if len(p.AssetIDs) > 0 {
+					allPruned := true
+					for _, aid := range p.AssetIDs {
+						if !isPrunedAsset(aid) {
+							allPruned = false
+							break
+						}
+					}
+					if allPruned {
+						continue
+					}
+				}
+				if p.PinnedProfileID == nil && len(retryable) < 3 {
 					retryable = append(retryable, fmt.Sprintf("#%d(%s)", n.ID, n.State))
 				}
 			}
 			if len(retryable) > 0 {
-				hints = append(hints, fmt.Sprintf("仍有未升级强模型重试的耗尽/阻塞意图（%s）", strings.Join(retryable, "、")))
+				hints = append(hints, fmt.Sprintf("仍有未评估复盘的耗尽/阻塞意图（%s）", strings.Join(retryable, "、")))
 			}
 		}
 	}
 	return hints
 }
 
-// chainAssetMeta carries concise asset identity for L1 chain_view display.
+// chainAssetMeta carries concise objective asset attributes for L1 chain_view
+// and unscored_inbox display (zero heuristic scoring).
 type chainAssetMeta struct {
 	ID           int64
 	Type         string
 	Label        string
 	Technologies []string
+	StatusCode   int
+	Port         int
 }
 
 // chainBranch is one L1 layered-blackboard entry grouped by primary asset (or
 // "global" for unanchored nodes) so the Commander sees each attack line's real
-// asset identity, exploration stage, cross-asset links, live alerts, and tombstones.
+// asset identity, Planner-assigned semantic tier, objective attributes,
+// cross-asset links, live alerts, and tombstones.
 type chainBranch struct {
 	Scope             string   `json:"scope"`
 	AssetID           int64    `json:"asset_id,omitempty"`
 	Label             string   `json:"label,omitempty"`
+	ValueTier         string   `json:"value_tier,omitempty"` // Planner-owned semantic tier: S | A | B | C | ignore
+	ValueReason       string   `json:"value_reason,omitempty"`
+	StatusCode        int      `json:"status_code,omitempty"`
+	Port              int      `json:"port,omitempty"`
 	Technologies      []string `json:"technologies,omitempty"`
 	Stage             string   `json:"stage,omitempty"` // untested | recon_only | active | finding | stalled
 	RelatedAssets     []int64  `json:"related_assets,omitempty"`
@@ -302,7 +533,8 @@ func buildLayeredChainView(
 	tmByIntent map[int64]IntentTelemetryInfo,
 	assetMeta map[int64]chainAssetMeta,
 	untestedAssets []chainAssetMeta,
-) []chainBranch {
+	triage map[int64]db.AssetTriage,
+) (chainView []chainBranch, unscoredInbox []chainBranch) {
 	branches := map[string]*chainBranch{}
 	nodeAsset := map[int64]int64{}
 
@@ -317,11 +549,17 @@ func buildLayeredChainView(
 			if aid > 0 {
 				if meta, ok := assetMeta[aid]; ok {
 					b.Label = truncateRunes(meta.Label, 80)
+					b.StatusCode = meta.StatusCode
+					b.Port = meta.Port
 					if len(meta.Technologies) > 4 {
 						b.Technologies = meta.Technologies[:4]
 					} else if len(meta.Technologies) > 0 {
 						b.Technologies = meta.Technologies
 					}
+				}
+				if tr, ok := triage[aid]; ok {
+					b.ValueTier = tr.Tier
+					b.ValueReason = truncateRunes(tr.Reason, 80)
 				}
 			}
 			branches[key] = b
@@ -400,7 +638,7 @@ func buildLayeredChainView(
 	}
 
 	for _, n := range facts {
-		if n == nil || n.State == db.StateOrigin {
+		if n == nil || n.State == db.StateOrigin || isAssetTriagePayload(n.Payload) {
 			continue
 		}
 		b := getBranch(n)
@@ -496,11 +734,10 @@ func buildLayeredChainView(
 		}
 	}
 
-	// Classify exploration stage and split into 3 quota-reserved buckets (max 12):
-	//   Bucket A (up to 4): Urgent branches (probe alerts or unverified/disputed facts)
-	//   Bucket B (up to 4): Dangling leads (0 active intents, with fresh facts/findings or untested asset)
-	//   Bucket C (fill to 12): Remaining active/recent branches
-	var urgent, dangling, rest []*chainBranch
+	// Classify exploration stage, separate Planner-unscored assets into a
+	// dedicated unscored_inbox, drop Planner-ignored noise (unless live/finding),
+	// and rank chain_view by urgency -> Planner semantic tier (S>A>B>C) -> recency.
+	var urgent, unscored, ranked []*chainBranch
 	for _, b := range branches {
 		if b.Stage == "" {
 			switch {
@@ -516,13 +753,17 @@ func buildLayeredChainView(
 				continue
 			}
 		}
+		if b.ValueTier == AssetTierIgnore && len(b.ActiveIntents) == 0 && len(b.Findings) == 0 && !b.HasAlerts {
+			continue
+		}
+		if b.AssetID > 0 && b.ValueTier == "" && len(b.ActiveIntents) == 0 && (b.Stage == "untested" || b.Stage == "recon_only") {
+			unscored = append(unscored, b)
+		}
 		switch {
 		case b.HasAlerts || b.HasUnverifiedFact:
 			urgent = append(urgent, b)
-		case len(b.ActiveIntents) == 0 && (b.Stage == "untested" || b.Stage == "recon_only" || b.Stage == "finding"):
-			dangling = append(dangling, b)
 		default:
-			rest = append(rest, b)
+			ranked = append(ranked, b)
 		}
 	}
 
@@ -530,6 +771,24 @@ func buildLayeredChainView(
 		sort.Slice(s, func(i, j int) bool {
 			if s[i].HasAlerts != s[j].HasAlerts {
 				return s[i].HasAlerts
+			}
+			if assetTierRank(s[i].ValueTier) != assetTierRank(s[j].ValueTier) {
+				return assetTierRank(s[i].ValueTier) > assetTierRank(s[j].ValueTier)
+			}
+			if s[i].priorityScore != s[j].priorityScore {
+				return s[i].priorityScore > s[j].priorityScore
+			}
+			if s[i].latestNodeID != s[j].latestNodeID {
+				return s[i].latestNodeID > s[j].latestNodeID
+			}
+			return s[i].Scope < s[j].Scope
+		})
+	}
+	sortBySemanticValue := func(s []*chainBranch) {
+		sort.Slice(s, func(i, j int) bool {
+			ri, rj := assetTierRank(s[i].ValueTier), assetTierRank(s[j].ValueTier)
+			if ri != rj {
+				return ri > rj
 			}
 			if s[i].priorityScore != s[j].priorityScore {
 				return s[i].priorityScore > s[j].priorityScore
@@ -545,19 +804,28 @@ func buildLayeredChainView(
 			if s[i].latestNodeID != s[j].latestNodeID {
 				return s[i].latestNodeID > s[j].latestNodeID
 			}
-			if s[i].priorityScore != s[j].priorityScore {
-				return s[i].priorityScore > s[j].priorityScore
-			}
-			return s[i].Scope < s[j].Scope
+			return s[i].AssetID > s[j].AssetID
 		})
 	}
 	sortByUrgency(urgent)
-	sortByRecency(dangling)
-	sortByRecency(rest)
+	sortBySemanticValue(ranked)
+	sortByRecency(unscored)
 
 	const totalCap = 12
 	const urgentQuota = 4
-	const danglingQuota = 4
+	const danglingQuota = 3
+	const unscoredInboxCap = 6
+
+	if len(unscored) > 0 {
+		capN := len(unscored)
+		if capN > unscoredInboxCap {
+			capN = unscoredInboxCap
+		}
+		unscoredInbox = make([]chainBranch, 0, capN)
+		for _, b := range unscored[:capN] {
+			unscoredInbox = append(unscoredInbox, *b)
+		}
+	}
 
 	selected := make([]chainBranch, 0, totalCap)
 	seen := map[string]bool{}
@@ -576,10 +844,68 @@ func buildLayeredChainView(
 		}
 	}
 	take(urgent, urgentQuota)
-	take(dangling, danglingQuota)
-	take(rest, totalCap)
-	// Fill any leftover capacity from overflow urgent/dangling items.
+	take(unscored, danglingQuota)
+	take(ranked, totalCap)
 	take(urgent, totalCap)
-	take(dangling, totalCap)
-	return selected
+	take(unscored, totalCap)
+	return selected, unscoredInbox
+}
+
+// extractCrossAssetClues surfaces up to cap confirmed, non-retracted facts that
+// carry high cross-asset synthesis leverage (credentials/sessions, leaked
+// internal APIs/hosts, WAF bypasses, shared asset_notes, or multi-asset anchors)
+// so they stay pinned in graph_overview even when recent_facts rolls forward.
+func extractCrossAssetClues(facts []*db.Node, anchors map[int64][]int64, capN int) []map[string]any {
+	if capN <= 0 {
+		capN = 8
+	}
+	cues := []string{
+		"cookie", "session", "bearer", "jwt", "token", "api_key", "apikey", "secret", "password", "凭据", "账号", "登录态",
+		"waf", "bypass", "绕过", "ssrf", "idor", "bola", "越权", "内网", "internal", "admin", "swagger", "graphql", "oauth", "sso", "js ", "sourcemap", ".map",
+	}
+	out := make([]map[string]any, 0, capN)
+	for _, n := range facts {
+		if len(out) >= capN {
+			break
+		}
+		if n == nil || n.State != db.StateFactConfirmed || isAssetTriagePayload(n.Payload) {
+			continue
+		}
+		var fp map[string]any
+		if json.Unmarshal(n.Payload, &fp) != nil {
+			continue
+		}
+		summary, _ := fp["summary"].(string)
+		summary = strings.TrimSpace(summary)
+		if summary == "" {
+			continue
+		}
+		isNote, _ := fp["asset_note"].(bool)
+		aids := anchors[n.ID]
+		matched := isNote || len(aids) >= 2
+		if !matched {
+			low := strings.ToLower(summary)
+			for _, c := range cues {
+				if strings.Contains(low, c) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		entry := map[string]any{
+			"id":      n.ID,
+			"summary": truncateRunes(summary, 140),
+		}
+		if len(aids) > 0 {
+			entry["asset_ids"] = aids
+		}
+		if isNote {
+			entry["asset_note"] = true
+		}
+		out = append(out, entry)
+	}
+	return out
 }

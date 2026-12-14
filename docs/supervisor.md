@@ -2,12 +2,13 @@
 
 面向高度仿真的企业 SRC 漏洞挖掘场景，本方案将单任务内的**进攻规划**与**督战调度（止损、模型分级、打假撤回、同资产情报共享）**收拢到同一个大脑（**升级后的 `planner` / Task Commander**），消除双头指挥冲突与重复上下文损耗；同时保留跨任务 `supervisor_*` 工具供按需多任务巡检使用。
 
-## 1. 为什么合体（单任务唯一指挥官）
+## 1. 为什么合体（单任务唯一指挥官 — SRC 漏斗与跨资产合成）
 
-- **零双头冲突**：同一大脑统筹派发（`add_intent`）、实时纠偏（`steer_work`）、止损（`kill_work`）与撤回（`retract_fact`），不会出现“督战刚杀、规划又重派”的拉锯。
-- **事件驱动分级止损探针**：Go 引擎层内置零成本内存探针（`server/supervisor_probe.go`），使用完整参数 SHA-256 哈希防长命令前缀误判，并自动忽略 502/503/429/超时等瞬态抖动及 `grep` exit 1；3~4 次连错仅作为被动指标 `error_streak` 展示不打断，只有**完全一致调用连续 ≥5 次（`repeated_tool_loop`）**或**过 90 秒预热期后连续 ≥5 次非瞬态硬错误（`consecutive_errors`）**才带 3 分钟冷却通过 `Task.NotifyProbeAlert` 主动唤醒 Planner。
-- **Sapper 式分层黑板 + 悬空线索配额 + 墓碑机制**：`graph_overview` 新增 L1 `chain_view`（按主资产展示真实 `label`/技术栈、`stage` 探索深度、`related_assets` 跨资产血缘、探针告警与墓碑），并采用三桶配额（告警/待核验 ≤4、**悬空线索/未测资产固定预留 ≤4**、近期活跃补足至 12），防止新扫出的高价值入口被老分支挤出视野；同时显式保留 `recent_stopped_intents` 与 `retracted_facts` 墓碑。
-- **防 Benchmark 偷懒早停**：当目标未达成且队列为空时，`planner_decision` 会校验是否仍有未测资产、待核验事实或未升级强模型重试的 `exhausted/blocked` 意图；存在具体待推进线索时首轮直接拒绝早停，避免无人值守跑分中空等心跳。
+- **零双头冲突 & Go 层 Quiet Gate**：同一大脑统筹语义评级（`triage_assets`）、派发（`add_intent`）、实时纠偏（`steer_work`）、止损（`kill_work`）与撤回（`retract_fact`）；Go 引擎层内置硬 `Quiet Gate`（`shouldSkipPlannerRound`），在跑意图健康且无硬状态跃迁事件/闹钟时直接跳过唤醒（0 Token 损耗），并移除续租误唤醒。
+- **零策略运行期探针与无进展复查闹钟**：Go 引擎层内置零成本内存探针（`server/supervisor_probe.go`），只提供客观遥测（`since_last_progress_seconds`、`tool_calls_since_progress`、`workpad_digest`）与无策略复查闹钟（`progress_checkin`，支持 Planner 在 `add_intent` 自定 `check_in_minutes`，同时覆盖快模型、已升档 `pinned` 强模型与多漏洞场景），100% 由 Planner 拍板继续推进、纠偏、换正交面、升降模型或挂起；Watchdog 将逻辑死循环（`AbortWatchdogLoopStop`）直接交回 Planner 换角度，不再原地重跑。
+- **双车道调度 + 同 Host 深度互斥 + WAF 冷却**：`add_intent` 支持 `lane=recon|deep` 与 `host_lock`（`deep` 默认同 Host 互斥），`Engine.claimNext` 自动防止多深度 Worker 互踢登录态或同时打爆同一域名 WAF；连续 429/WAF 信号触发 Host 级自动冷却避让。
+- **Planner 语义价值漏斗 + `unscored_inbox` + `cross_asset_clues`**：不做脆性正则猜分，由 Planner 通过 `triage_assets`（或在 `add_intent` 中传 `asset_value_tier`）对资产做 `S/A/B/C/ignore` 语义评级；`graph_overview` 新增 `unscored_inbox` 待评级收件箱与 `cross_asset_clues` 跨资产线索置顶栏，已标 `ignore` 的静态/CDN 噪音退出主视野且不再阻拦早停。
+- **条件挂起（`parked` + `revisit_condition`）**：`PLAYBOOK.json` 支持将缺前置的高价值假设标为 `parked` 并写明 `checkpoint` 与 `revisit_condition`，新事实命中条件时自动发 `revisit_triggered` 唤醒 Planner 复开；并彻底移除易失的内存 `TodoWrite`，关键调度计数器持久化落库。
 
 ## 2. Task Commander（Planner）新增能力
 

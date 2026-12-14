@@ -24,11 +24,14 @@ const (
 	playbookMaxTargetRunes   = 64
 	playbookMaxPathRunes     = 200
 	playbookMaxRefRunes      = 140
+	playbookMaxCheckRunes    = 160
+	playbookMaxRevisitRunes  = 160
 	playbookMaxSharedIdxByte = 320
 )
 
 const (
 	HypothesisActive       = "active"
+	HypothesisParked       = "parked"
 	HypothesisDisproved    = "disproved"
 	HypothesisInconclusive = "inconclusive"
 )
@@ -48,10 +51,12 @@ type Playbook struct {
 // target/challenge. Marking status="disproved" requires a concrete evidence_ref
 // (never timeout-only excuses) so weak-model timeouts cannot lock out valid paths.
 type PlaybookHypothesis struct {
-	TargetID    string `json:"target_id"`
-	Path        string `json:"path"`
-	Status      string `json:"status"`
-	EvidenceRef string `json:"evidence_ref,omitempty"`
+	TargetID         string `json:"target_id"`
+	Path             string `json:"path"`
+	Status           string `json:"status"`
+	EvidenceRef      string `json:"evidence_ref,omitempty"`
+	Checkpoint       string `json:"checkpoint,omitempty"`
+	RevisitCondition string `json:"revisit_condition,omitempty"`
 }
 
 var playbookLocks sync.Map // clean file path -> *sync.Mutex
@@ -277,7 +282,7 @@ func evictExcessTargetHypotheses(hyps []PlaybookHypothesis, maxPerTarget int) ([
 			continue
 		}
 		evicted := 0
-		for _, prio := range []string{HypothesisDisproved, HypothesisInconclusive, HypothesisActive} {
+		for _, prio := range []string{HypothesisDisproved, HypothesisInconclusive, HypothesisParked, HypothesisActive} {
 			for _, idx := range idxs {
 				if evicted >= excess {
 					break
@@ -359,17 +364,23 @@ func NormalizePlaybook(pb *Playbook) ([]string, error) {
 		h.Path = strings.TrimSpace(h.Path)
 		h.Status = strings.ToLower(strings.TrimSpace(h.Status))
 		h.EvidenceRef = strings.TrimSpace(h.EvidenceRef)
+		h.Checkpoint = strings.TrimSpace(h.Checkpoint)
+		h.RevisitCondition = strings.TrimSpace(h.RevisitCondition)
 		if h.TargetID == "" || h.Path == "" {
 			return nil, fmt.Errorf("hypothesis 的 target_id 和 path 均不能为空")
 		}
 		switch h.Status {
 		case HypothesisActive, HypothesisInconclusive:
+		case HypothesisParked:
+			if h.RevisitCondition == "" {
+				return nil, fmt.Errorf("target_id=%s 标记 status=parked 必须提供明确 revisit_condition（重开前置条件，如 valid_session / second_account / internal_ssrf / source_leak）", h.TargetID)
+			}
 		case HypothesisDisproved:
 			if isWeakTimeoutOnlyRef(h.EvidenceRef) {
 				return nil, fmt.Errorf("target_id=%s 标记 status=disproved 必须提供确定性反证 evidence_ref（如 fact#ID / intent#ID / 源码拦截位置）；弱模型超时或未验证请标 inconclusive", h.TargetID)
 			}
 		default:
-			return nil, fmt.Errorf("hypothesis status 必须是 active / disproved / inconclusive 之一，收到 %q", h.Status)
+			return nil, fmt.Errorf("hypothesis status 必须是 active / parked / disproved / inconclusive 之一，收到 %q", h.Status)
 		}
 		if trimmed, cut := trimRunesToLimit(h.TargetID, playbookMaxTargetRunes); cut {
 			h.TargetID = trimmed
@@ -381,6 +392,14 @@ func NormalizePlaybook(pb *Playbook) ([]string, error) {
 		}
 		if trimmed, cut := trimRunesToLimit(h.EvidenceRef, playbookMaxRefRunes); cut {
 			h.EvidenceRef = trimmed
+			truncatedHypFields++
+		}
+		if trimmed, cut := trimRunesToLimit(h.Checkpoint, playbookMaxCheckRunes); cut {
+			h.Checkpoint = trimmed
+			truncatedHypFields++
+		}
+		if trimmed, cut := trimRunesToLimit(h.RevisitCondition, playbookMaxRevisitRunes); cut {
+			h.RevisitCondition = trimmed
 			truncatedHypFields++
 		}
 		dedupKey := strings.ToLower(h.TargetID) + "\x00" + strings.ToLower(h.Path)
@@ -417,6 +436,11 @@ func NormalizePlaybook(pb *Playbook) ([]string, error) {
 			continue
 		}
 		if next, ok := evictOneHypothesisByStatus(pb.Hypotheses, HypothesisInconclusive); ok {
+			pb.Hypotheses = next
+			evictedBytesHyps++
+			continue
+		}
+		if next, ok := evictOneHypothesisByStatus(pb.Hypotheses, HypothesisParked); ok {
 			pb.Hypotheses = next
 			evictedBytesHyps++
 			continue
@@ -639,6 +663,12 @@ func applyPlaybookUpdate(pb *Playbook, in playbookUpdateInput) {
 				if strings.TrimSpace(up.EvidenceRef) != "" {
 					pb.Hypotheses[i].EvidenceRef = up.EvidenceRef
 				}
+				if strings.TrimSpace(up.Checkpoint) != "" {
+					pb.Hypotheses[i].Checkpoint = up.Checkpoint
+				}
+				if strings.TrimSpace(up.RevisitCondition) != "" {
+					pb.Hypotheses[i].RevisitCondition = up.RevisitCondition
+				}
 				matched = true
 				break
 			}
@@ -664,10 +694,12 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 				"type":        "array",
 				"description": "可选：按 (target_id, path) 新增或更新假设状态（每 target_id 最多 5 条）",
 				"items": obj(map[string]any{
-					"target_id":    str("目标/题目/核心域名标识，如 bctf2026-08 或 creator.douyin.com"),
-					"path":         str("一句精炼机理假设（禁止流水账）"),
-					"status":       map[string]any{"type": "string", "enum": []string{HypothesisActive, HypothesisDisproved, HypothesisInconclusive}, "description": "active(进行中) | disproved(有确定性反证) | inconclusive(超时/未决)"},
-					"evidence_ref": str("证据引用（fact#ID / intent#ID / 代码位置）；status=disproved 时必填确定性反证"),
+					"target_id":         str("目标/题目/核心域名标识，如 creator.douyin.com"),
+					"path":              str("一句精炼机理假设（禁止流水账）"),
+					"status":            map[string]any{"type": "string", "enum": []string{HypothesisActive, HypothesisParked, HypothesisDisproved, HypothesisInconclusive}, "description": "active(进行中) | parked(暂挂等待前置条件) | disproved(有确定性反证) | inconclusive(超时/未决)"},
+					"evidence_ref":      str("证据引用（fact#ID / intent#ID / 代码位置）；status=disproved 时必填确定性反证"),
+					"checkpoint":        str("可选：挂起/续跑时的进度检查点（做到哪、拿到了什么正向原语）"),
+					"revisit_condition": str("status=parked 时必填：触发重开的前置条件关键词（如 valid_session / second_account / internal_ssrf / waf_bypass / source_leak）"),
 				}, "target_id", "path", "status"),
 			},
 			"remove_targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：清理已解决、已封矿或 env_broken 的 target_id 对应全部假设"},
@@ -709,4 +741,63 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 			}
 			return jsonResult(res)
 		})
+}
+
+// MatchParkedRevisitConditions checks whether a newly persisted fact's text
+// satisfies any parked hypothesis's revisit_condition so the engine can wake
+// Planner to reopen high-value blocked branches once prerequisites arrive.
+func MatchParkedRevisitConditions(pb Playbook, factText string) []PlaybookHypothesis {
+	low := strings.ToLower(strings.TrimSpace(factText))
+	if low == "" || len(pb.Hypotheses) == 0 {
+		return nil
+	}
+	var matched []PlaybookHypothesis
+	for _, h := range pb.Hypotheses {
+		if h.Status != HypothesisParked {
+			continue
+		}
+		cond := strings.ToLower(strings.TrimSpace(h.RevisitCondition))
+		if cond == "" {
+			continue
+		}
+		if matchRevisitConditionText(cond, low) {
+			matched = append(matched, h)
+		}
+	}
+	return matched
+}
+
+func matchRevisitConditionText(cond, factLow string) bool {
+	// Split on common delimiters (/, |, ,, ;, whitespace, Chinese punctuation) and match any concrete cue.
+	parts := strings.FieldsFunc(cond, func(r rune) bool {
+		switch r {
+		case '/', '|', ',', ';', '，', '；', '、', ' ', '\t', '\n':
+			return true
+		}
+		return false
+	})
+	aliases := map[string][]string{
+		"valid_session":  {"cookie", "session", "bearer", "jwt", "token", "登录成功", "有效会话", "凭据"},
+		"second_account": {"账号b", "user_b", "second account", "双账号", "测试账号", "多账号"},
+		"internal_ssrf":  {"ssrf", "内网", "127.0.0.1", "169.254", "metadata", "url fetch"},
+		"source_leak":    {"源码", ".git", "source map", ".map", "反编译", "leak", "js bundle"},
+		"waf_bypass":     {"waf", "绕过", "bypass"},
+	}
+	for _, tok := range parts {
+		tok = strings.TrimSpace(tok)
+		if len([]rune(tok)) < 2 {
+			continue
+		}
+		if strings.Contains(factLow, tok) {
+			return true
+		}
+		if alts, ok := aliases[tok]; ok {
+			for _, a := range alts {
+				if strings.Contains(factLow, a) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

@@ -2553,6 +2553,61 @@ func (t *Task) NotifyEscalation(intentID int64, stage, detail string) {
 	t.Notify()
 }
 
+// NotifyProgressCheckIn rings the zero-policy progress check-in alarm for a
+// running intent (default or pinned, regardless of prior finding count) so
+// Planner inspects live telemetry/workpad and decides whether to continue,
+// steer, pivot, adjust model tier, or park.
+func (t *Task) NotifyProgressCheckIn(intentID int64, detail string) {
+	if intentID <= 0 || strings.TrimSpace(detail) == "" {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:     "progress_checkin",
+		IntentID: intentID,
+		Detail:   strings.TrimSpace(detail),
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyWAFCooldown informs Planner that a target host tripped repeated
+// rate-limit/WAF signals and has been placed into temporary claimNext cooldown.
+func (t *Task) NotifyWAFCooldown(intentID int64, host string, cooldown time.Duration, detail string) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return
+	}
+	msg := fmt.Sprintf("Host %s 触发连续风控/429 信号，已冷却 %d 分钟", host, int(cooldown.Minutes()))
+	if d := strings.TrimSpace(detail); d != "" {
+		msg += "（" + d + "）"
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:     "waf_cooldown",
+		IntentID: intentID,
+		Detail:   msg,
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyRevisitTriggered wakes Planner when a newly confirmed fact satisfies
+// one or more parked hypotheses' revisit_condition.
+func (t *Task) NotifyRevisitTriggered(detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:   "revisit_triggered",
+		Detail: detail,
+	})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

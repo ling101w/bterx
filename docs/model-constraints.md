@@ -36,7 +36,7 @@
 
 ## Planner的当前白名单
 
-图与证据读取、`add_intent`、`prove_goal`、`steer_work`、`kill_work`、范围/资产相关领域工具、TodoWrite、planner_decision，以及 `ask_experience`、experience_search/get/feedback/stats。
+图与证据读取、`add_intent`、`prove_goal`、`steer_work`、`kill_work`、`triage_assets`、`update_playbook`、范围/资产相关领域工具、`planner_decision`，以及 `ask_experience`、experience_search/get/feedback/stats。
 
 Planner不能调用经验发布/快照，也不能直接执行Bash、文件读取、目标HTTP、交互shell或任意MCP工具。允许`ask_experience`不等于开放任意Agent调度：桥接只启动固定的experience_retriever原生会话。
 

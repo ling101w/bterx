@@ -154,6 +154,7 @@ FROM exploration_nodes n
 WHERE n.exploration_id=$1
   AND n.kind='fact'
   AND n.state='confirmed'
+  AND COALESCE(n.payload->>'asset_triage', '') <> 'true'
   AND (
     COALESCE(n.payload->>'asset_note', '') = 'true'
     OR n.origin = 'supervisor'
@@ -277,4 +278,164 @@ WHERE id=$1 AND exploration_id=$2`, activityID, s.expID).Scan(
 	a.Summary = summary.String
 	a.Detail = detail.String
 	return &a, nil
+}
+
+// AssetTriage holds Planner's semantic SRC value rating for one asset within a
+// task exploration (persisted as an in-place updated fact node with
+// payload.asset_triage=true so restarts preserve ratings with zero schema churn).
+type AssetTriage struct {
+	AssetID   int64  `json:"asset_id"`
+	Tier      string `json:"tier"` // S | A | B | C | ignore
+	Reason    string `json:"reason,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// UpsertAssetTriage records or updates Planner's semantic value tier for assetID
+// inside this exploration. Re-rating the same asset updates its existing triage
+// node in-place rather than bloating exploration_nodes.
+func (s *ExplorationStore) UpsertAssetTriage(assetID int64, tier, reason, by string) (int64, error) {
+	if s == nil || s.db == nil || s.expID <= 0 {
+		return 0, fmt.Errorf("exploration store unavailable")
+	}
+	if assetID <= 0 {
+		return 0, fmt.Errorf("invalid asset_id")
+	}
+	tier = strings.TrimSpace(tier)
+	if tier == "" {
+		return 0, fmt.Errorf("tier is required")
+	}
+	if strings.TrimSpace(by) == "" {
+		by = "planner"
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	payload := map[string]any{
+		"asset_triage": true,
+		"asset_id":     assetID,
+		"tier":         tier,
+		"summary":      fmt.Sprintf("[triage:%s] asset #%d %s", tier, assetID, strings.TrimSpace(reason)),
+		"updated_at":   nowStr,
+		"by":           by,
+	}
+	if r := strings.TrimSpace(reason); r != "" {
+		payload["reason"] = r
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	raw = jsonbClean(raw)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var existingID int64
+	err = tx.QueryRow(`SELECT id FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='fact'
+  AND COALESCE(payload->>'asset_triage','')='true'
+  AND payload->>'asset_id'=$2
+ORDER BY id DESC LIMIT 1 FOR UPDATE`, s.expID, fmt.Sprint(assetID)).Scan(&existingID)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, err
+	}
+	if existingID > 0 {
+		if _, err := tx.Exec(`UPDATE exploration_nodes
+SET payload=$1, state=$2, content_version=content_version+1
+WHERE id=$3 AND exploration_id=$4`, string(raw), StateFactConfirmed, existingID, s.expID); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return existingID, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return s.AddNode(KindFact, payload, 1, StateFactConfirmed, by, []int64{assetID})
+}
+
+// AssetTriageMap loads all Planner semantic asset ratings in this exploration.
+func (s *ExplorationStore) AssetTriageMap() (map[int64]AssetTriage, error) {
+	out := map[int64]AssetTriage{}
+	if s == nil || s.db == nil || s.expID <= 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT payload FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='fact' AND state='confirmed'
+  AND COALESCE(payload->>'asset_triage','')='true'
+ORDER BY id ASC`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var p struct {
+			AssetID   int64  `json:"asset_id"`
+			Tier      string `json:"tier"`
+			Reason    string `json:"reason"`
+			UpdatedAt string `json:"updated_at"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.AssetID > 0 && strings.TrimSpace(p.Tier) != "" {
+			out[p.AssetID] = AssetTriage{
+				AssetID:   p.AssetID,
+				Tier:      p.Tier,
+				Reason:    p.Reason,
+				UpdatedAt: p.UpdatedAt,
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// MergeIntentRuntimeMeta persists runtime scheduling counters (such as
+// watchdog_restarts, lease_renewals, check_in_count) into the intent node's
+// JSONB payload under "_runtime" so process restarts keep durable accounting.
+func (s *ExplorationStore) MergeIntentRuntimeMeta(intentID int64, patch map[string]any) error {
+	if s == nil || s.db == nil || s.expID <= 0 || intentID <= 0 || len(patch) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	raw = jsonbClean(raw)
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = jsonb_set(
+	COALESCE(payload, '{}'::jsonb),
+	'{_runtime}',
+	COALESCE(payload->'_runtime', '{}'::jsonb) || $1::jsonb,
+	true
+)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, string(raw), intentID, s.expID)
+	return err
+}
+
+// IntentRuntimeInt reads an integer runtime counter stored under
+// intent.Payload._runtime.<key>. Returns 0 when absent or unparseable.
+func IntentRuntimeInt(node *Node, key string) int {
+	if node == nil || len(node.Payload) == 0 || key == "" {
+		return 0
+	}
+	var p struct {
+		Runtime map[string]json.RawMessage `json:"_runtime"`
+	}
+	if json.Unmarshal(node.Payload, &p) != nil || len(p.Runtime) == 0 {
+		return 0
+	}
+	raw, ok := p.Runtime[key]
+	if !ok || len(raw) == 0 {
+		return 0
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return n
+	}
+	return 0
 }

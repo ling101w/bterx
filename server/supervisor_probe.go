@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -23,9 +25,13 @@ const (
 	probeRepeatedToolCallLimit  = 5                // exact full-payload SHA-256 repeat threshold
 	probeMinWakeAgeForErrors    = 90 * time.Second // ignore early startup command-typo bursts
 	probeAlertWakeCooldown      = 3 * time.Minute
-	escalationStage1Window      = 10 * time.Minute // 10m with 0 facts & 0 findings -> nudge/pivot
-	escalationStage2Window      = 15 * time.Minute // 15m with 0 findings -> add orthogonal w2 or escalate
-	escalationStage3Window      = 20 * time.Minute // 20m unpinned with 0 findings -> escalate to flagship model
+	defaultUnpinnedCheckIn      = 15 * time.Minute // default zero-policy check-in alarm for fast-tier workers
+	defaultPinnedCheckIn        = 25 * time.Minute // default zero-policy check-in alarm for pinned strong-tier workers
+	wafSignalHitThreshold       = 3                // consecutive WAF/429 signals on a host before cooldown
+	wafDefaultCooldown          = 5 * time.Minute
+	escalationStage1Window      = 10 * time.Minute // legacy stage helper kept for compatibility
+	escalationStage2Window      = 15 * time.Minute
+	escalationStage3Window      = 20 * time.Minute
 )
 
 const (
@@ -57,42 +63,128 @@ func escalationStageFor(runDur time.Duration, facts, findings int, pinnedProfile
 // running worker intent so the Task Commander (Planner) and Supervisor board
 // can flag stalls, error loops, and zero-output runs without scanning raw logs.
 type intentTelemetry struct {
-	mu                sync.Mutex
-	taskID            string
-	intentID          int64
-	worker            string
-	pinnedProfileID   int64
-	startedAt         time.Time
-	lastActAt         time.Time
-	lastAlertAt       time.Time
-	toolCalls         int
-	toolErrors        int
-	consecutiveErrors int
-	lastToolHash      string
-	repeatedToolCalls int
-	factsWritten      int
-	findingsWritten   int
-	watchdogWarnedAt  time.Time
-	escalatedStage    string
+	mu                     sync.Mutex
+	taskID                 string
+	intentID               int64
+	worker                 string
+	lane                   string
+	hostLock               bool
+	targetHost             string
+	pinnedProfileID        int64
+	startedAt              time.Time
+	lastActAt              time.Time
+	lastProgressAt         time.Time
+	lastAlertAt            time.Time
+	lastCheckInAt          time.Time
+	checkInInterval        time.Duration
+	checkInCount           int
+	toolCalls              int
+	toolCallsSinceProgress int
+	toolErrors             int
+	consecutiveErrors      int
+	lastToolHash           string
+	repeatedToolCalls      int
+	factsWritten           int
+	findingsWritten        int
+	wafSignalStreak        int
+	lastWAFCooldownAt      time.Time
+	watchdogWarnedAt       time.Time
+	escalatedStage         string
 }
 
 // IntentTelemetrySnapshot is a lock-free point-in-time view exposed on the
 // Supervisor board and Planner overview.
 type IntentTelemetrySnapshot struct {
-	TaskID            string   `json:"task_id"`
-	IntentID          int64    `json:"intent_id"`
-	Worker            string   `json:"worker"`
-	PinnedProfileID   int64    `json:"pinned_profile_id,omitempty"`
-	RunningSeconds    int64    `json:"running_seconds"`
-	IdleSeconds       int64    `json:"idle_seconds"`
-	ToolCalls         int      `json:"tool_calls"`
-	ToolErrors        int      `json:"tool_errors"`
-	ConsecutiveErrors int      `json:"consecutive_errors"`
-	RepeatedToolCalls int      `json:"repeated_tool_calls"`
-	FactsWritten      int      `json:"facts_written"`
-	FindingsWritten   int      `json:"findings_written"`
-	Alerts            []string `json:"alerts,omitempty"`
-	EscalationStage   string   `json:"escalation_stage,omitempty"`
+	TaskID                   string   `json:"task_id"`
+	IntentID                 int64    `json:"intent_id"`
+	Worker                   string   `json:"worker"`
+	Lane                     string   `json:"lane,omitempty"`
+	TargetHost               string   `json:"target_host,omitempty"`
+	PinnedProfileID          int64    `json:"pinned_profile_id,omitempty"`
+	RunningSeconds           int64    `json:"running_seconds"`
+	IdleSeconds              int64    `json:"idle_seconds"`
+	SinceLastProgressSeconds int64    `json:"since_last_progress_seconds"`
+	ToolCalls                int      `json:"tool_calls"`
+	ToolCallsSinceProgress   int      `json:"tool_calls_since_progress"`
+	ToolErrors               int      `json:"tool_errors"`
+	ConsecutiveErrors        int      `json:"consecutive_errors"`
+	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
+	FactsWritten             int      `json:"facts_written"`
+	FindingsWritten          int      `json:"findings_written"`
+	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`
+	CheckInCount             int      `json:"check_in_count,omitempty"`
+	Alerts                   []string `json:"alerts,omitempty"`
+	EscalationStage          string   `json:"escalation_stage,omitempty"`
+}
+
+// intentSchedulingMeta extracts lane, host_lock, target_host, and optional
+// Planner-defined check_in_minutes from an intent's JSON payload.
+func intentSchedulingMeta(intent *db.Node) (lane string, hostLock bool, targetHost string, checkInMin int) {
+	if intent == nil || len(intent.Payload) == 0 {
+		return "", false, "", 0
+	}
+	var p struct {
+		Lane           string          `json:"lane"`
+		HostLock       *bool           `json:"host_lock"`
+		TargetHost     string          `json:"target_host"`
+		BudgetTier     string          `json:"budget_tier"`
+		CheckInMinutes json.RawMessage `json:"check_in_minutes"`
+	}
+	if json.Unmarshal(intent.Payload, &p) != nil {
+		return "", false, "", 0
+	}
+	normLane, lock, err := agent.NormalizeIntentLane(p.Lane, p.BudgetTier, p.HostLock)
+	if err == nil {
+		lane = normLane
+		hostLock = lock
+	}
+	targetHost = normalizeHostString(p.TargetHost)
+	if mins := int(parseProfileID(p.CheckInMinutes)); mins >= agent.MinCheckInMinutes && mins <= agent.MaxCheckInMinutes {
+		checkInMin = mins
+	}
+	return lane, hostLock, targetHost, checkInMin
+}
+
+func normalizeHostString(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			return strings.ToLower(strings.TrimSpace(u.Hostname()))
+		}
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		return strings.ToLower(strings.TrimSpace(h))
+	}
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func normalizeHostFromAsset(a *db.Asset) string {
+	if a == nil {
+		return ""
+	}
+	if h := normalizeHostString(a.URL); h != "" {
+		return h
+	}
+	if h := normalizeHostString(a.Domain); h != "" {
+		return h
+	}
+	return normalizeHostString(a.IP)
+}
+
+func effectiveCheckInInterval(checkInMin int, pinnedProfileID int64) time.Duration {
+	if checkInMin >= agent.MinCheckInMinutes && checkInMin <= agent.MaxCheckInMinutes {
+		return time.Duration(checkInMin) * time.Minute
+	}
+	if pinnedProfileID > 0 {
+		return defaultPinnedCheckIn
+	}
+	return defaultUnpinnedCheckIn
 }
 
 // intentPinnedProfileID extracts an optional Commander/Supervisor-assigned model
@@ -115,14 +207,24 @@ func intentPinnedProfileID(intent *db.Node) int64 {
 }
 
 func (e *Engine) beginIntentTelemetry(taskID string, intentID int64, worker string, pinnedProfileID int64) *intentTelemetry {
+	return e.beginIntentTelemetryWithMeta(taskID, intentID, worker, pinnedProfileID, "", false, "", 0, 0)
+}
+
+func (e *Engine) beginIntentTelemetryWithMeta(taskID string, intentID int64, worker string, pinnedProfileID int64, lane string, hostLock bool, targetHost string, checkInMin, priorCheckIns int) *intentTelemetry {
 	now := time.Now()
 	tm := &intentTelemetry{
 		taskID:          taskID,
 		intentID:        intentID,
 		worker:          worker,
+		lane:            lane,
+		hostLock:        hostLock,
+		targetHost:      normalizeHostString(targetHost),
 		pinnedProfileID: pinnedProfileID,
 		startedAt:       now,
 		lastActAt:       now,
+		lastProgressAt:  now,
+		checkInInterval: effectiveCheckInInterval(checkInMin, pinnedProfileID),
+		checkInCount:    priorCheckIns,
 	}
 	e.telemetry.Store(intentID, tm)
 	return tm
@@ -168,20 +270,50 @@ func isTransientOrBenignToolError(tool, summary, detail string) bool {
 	return false
 }
 
+// isWAFOrRateLimitSignal identifies repeated WAF block / 429 rate-limit / IP
+// ban signatures on target traffic so the engine can automatically apply a
+// per-host claimNext cooldown and inform Planner.
+func isWAFOrRateLimitSignal(tool, summary, detail string) bool {
+	low := strings.ToLower(summary + " " + detail)
+	markers := []string{
+		"429 too many requests",
+		"http/1.1 429", "http/2 429", "status 429", "status=429",
+		"rate limit exceeded", "too many requests",
+		"cf-ray", "attention required! | cloudflare", "just a moment...",
+		"access denied by waf", "blocked by waf", "aliyun waf", "yundun", "safeline",
+		"ip has been blocked", "your ip is banned", "ip banned",
+	}
+	for _, m := range markers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // observe updates in-memory telemetry for one emitted activity and returns
 // immediate high-confidence anomaly alerts (rate-limited by probeAlertWakeCooldown)
 // when the Task Commander should be woken proactively.
 func (tm *intentTelemetry) observe(r db.Activity) (alerts []string, detail string) {
+	alerts, detail, _ = tm.observeWithSignals(r)
+	return alerts, detail
+}
+
+func (tm *intentTelemetry) observeWithSignals(r db.Activity) (alerts []string, detail string, wafTripped bool) {
 	if tm == nil {
-		return nil, ""
+		return nil, "", false
 	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	now := time.Now()
 	tm.lastActAt = now
+	if tm.lastProgressAt.IsZero() {
+		tm.lastProgressAt = tm.startedAt
+	}
 	switch r.Kind {
 	case "tool_use":
 		tm.toolCalls++
+		tm.toolCallsSinceProgress++
 		hash := toolCallFingerprint(r.Tool, r.Summary, r.Detail)
 		if hash != "" && hash == tm.lastToolHash {
 			tm.repeatedToolCalls++
@@ -190,6 +322,18 @@ func (tm *intentTelemetry) observe(r db.Activity) (alerts []string, detail strin
 			tm.repeatedToolCalls = 1
 		}
 	case "tool_result":
+		if isWAFOrRateLimitSignal(r.Tool, r.Summary, r.Detail) {
+			tm.wafSignalStreak++
+			if tm.wafSignalStreak >= wafSignalHitThreshold && tm.targetHost != "" &&
+				(tm.lastWAFCooldownAt.IsZero() || now.Sub(tm.lastWAFCooldownAt) >= wafDefaultCooldown) {
+				tm.lastWAFCooldownAt = now
+				tm.wafSignalStreak = 0
+				wafTripped = true
+				detail = preview(strings.TrimSpace(r.Tool+" "+r.Summary), 120)
+			}
+		} else if !r.IsError {
+			tm.wafSignalStreak = 0
+		}
 		if r.IsError {
 			tm.toolErrors++
 			if !isTransientOrBenignToolError(r.Tool, r.Summary, r.Detail) {
@@ -200,8 +344,12 @@ func (tm *intentTelemetry) observe(r db.Activity) (alerts []string, detail strin
 			switch r.Tool {
 			case "record_fact":
 				tm.factsWritten++
+				tm.lastProgressAt = now
+				tm.toolCallsSinceProgress = 0
 			case "report_finding":
 				tm.findingsWritten++
+				tm.lastProgressAt = now
+				tm.toolCallsSinceProgress = 0
 			}
 		}
 	}
@@ -215,14 +363,14 @@ func (tm *intentTelemetry) observe(r db.Activity) (alerts []string, detail strin
 		alerts = append(alerts, "consecutive_errors")
 	}
 	if len(alerts) == 0 {
-		return nil, ""
+		return nil, detail, wafTripped
 	}
 	if !tm.lastAlertAt.IsZero() && now.Sub(tm.lastAlertAt) < probeAlertWakeCooldown {
-		return nil, ""
+		return nil, detail, wafTripped
 	}
 	tm.lastAlertAt = now
 	detail = preview(strings.TrimSpace(r.Tool+" "+r.Summary), 120)
-	return alerts, detail
+	return alerts, detail, wafTripped
 }
 
 func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
@@ -230,11 +378,19 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 	defer tm.mu.Unlock()
 	runDur := now.Sub(tm.startedAt)
 	idleDur := now.Sub(tm.lastActAt)
+	progressBase := tm.lastProgressAt
+	if progressBase.IsZero() {
+		progressBase = tm.startedAt
+	}
+	sinceProg := now.Sub(progressBase)
 	if runDur < 0 {
 		runDur = 0
 	}
 	if idleDur < 0 {
 		idleDur = 0
+	}
+	if sinceProg < 0 {
+		sinceProg = 0
 	}
 	var alerts []string
 	if idleDur >= probeIdleStallThreshold {
@@ -251,21 +407,28 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 	if runDur >= probeLongRunNoOutputWindow && tm.factsWritten == 0 && tm.findingsWritten == 0 {
 		alerts = append(alerts, "long_run_no_output")
 	}
+	checkInMin := int(tm.checkInInterval / time.Minute)
 	return IntentTelemetrySnapshot{
-		TaskID:            tm.taskID,
-		IntentID:          tm.intentID,
-		Worker:            tm.worker,
-		PinnedProfileID:   tm.pinnedProfileID,
-		RunningSeconds:    int64(runDur.Seconds()),
-		IdleSeconds:       int64(idleDur.Seconds()),
-		ToolCalls:         tm.toolCalls,
-		ToolErrors:        tm.toolErrors,
-		ConsecutiveErrors: tm.consecutiveErrors,
-		RepeatedToolCalls: tm.repeatedToolCalls,
-		FactsWritten:      tm.factsWritten,
-		FindingsWritten:   tm.findingsWritten,
-		Alerts:            alerts,
-		EscalationStage:   escalationStageFor(runDur, tm.factsWritten, tm.findingsWritten, tm.pinnedProfileID),
+		TaskID:                   tm.taskID,
+		IntentID:                 tm.intentID,
+		Worker:                   tm.worker,
+		Lane:                     tm.lane,
+		TargetHost:               tm.targetHost,
+		PinnedProfileID:          tm.pinnedProfileID,
+		RunningSeconds:           int64(runDur.Seconds()),
+		IdleSeconds:              int64(idleDur.Seconds()),
+		SinceLastProgressSeconds: int64(sinceProg.Seconds()),
+		ToolCalls:                tm.toolCalls,
+		ToolCallsSinceProgress:   tm.toolCallsSinceProgress,
+		ToolErrors:               tm.toolErrors,
+		ConsecutiveErrors:        tm.consecutiveErrors,
+		RepeatedToolCalls:        tm.repeatedToolCalls,
+		FactsWritten:             tm.factsWritten,
+		FindingsWritten:          tm.findingsWritten,
+		CheckInMinutes:           checkInMin,
+		CheckInCount:             tm.checkInCount,
+		Alerts:                   alerts,
+		EscalationStage:          escalationStageFor(runDur, tm.factsWritten, tm.findingsWritten, tm.pinnedProfileID),
 	}
 }
 
@@ -296,19 +459,25 @@ func (e *Engine) RunningIntentTelemetryForPlanner(taskID string) []agent.IntentT
 	out := make([]agent.IntentTelemetryInfo, len(snaps))
 	for i, s := range snaps {
 		out[i] = agent.IntentTelemetryInfo{
-			IntentID:          s.IntentID,
-			Worker:            s.Worker,
-			PinnedProfileID:   s.PinnedProfileID,
-			RunningSeconds:    s.RunningSeconds,
-			IdleSeconds:       s.IdleSeconds,
-			ToolCalls:         s.ToolCalls,
-			ToolErrors:        s.ToolErrors,
-			ConsecutiveErrors: s.ConsecutiveErrors,
-			RepeatedToolCalls: s.RepeatedToolCalls,
-			FactsWritten:      s.FactsWritten,
-			FindingsWritten:   s.FindingsWritten,
-			Alerts:            s.Alerts,
-			EscalationStage:   s.EscalationStage,
+			IntentID:                 s.IntentID,
+			Worker:                   s.Worker,
+			Lane:                     s.Lane,
+			TargetHost:               s.TargetHost,
+			PinnedProfileID:          s.PinnedProfileID,
+			RunningSeconds:           s.RunningSeconds,
+			IdleSeconds:              s.IdleSeconds,
+			SinceLastProgressSeconds: s.SinceLastProgressSeconds,
+			ToolCalls:                s.ToolCalls,
+			ToolCallsSinceProgress:   s.ToolCallsSinceProgress,
+			ToolErrors:               s.ToolErrors,
+			ConsecutiveErrors:        s.ConsecutiveErrors,
+			RepeatedToolCalls:        s.RepeatedToolCalls,
+			FactsWritten:             s.FactsWritten,
+			FindingsWritten:          s.FindingsWritten,
+			CheckInMinutes:           s.CheckInMinutes,
+			CheckInCount:             s.CheckInCount,
+			Alerts:                   s.Alerts,
+			EscalationStage:          s.EscalationStage,
 		}
 	}
 	return out

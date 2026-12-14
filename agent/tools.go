@@ -485,13 +485,27 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 		if tm, ok := tmByIntent[n.ID]; ok {
+			if tm.Lane != "" {
+				runningCompact[i]["lane"] = tm.Lane
+			}
+			if tm.TargetHost != "" {
+				runningCompact[i]["target_host"] = tm.TargetHost
+			}
 			runningCompact[i]["running_seconds"] = tm.RunningSeconds
 			runningCompact[i]["idle_seconds"] = tm.IdleSeconds
+			runningCompact[i]["since_last_progress_seconds"] = tm.SinceLastProgressSeconds
 			runningCompact[i]["tool_calls"] = tm.ToolCalls
+			runningCompact[i]["tool_calls_since_progress"] = tm.ToolCallsSinceProgress
 			runningCompact[i]["tool_errors"] = tm.ToolErrors
 			runningCompact[i]["consecutive_errors"] = tm.ConsecutiveErrors
 			runningCompact[i]["repeated_tool_calls"] = tm.RepeatedToolCalls
 			runningCompact[i]["facts_written"] = tm.FactsWritten
+			if tm.CheckInMinutes > 0 {
+				runningCompact[i]["check_in_minutes"] = tm.CheckInMinutes
+			}
+			if tm.CheckInCount > 0 {
+				runningCompact[i]["check_in_count"] = tm.CheckInCount
+			}
 			if len(tm.Alerts) > 0 {
 				runningCompact[i]["alerts"] = tm.Alerts
 			}
@@ -584,6 +598,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	var retractedFacts []map[string]any
 	for _, n := range factNodes {
+		if isAssetTriagePayload(n.Payload) {
+			continue // Planner 语义评级节点直出在 chain_view.value_tier，不占 recent_facts 窗口
+		}
 		if n.State == db.StateFactRetracted {
 			if len(retractedFacts) < 6 {
 				rm := compactNode(n)
@@ -697,18 +714,33 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					if lbl == "" {
 						lbl = strings.TrimSpace(a.AppName)
 					}
-					assetMeta[a.ID] = chainAssetMeta{
+					meta := chainAssetMeta{
 						ID:           a.ID,
 						Type:         a.Type,
 						Label:        lbl,
 						Technologies: a.Technologies,
 					}
+					if a.StatusCode != nil {
+						meta.StatusCode = *a.StatusCode
+					}
+					if a.Port != nil {
+						meta.Port = *a.Port
+					}
+					assetMeta[a.ID] = meta
 				}
 			}
 		}
 	}
-	if chain := buildLayeredChainView(all, factNodes, vulnNodes, edges, nodeAnchors, tmByIntent, assetMeta, untestedMeta); len(chain) > 0 {
+	triageMap, _ := t.ts.AssetTriageMap()
+	chain, unscoredInbox := buildLayeredChainView(all, factNodes, vulnNodes, edges, nodeAnchors, tmByIntent, assetMeta, untestedMeta, triageMap)
+	if len(chain) > 0 {
 		out["chain_view"] = chain
+	}
+	if len(unscoredInbox) > 0 {
+		out["unscored_inbox"] = unscoredInbox
+	}
+	if clues := extractCrossAssetClues(factNodes, nodeAnchors, 8); len(clues) > 0 {
+		out["cross_asset_clues"] = clues
 	}
 	if t.listProfiles != nil {
 		if profs := t.listProfiles(); len(profs) > 1 {
@@ -1244,15 +1276,21 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary         string             `json:"summary"`
-	AssetIDs        []json.RawMessage  `json:"asset_ids"`
-	ParentIDs       []json.RawMessage  `json:"parent_ids"`
-	ExperienceRefs  []db.ExperienceRef `json:"experience_refs"`
-	Priority        int                `json:"priority"`
-	PinnedProfileID json.RawMessage    `json:"pinned_profile_id"`
-	ModelReason     string             `json:"model_reason"`
-	BudgetTier      string             `json:"budget_tier"`
-	RunSeconds      json.RawMessage    `json:"run_seconds"`
+	Summary          string             `json:"summary"`
+	AssetIDs         []json.RawMessage  `json:"asset_ids"`
+	ParentIDs        []json.RawMessage  `json:"parent_ids"`
+	ExperienceRefs   []db.ExperienceRef `json:"experience_refs"`
+	Priority         int                `json:"priority"`
+	PinnedProfileID  json.RawMessage    `json:"pinned_profile_id"`
+	ModelReason      string             `json:"model_reason"`
+	BudgetTier       string             `json:"budget_tier"`
+	RunSeconds       json.RawMessage    `json:"run_seconds"`
+	Lane             string             `json:"lane"`
+	HostLock         *bool              `json:"host_lock"`
+	TargetHost       string             `json:"target_host"`
+	CheckInMinutes   json.RawMessage    `json:"check_in_minutes"`
+	AssetValueTier   string             `json:"asset_value_tier"`
+	AssetValueReason string             `json:"asset_value_reason"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1283,6 +1321,18 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 		pinnedModel = model
 	}
 	budgetTier, runSeconds, err := NormalizeIntentBudget(it.BudgetTier, int(pid(it.RunSeconds)))
+	if err != nil {
+		return 0, err
+	}
+	lane, hostLock, err := NormalizeIntentLane(it.Lane, budgetTier, it.HostLock)
+	if err != nil {
+		return 0, err
+	}
+	checkInMin, err := NormalizeCheckInMinutes(int(pid(it.CheckInMinutes)))
+	if err != nil {
+		return 0, err
+	}
+	assetTier, err := NormalizeAssetValueTier(it.AssetValueTier)
 	if err != nil {
 		return 0, err
 	}
@@ -1357,6 +1407,24 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if runSeconds > 0 {
 		payload["run_seconds"] = runSeconds
 	}
+	if lane != "" {
+		payload["lane"] = lane
+	}
+	if hostLock || it.HostLock != nil {
+		payload["host_lock"] = hostLock
+	}
+	if h := strings.TrimSpace(it.TargetHost); h != "" {
+		payload["target_host"] = h
+	}
+	if checkInMin > 0 {
+		payload["check_in_minutes"] = checkInMin
+	}
+	if assetTier != "" && len(anchors) > 0 {
+		reason := truncateRunes(strings.TrimSpace(it.AssetValueReason), 140)
+		for _, aid := range anchors {
+			_, _ = t.ts.UpsertAssetTriage(aid, assetTier, reason, "planner")
+		}
+	}
 	if len(parents) == 0 {
 		if origin, _ := t.ts.OriginFactID(); origin > 0 {
 			parents = []int64{origin}
@@ -1383,8 +1451,14 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"priority":          intp("优先级 0-10，默认5"),
 			"pinned_profile_id": idp("可选：主动模型分级。指定执行本意图的 LLM profile id（来自 llm_profiles / list_llm_profiles）；常规任务留空走默认档，复杂攻坚或弱模型卡住时升档强模型/跨厂商模型"),
 			"model_reason":      str("可选：传 pinned_profile_id 时简要说明升档/换模型理由"),
-			"budget_tier":       map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "可选：动态超时档位。quick=600s(10m 轻探)、standard=1200s(20m 常规)、deep=2400s(40m 深挖/慢强模型)、endgame=3600s(60m 残局压轴)"},
-			"run_seconds":       intp("可选：精确指定本意图最大运行时长（180~3600 秒），优先级高于 budget_tier"),
+			"budget_tier":        map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "可选：动态超时档位。quick=600s(10m 轻探)、standard=1200s(20m 常规)、deep=2400s(40m 深挖/慢强模型)、endgame=3600s(60m 残局压轴)"},
+			"run_seconds":        intp("可选：精确指定本意图最大运行时长（180~3600 秒），优先级高于 budget_tier"),
+			"lane":               map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "可选：双车道调度标记。recon=广度轻探（可跨 Host 并发）；deep=单系统业务深挖（默认启用同 Host 互斥锁，防互踢登录态与打爆 WAF）"},
+			"host_lock":          map[string]any{"type": "boolean", "description": "可选：显式覆盖同 Host 互斥锁（lane=deep 默认 true，recon 默认 false）"},
+			"target_host":        str("可选：主目标主机/域名（未传时自动从 asset_ids 解析），用于同 Host 互斥锁与 WAF 冷却避让"),
+			"check_in_minutes":   intp("可选：自定义无进展复查闹钟间隔（5~60 分钟）；到点且期间无新确认事实时唤醒规划者自主拍板，运行时不替你做策略决定"),
+			"asset_value_tier":   map[string]any{"type": "string", "enum": []string{AssetTierS, AssetTierA, AssetTierB, AssetTierC, AssetTierIgnore}, "description": "可选：顺手给 asset_ids 写入语义 SRC 价值评级（S/A/B/C/ignore）"},
+			"asset_value_reason": str("可选：配合 asset_value_tier 的一句话语义依据"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if taskClockFrom(ctx).Final {
@@ -2522,6 +2596,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// active breakthrough deadlines within bounded caps.
 		t.retractFactTool(),
 		t.recordAssetNoteTool(),
+		t.triageAssetsTool(),
 		t.updatePlaybookTool(),
 		t.extendTaskDeadlineTool(),
 	}
