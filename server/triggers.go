@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -59,6 +60,10 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "触发器仅支持自定义 agent")
 		return
 	}
+	if a.Key == agent.ChainReviewerKey {
+		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，跨链路合成已由内置后台 Dreamer 接管")
+		return
+	}
 	var req triggerReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -98,6 +103,12 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	var req triggerReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	var ownerKey string
+	_ = pg.QueryRow(`SELECT agent_key FROM agent_triggers WHERE id=$1`, id).Scan(&ownerKey)
+	if ownerKey == agent.ChainReviewerKey && req.Enabled {
+		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，跨链路合成已由内置后台 Dreamer 接管")
 		return
 	}
 	if req.IntervalSec < 0 {

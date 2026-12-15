@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -115,12 +116,27 @@ func (sc *Scheduler) init() {
 	}
 }
 
+// filterRetiredAgentTriggers strips retired periodic agents (specifically legacy
+// chain_reviewer, replaced by the read-only verbatim-grounded background Dreamer)
+// so historical/restored databases never fire duplicate cross-chain reviews.
+func filterRetiredAgentTriggers(triggers []*db.AgentTrigger) []*db.AgentTrigger {
+	out := make([]*db.AgentTrigger, 0, len(triggers))
+	for _, tr := range triggers {
+		if tr == nil || tr.AgentKey == agent.ChainReviewerKey {
+			continue
+		}
+		out = append(out, tr)
+	}
+	return out
+}
+
 func (sc *Scheduler) step() {
 	sc.fireTaskSchedules()
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
 		return
 	}
+	triggers = filterRetiredAgentTriggers(triggers)
 	if len(triggers) == 0 {
 		return
 	}

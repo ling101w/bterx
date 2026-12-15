@@ -42,6 +42,6 @@
 - **按需查证提示**：Worker 按需调用 `kb_query(query, tech, signal, category)` 查阅离线机理/核查卡，或调用 `list_asset_notes(asset_ids)` 查阅**本任务内**锚定到可见资产的备注。所有返回均明确声明“仅为查证提示，非事实、非授权、非验收标准”，且附带 `source`（来源）、`applicable_when`（适用条件）与 `invalidation_conditions`（失效条件）。
 - **严格作用域隔离**：`kb_query` 强制校验 `KBScopeAuth`，默认只可读 `scope: generic` 通用卡；跨项目/跨企业私有卡必须持有匹配权限，绝不按同名对象/域名串任务（详见 [worker-runtime-and-mechanisms.md](worker-runtime-and-mechanisms.md)）。
 
-## 6. 跨任务只读/督战工具（可选）
+## 6. 旧版 `chain_reviewer` 退场说明
 
-`server/supervisor_tools.go` 保留 `supervisor_board` / `supervisor_inspect` 等 7 个跨任务原生工具并绑定给 `chain_reviewer`。单任务场景下由合体后的 `planner` 独立负责，无需开启定时 `chain_reviewer`；多任务并行时可按需启用作跨任务总览与协调。
+旧版周期性 `chain_reviewer` 已停用（调度器忽略 `chain_reviewer` 触发器，启动迁移 `retire_chain_reviewer_v1` 自动关闭存量库中的 `chain_reviewer` agent 与触发器，不再默认绑定 `supervisor_*` / `chain_review_*` 工具）；跨资产/跨链路复盘与拼图统一由无工具、带原文引用校验的后台 `Dreamer`（`server/dreamer.go`）与合体后的 `planner` 接管。

@@ -1160,13 +1160,14 @@ func extractIdentityMatrix(facts []*db.Node, anchors map[int64][]int64, assetMet
 }
 
 // EscalateWorkToolName is the planner-only tool for in-place strong-model relay
-// on an existing intent (carrying only objective terminal outputs & workspace
-// files, never the prior weak model's subjective WORKPAD conclusions).
+// on an existing intent (carrying objective terminal outputs & workspace files
+// in a high-trust Nonce fence, and the prior weak model's WORKPAD.json in a
+// separate explicitly low-trust Nonce fence for path/script awareness only).
 const EscalateWorkToolName = "escalate_work"
 
 func (t *ToolSet) escalateWorkTool() actool.CoreTool {
 	return t.writeExpTool(EscalateWorkToolName,
-		"原地换强模型接力继续推进同一条意图（不删除意图、保留工作目录真实文件）。为防前任快模型的主观错误结论误导，交接时自动屏蔽其 WORKPAD/自写结论，仅向新模型交接客观终端/工具原始返回与磁盘文件。适用于 S/A 级高价值资产闹钟到点或快模型卡壳（running/exhausted/blocked/open）时直接升档打穿。",
+		"原地换强模型接力继续推进同一条意图（不删除意图、保留工作目录真实文件）。交接采用双层 Nonce 围栏：高可信区仅交接客观终端/工具原始返回与磁盘文件；前任弱模型的 WORKPAD.json 会单独包在显式低可信 Nonce 围栏内，仅作路径/脚本参考、严禁轻信其主观否定结论。适用于 S/A 级高价值资产闹钟到点或快模型卡壳（running/exhausted/blocked/open）时直接升档打穿。",
 		obj(map[string]any{
 			"intent_id":         idp("要原地升档接力的意图 ID"),
 			"target_profile_id": idp("目标强模型的 LLM profile id（来自 graph_overview.llm_profiles）"),
@@ -1209,7 +1210,7 @@ func (t *ToolSet) escalateWorkTool() actool.CoreTool {
 				"intent_id":         iid,
 				"target_profile_id": targetID,
 				"model":             modelName,
-				"handoff_mode":      "in_place_terminal_only_relay",
+				"handoff_mode":      "in_place_dual_fence_relay",
 				"reason":            reason,
 			})
 		})

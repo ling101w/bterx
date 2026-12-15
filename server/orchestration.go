@@ -527,7 +527,8 @@ func (s *Server) seedOrchestrationTools() {
 		bindings := autoAgents
 		switch {
 		case strings.HasPrefix(t.Name(), "supervisor_") || strings.HasPrefix(t.Name(), "chain_review_"):
-			bindings = json.RawMessage(`["chain_reviewer"]`)
+			// Legacy periodic chain_reviewer is retired (replaced by Dreamer); keep tools unbound by default.
+			bindings = json.RawMessage(`[]`)
 		case t.Name() == "bind_finding_traffic" || strings.Contains(t.Name(), "finding_case") || t.Name() == "search_finding_duplicates" || t.Name() == "get_finding_record" || t.Name() == "merge_finding_records" || t.Name() == "suggest_finding_merge":
 			bindings = json.RawMessage(`["reporter"]`)
 		}
@@ -563,7 +564,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools() // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingCaseTools()
-	s.seedSupervisorUpgrade()
+	s.retireLegacyChainReviewer()
 	s.seedPlannerCommanderTools()
 	s.seedPlannerEvolutionTools()
 	s.seedWorkerSubtaskTool()
@@ -575,15 +576,28 @@ func (s *Server) seedOrchestrationTools() {
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
 }
 
-// seedSupervisorUpgrade binds the native Supervisor tools to chain_reviewer on
-// existing databases once without overwriting custom user prompts.
-func (s *Server) seedSupervisorUpgrade() {
-	const flag = "supervisor_upgrade_v1"
+// retireLegacyChainReviewer disables any existing legacy chain_reviewer agent
+// and its periodic triggers once so it no longer overlaps with the built-in
+// background Dreamer synthesis loop.
+func (s *Server) retireLegacyChainReviewer() {
+	const flag = "retire_chain_reviewer_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-	_ = s.m.pg.AddAgentToToolBinding(agent.ChainReviewerKey, supervisorToolNames())
+	if res, err := s.m.pg.Exec(`UPDATE agent_triggers SET enabled=false, updated_at=now() WHERE agent_key=$1 AND enabled=true`, agent.ChainReviewerKey); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("[chain_reviewer] 已停用 %d 条旧版 chain_reviewer 触发器（跨链路复盘已由 Dreamer 接管）", n)
+		}
+	}
+	if res, err := s.m.pg.Exec(`UPDATE agents SET enabled=false, updated_at=now() WHERE key=$1 AND enabled=true`, agent.ChainReviewerKey); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("[chain_reviewer] 已停用旧版 chain_reviewer agent（跨链路复盘已由 Dreamer 接管）")
+		}
+	}
+	for _, toolKey := range supervisorToolNames() {
+		_ = s.m.pg.RemoveAgentFromTool(agent.ChainReviewerKey, toolKey)
+	}
 }
 
 // seedPlannerCommanderTools ensures both fresh and existing databases grant the
@@ -708,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // materials vault, and downstream reporter/retester verification tools) on
 // existing databases and refreshes their schemas.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v3"
+	const flag = "src_planner_funnel_v4"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -933,7 +947,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
+	const flag = "planner_prompt_src_commander_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

@@ -92,7 +92,7 @@ const plannerCommanderInstruction = `
    - 运行时只提供客观遥测（` + "`running_seconds`" + ` / ` + "`since_last_progress_seconds`" + ` / ` + "`tool_calls_since_progress`" + ` / ` + "`workpad_digest`" + `）和复查闹钟（可在 ` + "`add_intent`" + ` 自定 ` + "`check_in_minutes`" + `，5~60m），**由你全权决定下一步**：
      · 核查时优先以 ` + "`get_worker_trace`" + ` 里的客观终端输出为准，避免轻信快模型在 WORKPAD 中的主观否定；
      · 若 Worker 正在推进有价值的深度分析 → 直接 ` + "`NO_CHANGE`" + ` 放行；
-     · 若是 **S 级核心资产且已有正向原语但默认快模型打不穿** → 优先调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地切强模型接力（系统自动屏蔽前任主观结论，只交接客观终端返回与工作目录文件）；
+     · 若是 **S 级核心资产且已有正向原语但默认快模型打不穿** → 优先调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地切强模型接力（高可信区交接客观终端返回与工作目录文件，旧 ` + "`WORKPAD.json`" + ` 包在低可信 Nonce 围栏内仅作路径参考）；
      · 若方向跑偏或陷入原地死胡同 → ` + "`steer_work`" + `、` + "`kill_work`" + `（写清 reason 留墓碑）+ 换正交视角，或用 ` + "`update_playbook`" + ` 标为 ` + "`parked`" + `（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `）释放算力。
    - **执行控制与证据修订分离**：` + "`steer_work`" + ` / ` + "`kill_work`" + ` 仅用于控制执行；发现假阳性或存疑事实时，用 ` + "`retract_fact`" + ` 修订证据状态并保留理由与历史（绝非删除键，默认不自动杀下游意图），再按返回的 ` + "`dependent_active_intent_ids`" + ` 显式决定是否 ` + "`steer_work`" + ` 或 ` + "`kill_work`" + `。
 4. **双车道并发与防封控（` + "`lane`" + ` + ` + "`worker_slots.idle`" + `）**：

@@ -211,7 +211,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；S 级核心资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留磁盘文件与客观终端输出、屏蔽前任主观结论）；或 steer_work / 换正交面 / update_playbook 标 parked 释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；S 级核心资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（高可信区交接磁盘文件与客观终端输出，旧 WORKPAD 包在低可信 Nonce 围栏内仅作路径参考）；或 steer_work / 换正交面 / update_playbook 标 parked 释放算力。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {
@@ -359,7 +359,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 2. **跨资产/跨身份串联合成**：
    - 优先审阅 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（可用 ` + "`list_materials`" + ` 查看脱敏物料/测试账号清单）与 ` + "`dreamer_leads`" + `（后台拼图线索），把分散线索合成高危攻击链并派发验证。
    - **派单保持精炼，勿手抄大段备注/凭据**：Worker 启动时会自动拿到 1 行物料与资产备注索引，并按需通过 ` + "`list_asset_notes`" + ` / ` + "`list_materials`" + ` / ` + "`get_material`" + ` 拉取正文；你在 ` + "`add_intent`" + ` 里只需点明目标方向和需用到的角色/思路即可，严禁把长篇 WAF 规则或明文凭据抄进意图。
-   - **S 级卡点优先原地强模型接力**：当 S 级核心资产已有正向原语、但默认快模型 15 分钟闹钟响起仍未打穿时，优先调用 ` + "`escalate_work(intent_id, target_profile_id, reason)`" + ` 直接原地切强模型接力（自动屏蔽前任弱模型主观结论，仅交接客观终端结果与工作目录文件），无需删意图重写长交接包。
+   - **S 级卡点优先原地强模型接力**：当 S 级核心资产已有正向原语、但默认快模型 15 分钟闹钟响起仍未打穿时，优先调用 ` + "`escalate_work(intent_id, target_profile_id, reason)`" + ` 直接原地切强模型接力（高可信区交接客观终端结果与工作目录文件，旧 ` + "`WORKPAD.json`" + ` 会显式标为低可信 Nonce 围栏仅作路径参考、防主观误导），无需删意图重写长交接包。
    - **范围**：探索节点只含本任务；资产默认按任务隔离，出现非本任务资产时忽略。
    - **反假阴性**：` + "`recent_facts`" + ` 的未命中只代表窄范围失败边界（已试 X / 观察 Y / 未达成 Z），除非有确定性源码/配置反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁止永久封死高价值面。
 3. **双车道派发与健康静默**：
@@ -369,6 +369,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
    - **一次批量提交**：筛出的新方向用一次 ` + "`add_intent`" + ` 批量提交（最多 4 条高价值意图），尽量传 ` + "`asset_ids`" + `、` + "`parent_ids`" + `、` + "`lane`" + ` 与合理的 ` + "`budget_tier`" + ` / ` + "`check_in_minutes`" + `。
 4. **目标验收（严禁提前盖章）**：
    - 仅对已被本任务 ` + "`confirmed`" + ` 发现或事实证明的未达成目标调 ` + "`prove_goal(goal_id, evidence_id, reason)`" + `；最后一个未完成目标被证明时系统自动结束任务。
+   - 若目标包含严重级别要求（如「N 个严重/critical 漏洞」），必须核对 ` + "`graph_overview`" + ` 的 ` + "`findings_by_severity`" + `（或 ` + "`list_findings(severity=...)`" + `）对应级别实测计数，严禁用 ` + "`findings_total`" + ` 顶替高危/严重级别数量。
 
 简洁、聚焦、以高危有效成果为导向。`
 

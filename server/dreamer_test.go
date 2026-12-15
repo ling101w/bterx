@@ -116,3 +116,15 @@ func TestEscalateWorkAndWorkerFullMITMSettingPG(t *testing.T) {
 		t.Fatalf("expected exhausted intent #%d requeued open with profile 11, got state=%q pin=%d err=%v", iid2, n2.State, intentPinnedProfileID(n2), err)
 	}
 }
+
+func TestLegacyChainReviewerRetired(t *testing.T) {
+	in := []*db.AgentTrigger{
+		{ID: 1, AgentKey: "reporter", Enabled: true},
+		{ID: 2, AgentKey: agent.ChainReviewerKey, Enabled: true, IntervalSec: 900},
+		{ID: 3, AgentKey: "custom_audit", Enabled: true},
+	}
+	got := filterRetiredAgentTriggers(in)
+	if len(got) != 2 || got[0].AgentKey != "reporter" || got[1].AgentKey != "custom_audit" {
+		t.Fatalf("expected chain_reviewer trigger filtered out, got %+v", got)
+	}
+}

@@ -48,7 +48,7 @@ var (
 	AbortKilledByPlanner = cause("killed_by_planner", "规划者终止了这条意图",
 		"规划者调用 kill_work 主动终止了这条意图，通常表示方向跑偏或已无继续价值；意图会标记为 stopped，不会自动重新领取")
 	AbortEscalateRelay = cause("escalate_relay", "规划者原地升档强模型接力",
-		"规划者调用 escalate_work 将当前运行中的意图原地移交给更强模型接力；意图不删除、退回 frontier(open) 由强模型立刻领取，且仅交接原始终端/工具返回与磁盘产物，屏蔽前任弱模型主观结论")
+		"规划者调用 escalate_work 将当前运行中的意图原地移交给更强模型接力；意图不删除、退回 frontier(open) 由强模型立刻领取，高可信区交接原始终端/工具返回与磁盘产物，前任 WORKPAD.json 包在低可信 Nonce 围栏内仅作路径参考")
 	AbortWatchdogRecycle = cause("watchdog_recycle", "Watchdog 检测到静默/挂死并自动重启",
 		"零策略 Watchdog 检测到该意图长时间无活动或会话异常挂死，已中止当前卡死会话；未达重启上限时会自动退回 frontier 由新 Worker 接续，达到上限则标记 blocked 移交规划者")
 	AbortWatchdogLoopStop = cause("watchdog_loop_stop", "Watchdog 检测到死循环并直接交回规划者",
