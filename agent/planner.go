@@ -34,6 +34,7 @@ type Planner struct {
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
 	workerCapacity    func() int                             // total worker slots provisioned for this task
 	extendDeadline    func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
+	dreamerProposals  func() []DreamerProposal               // latest read-only background Dreamer leads
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
@@ -93,6 +94,9 @@ func (p *Planner) SetProxyProvider(fn func() string) { p.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
+
+// SetDreamerProposals wires latest read-only background synthesis leads into graph_overview.
+func (p *Planner) SetDreamerProposals(fn func() []DreamerProposal) { p.dreamerProposals = fn }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
@@ -210,6 +214,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【Host 风控/WAF 冷却】意图 #%d（%s）：%s —— 引擎已将该 Host 置入冷却期，claimNext 将自动跳过该 Host 的排队意图。请优先把算力切向其他健康高价值资产，或用 record_asset_note 沉淀触发特征与规避规范。", ev.IntentID, sm, ev.Detail))
 		case "revisit_triggered":
 			b.WriteString(fmt.Sprintf("\n- 【挂起分支重开条件命中】%s —— 此前标为 parked 的高价值假设前置条件已满足，请核对最新事实决定是否立即 add_intent 复开推进。", ev.Detail))
+		case "dreamer_advice":
+			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证或撤回冲突事实。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
@@ -345,7 +351,8 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
    - 先看预取的 ` + "`graph_overview`" + `（含 ` + "`unscored_inbox`" + `、` + "`chain_view`" + `、` + "`cross_asset_clues`" + `、` + "`running_intents`" + `、` + "`recent_facts`" + `、` + "`finding_list`" + `、` + "`goals`" + `）。
    - 对 ` + "`unscored_inbox`" + ` 里新发现的资产，结合业务语义与暴露面用 ` + "`triage_assets`" + `（或在 ` + "`add_intent`" + ` 中填 ` + "`asset_value_tier`" + `）定级：` + "`S/A`" + `（核心业务/鉴权越权/边缘后台/高危接口，重仓深挖）、` + "`B/C`" + `（次要）、` + "`ignore`" + `（静态/CDN/纯展示噪音，显式剪枝）。
 2. **跨资产/跨身份串联合成**：
-   - 优先审阅 ` + "`cross_asset_clues`" + `（有效凭据/Session、JS 泄露内部 API、共享框架、WAF 特征），把分散在不同资产的线索合成高危攻击链并派发验证。
+   - 优先审阅 ` + "`cross_asset_clues`" + `（有效凭据/Session、JS 泄露内部 API、共享框架、WAF 特征）、` + "`identity_matrix`" + `（` + "`multi_identity_ready=true`" + ` 时主动派发双身份 IDOR/BOLA ` + "`diff_identity`" + ` 核验）与 ` + "`dreamer_leads`" + `（只读跨资产建议），把分散线索合成高危攻击链并派发验证。
+   - 漏洞验真交由纯代码 Proof-Carrying 验真器把关：优先基于 ` + "`verification_status=\"verified_by_code\"`" + ` 的成果向下串联升级危害；若发现 ` + "`deterministic_reject`" + `，不可据此证明目标或串联利用。
    - **范围**：探索节点只含本任务；资产默认按任务隔离，出现非本任务资产时忽略。
    - **反假阴性**：` + "`recent_facts`" + ` 的未命中只代表窄范围失败边界（已试 X / 观察 Y / 未达成 Z），除非有确定性源码/配置反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁止永久封死高价值面。
 3. **双车道派发与健康静默**：
@@ -396,6 +403,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.runningTelemetry = p.runningTelemetry
 	tsx.workerCapacity = p.workerCapacity
 	tsx.extendDeadline = p.extendDeadline
+	tsx.dreamerProposals = p.dreamerProposals
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -499,9 +507,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
 	// Final review must not reconcile the playbook or request new work.
+	// ADR-001: frame target/worker-derived overview, triggers, and playbook data
+	// inside a per-message crypto/rand nonce envelope so untrusted responses
+	// cannot inject planner instructions.
+	env := newDataEnvelope()
 	var input string
 	if tc.Final {
-		input = "本轮仅核对已有证据并记录最终判定。不得新增、终止或干预工作，不得扩展范围或延长时间。" + situational
+		input = "本轮仅核对已有证据并记录最终判定。不得新增、终止或干预工作，不得扩展范围或延长时间。" +
+			env.intro() + "\n\n" + env.wrap("situational_overview", situational)
 	} else {
 		lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
 		if len(triggers) == 0 {
@@ -515,8 +528,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变以保 Prefix Cache；
 		// 每次唤醒把最新 PLAYBOOK.json 尾挂在最新事件快照消息尾部（并自动刷新 shared_index 与清理已解决目标）。
 		playbook, prunedTargets, _ := ReconcilePlaybook(p.workDir, taskDir, ts)
-		input = lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。若目标未达成且当前无 open/running 意图（frontier_open=0 且 running_intents 为空），请优先派发未覆盖的新方向；若确因缺少前置条件或所有已知方向已证伪而无合理新意图，调用 planner_decision 如实说明原因，禁止编造重复或无意义意图。" +
-			renderPlaybookTail(playbook, prunedTargets)
+		input = lead + env.intro() + "\n\n" +
+			env.wrap("situational_overview", situational) +
+			"\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。若目标未达成且当前无 open/running 意图（frontier_open=0 且 running_intents 为空），请优先派发未覆盖的新方向；若确因缺少前置条件或所有已知方向已证伪而无合理新意图，调用 planner_decision 如实说明原因，禁止编造重复或无意义意图。\n" +
+			env.wrap("playbook", renderPlaybookTail(playbook, prunedTargets))
 	}
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。

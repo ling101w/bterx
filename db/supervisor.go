@@ -482,3 +482,63 @@ func IntentRuntimeInt(node *Node, key string) int {
 	}
 	return 0
 }
+
+// SetNodeVerification persists a structured deterministic verification verdict
+// under exploration_nodes.payload.verification for a finding or fact node.
+func (s *ExplorationStore) SetNodeVerification(nodeID int64, verdict any) error {
+	if s == nil || s.db == nil || nodeID <= 0 || verdict == nil {
+		return nil
+	}
+	raw, err := json.Marshal(verdict)
+	if err != nil {
+		return err
+	}
+	raw = jsonbClean(raw)
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = jsonb_set(
+	COALESCE(payload, '{}'::jsonb),
+	'{verification}',
+	$1::jsonb,
+	true
+)
+WHERE id=$2 AND exploration_id=$3`, string(raw), nodeID, s.expID)
+	return err
+}
+
+// RecentWorkerActivities returns the latest bounded non-empty worker activities
+// for background read-only synthesis (Dreamer).
+func (s *ExplorationStore) RecentWorkerActivities(limit int) ([]Activity, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 40 {
+		limit = 24
+	}
+	rows, err := s.db.Query(`
+SELECT id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,''), COALESCE(detail,''), created_at
+FROM activity
+WHERE exploration_id=$1
+  AND COALESCE(worker,'') NOT IN ('', 'planner', 'watchdog', 'dreamer')
+  AND COALESCE(kind,'') IN ('tool_result', 'text', 'result')
+  AND (COALESCE(summary,'') <> '' OR COALESCE(detail,'') <> '')
+ORDER BY id DESC
+LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Activity
+	for rows.Next() {
+		var a Activity
+		var nodeID sql.NullInt64
+		if err := rows.Scan(&a.ID, &nodeID, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary, &a.Detail, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		if nodeID.Valid {
+			v := nodeID.Int64
+			a.NodeID = &v
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

@@ -13,7 +13,8 @@ import (
 const eligibleEvidenceSQL = `e.kind IN ('fact','finding')
 	AND e.state='confirmed'
 	AND COALESCE(e.payload->>'asset_note','') <> 'true'
-	AND COALESCE(e.payload->>'asset_triage','') <> 'true'`
+	AND COALESCE(e.payload->>'asset_triage','') <> 'true'
+	AND COALESCE(e.payload->'verification'->>'status','') <> 'deterministic_reject'`
 
 // g is the goal being checked. Test the current evidence, not just the edge:
 // a fact can be retracted after the original proof was recorded.

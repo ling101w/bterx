@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -728,7 +729,18 @@ func buildLayeredChainView(
 		}
 		b := getBranch(n)
 		if len(b.Findings) < 3 {
-			b.Findings = append(b.Findings, fmt.Sprintf("#%d %s", n.ID, truncateRunes(payloadStr(n.Payload, "summary"), 72)))
+			verStatus := ""
+			var fp map[string]any
+			if json.Unmarshal(n.Payload, &fp) == nil {
+				if vm, ok := fp["verification"].(map[string]any); ok {
+					verStatus, _ = vm["status"].(string)
+				}
+			}
+			tag := ""
+			if verStatus != "" {
+				tag = "[" + verStatus + "] "
+			}
+			b.Findings = append(b.Findings, fmt.Sprintf("#%d %s%s", n.ID, tag, truncateRunes(payloadStr(n.Payload, "summary"), 72)))
 			b.priorityScore += 10
 		}
 	}
@@ -1004,4 +1016,145 @@ func extractCrossAssetClues(facts []*db.Node, anchors map[int64][]int64, capN in
 		out = append(out, entry)
 	}
 	return out
+}
+
+// IdentityMatrixEntry is a secret-free descriptor of one observed test identity
+// or session surfaced in graph_overview so Planner knows when multi-identity
+// authorization / IDOR / BOLA testing is unlocked.
+type IdentityMatrixEntry struct {
+	Role     string `json:"role"`
+	AuthType string `json:"auth_type"`
+	Scope    string `json:"scope,omitempty"`
+	FactID   int64  `json:"fact_id"`
+	Summary  string `json:"summary"`
+}
+
+// IdentityMatrixView summarizes available sanitized identities across the task.
+type IdentityMatrixView struct {
+	MultiIdentityReady bool                  `json:"multi_identity_ready"`
+	Roles              []string              `json:"roles"`
+	Identities         []IdentityMatrixEntry `json:"identities"`
+}
+
+var identitySecretRedactors = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
+	regexp.MustCompile(`(?i)\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+	regexp.MustCompile(`(?i)((?:cookie|sessionid|jsessionid|phpsessid|token|api[_-]?key|password|passwd|secret)\s*[:=]\s*)[^\s;,\]"']{4,}`),
+}
+
+func redactIdentitySummary(s string) string {
+	out := s
+	for i, re := range identitySecretRedactors {
+		if i == 1 {
+			out = re.ReplaceAllString(out, "[JWT_REDACTED]")
+		} else {
+			out = re.ReplaceAllString(out, "${1}[REDACTED]")
+		}
+	}
+	return truncateRunes(strings.TrimSpace(out), 120)
+}
+
+func inferIdentityRoleAndAuth(text string) (role, authType string, ok bool) {
+	low := strings.ToLower(text)
+	switch {
+	case strings.Contains(low, "jwt") || strings.Contains(low, "bearer"):
+		authType = "jwt"
+	case strings.Contains(low, "cookie") || strings.Contains(low, "jsessionid") || strings.Contains(low, "phpsessid") || strings.Contains(low, "session"):
+		authType = "cookie_session"
+	case strings.Contains(low, "api_key") || strings.Contains(low, "apikey") || strings.Contains(low, "x-api-key") || strings.Contains(low, "ak/sk") || strings.Contains(low, "accesskey"):
+		authType = "api_key"
+	case strings.Contains(low, "oauth") || strings.Contains(low, "sso"):
+		authType = "oauth_sso"
+	case strings.Contains(low, "token") || strings.Contains(low, "凭据") || strings.Contains(low, "登录态") || strings.Contains(low, "账号") || strings.Contains(low, "已登录") || strings.Contains(low, "credential"):
+		authType = "session"
+	default:
+		return "", "", false
+	}
+	// Reject pure negative statements ("无登录态" / "failed to login" / "401 unauthenticated only").
+	for _, neg := range []string{"无登录态", "暂无账号", "无法登录", "登录失败", "没有凭据", "no valid session", "no credential", "login failed"} {
+		if strings.Contains(low, neg) {
+			return "", "", false
+		}
+	}
+	switch {
+	case strings.Contains(low, "admin") || strings.Contains(low, "管理员") || strings.Contains(low, "超管") || strings.Contains(low, "root"):
+		role = "admin"
+	case strings.Contains(low, "user_b") || strings.Contains(low, "account_b") || strings.Contains(low, "账号b") || strings.Contains(low, "用户b") || strings.Contains(low, "第二个账号") || strings.Contains(low, "second account") || strings.Contains(low, "tenant_b"):
+		role = "user_b"
+	case strings.Contains(low, "user_a") || strings.Contains(low, "account_a") || strings.Contains(low, "账号a") || strings.Contains(low, "用户a") || strings.Contains(low, "tenant_a"):
+		role = "user_a"
+	case strings.Contains(low, "merchant") || strings.Contains(low, "商户") || strings.Contains(low, "seller"):
+		role = "merchant"
+	case strings.Contains(low, "operator") || strings.Contains(low, "运营") || strings.Contains(low, "ops"):
+		role = "operator"
+	case strings.Contains(low, "guest") || strings.Contains(low, "匿名") || strings.Contains(low, "unauth"):
+		role = "unauth"
+	default:
+		role = "user"
+	}
+	return role, authType, true
+}
+
+// extractIdentityMatrix aggregates sanitized available identities from
+// confirmed facts so Planner can spot when multi-account IDOR/BOLA testing is ready.
+func extractIdentityMatrix(facts []*db.Node, anchors map[int64][]int64, assetMeta map[int64]chainAssetMeta) *IdentityMatrixView {
+	const maxEntries = 8
+	var entries []IdentityMatrixEntry
+	roleSet := map[string]bool{}
+	seenKey := map[string]bool{}
+	for _, n := range facts {
+		if len(entries) >= maxEntries {
+			break
+		}
+		if n == nil || n.State != db.StateFactConfirmed || isAssetTriagePayload(n.Payload) {
+			continue
+		}
+		var fp map[string]any
+		if json.Unmarshal(n.Payload, &fp) != nil {
+			continue
+		}
+		sm, _ := fp["summary"].(string)
+		sm = strings.TrimSpace(sm)
+		if sm == "" {
+			continue
+		}
+		role, authType, ok := inferIdentityRoleAndAuth(sm)
+		if !ok {
+			continue
+		}
+		scope := ""
+		if aids := anchors[n.ID]; len(aids) > 0 {
+			if meta, ok := assetMeta[aids[0]]; ok && meta.Label != "" {
+				scope = meta.Label
+			} else {
+				scope = fmt.Sprintf("asset#%d", aids[0])
+			}
+		}
+		key := role + "\x00" + authType + "\x00" + scope
+		if seenKey[key] {
+			continue
+		}
+		seenKey[key] = true
+		roleSet[role] = true
+		entries = append(entries, IdentityMatrixEntry{
+			Role:     role,
+			AuthType: authType,
+			Scope:    scope,
+			FactID:   n.ID,
+			Summary:  redactIdentitySummary(sm),
+		})
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	roles := make([]string, 0, len(roleSet))
+	for r := range roleSet {
+		roles = append(roles, r)
+	}
+	sort.Strings(roles)
+	return &IdentityMatrixView{
+		MultiIdentityReady: len(roles) >= 2 || len(entries) >= 2,
+		Roles:              roles,
+		Identities:         entries,
+	}
 }

@@ -2619,15 +2619,25 @@ func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
 // deadline while workers are still active, so a long heartbeat cannot sleep
 // past the deadline when a near-complete breakthrough needs extend_task_deadline.
 func (t *Task) NotifyPreDeadline(remainingSeconds int) {
+	t.NotifyPreDeadlineFor(0, remainingSeconds)
+}
+
+// NotifyPreDeadlineFor deduplicates pre-deadline wakes per deadline timestamp so
+// extending a task deadline always allows one fresh pre-deadline check-in.
+func (t *Task) NotifyPreDeadlineFor(deadlineUnix int64, remainingSeconds int) {
 	if remainingSeconds <= 0 {
 		return
+	}
+	dedupKey := "pre_deadline"
+	if deadlineUnix > 0 {
+		dedupKey = fmt.Sprintf("pre_deadline:%d", deadlineUnix)
 	}
 	t.enqueueRuntimeTrigger(
 		agent.TriggerEvent{
 			Kind:   "pre_deadline",
 			Detail: fmt.Sprintf("距离任务截止仅剩约 %d 秒", remainingSeconds),
 		},
-		"pre_deadline",
+		dedupKey,
 		2*time.Minute,
 	)
 }
@@ -2714,6 +2724,23 @@ func (t *Task) NotifyRevisitTriggered(detail string) {
 		},
 		fmt.Sprintf("revisit:%s", strings.ToLower(detail)),
 		2*time.Minute,
+	)
+}
+
+// NotifyDreamerAdvice wakes Planner when background read-only Dreamer synthesis
+// uncovers actionable cross-asset chain advice or contradicting facts.
+func (t *Task) NotifyDreamerAdvice(detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "dreamer_advice",
+			Detail: detail,
+		},
+		"dreamer_advice",
+		5*time.Minute,
 	)
 }
 

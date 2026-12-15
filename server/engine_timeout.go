@@ -270,7 +270,7 @@ func (e *Engine) maybeNotifyPreDeadline(t *Task, dl int64, remaining time.Durati
 		remSec = 1
 	}
 	log.Printf("[deadline] task %s 距截止仅剩 %ds，触发终局前续时检查唤醒", t.ID, remSec)
-	t.NotifyPreDeadline(remSec)
+	t.NotifyPreDeadlineFor(dl, remSec)
 	return true
 }
 

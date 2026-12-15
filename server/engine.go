@@ -167,12 +167,15 @@ type Engine struct {
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
+	dreamerStates    sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
+	dreamerInFlight  sync.Map // taskID -> bool, single-flight guard for background Dreamer
 	watchdogInterval     time.Duration
 	plannerRetryBackoffs []time.Duration // nil = default plannerErrorRetryBackoffs
 	onCoordinatorPaused  func(taskID string, consecutiveErrs int, reason string)
 	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
 	sameFamilyRotate     func(pinnedID int64) (int64, string)
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
+	dreamerProvider      func() (llm.Provider, string)
 }
 
 type hostCooldownEntry struct {
@@ -223,7 +226,7 @@ func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActive
 		switch ev.Kind {
 		case "done", "finding", "probe_alert", "progress_checkin", "escalation_ladder",
 			"goal", "hint", "goal_deleted", "goal_edited", "cancelled",
-			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout":
+			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout", "dreamer_advice":
 			return false
 		}
 	}
@@ -376,6 +379,8 @@ func (e *Engine) StopTask(taskID string) {
 	e.slotPlans.Delete(taskID)
 	e.lastZombieCheck.Delete(taskID)
 	e.lastQuotaReopen.Delete(taskID)
+	e.dreamerStates.Delete(taskID)
+	e.dreamerInFlight.Delete(taskID)
 	e.slotState.Range(func(key, _ any) bool {
 		keyText, ok := key.(string)
 		if ok && strings.HasPrefix(keyText, taskID+"/") {
@@ -1523,6 +1528,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 					}
 				}
 			}
+			e.maybeTriggerDreamer(ctx, t)
 		}
 		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))

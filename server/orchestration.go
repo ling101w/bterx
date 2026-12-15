@@ -704,20 +704,24 @@ func (s *Server) seedPlannerDeadlineTool() {
 	}
 }
 
-// seedSRCPlannerTools binds triage_assets to planner on existing databases and
-// refreshes add_intent / update_playbook / triage_assets schemas for SRC
-// semantic triage, dual-lane host-lock scheduling, and conditional parking.
+// seedSRCPlannerTools binds SRC P1/P2 tools (triage_assets, verify_poc,
+// diff_identity) on existing databases and refreshes schemas for add_intent,
+// update_playbook, triage_assets, verify_poc, and report_finding.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v1"
+	const flag = "src_planner_funnel_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-	_ = s.m.pg.AddAgentToToolBinding("planner", []string{agent.TriageAssetsToolName})
+	_ = s.m.pg.AddAgentToToolBinding("planner", []string{agent.TriageAssetsToolName, "diff_identity"})
+	_ = s.m.pg.AddAgentToToolBinding("worker", []string{agent.VerifyPoCToolName, "diff_identity"})
+	_ = s.m.pg.AddAgentToToolBinding("retester", []string{"diff_identity"})
 	refreshKeys := map[string]bool{
 		agent.TriageAssetsToolName: true,
+		agent.VerifyPoCToolName:    true,
 		"add_intent":               true,
 		"update_playbook":          true,
+		"report_finding":           true,
 	}
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if !refreshKeys[seed.Key] {

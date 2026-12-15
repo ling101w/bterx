@@ -14,7 +14,7 @@ func TestPlaybookValidationAndGuards(t *testing.T) {
 	pb := Playbook{
 		Phase: "deep_push",
 		Hypotheses: []PlaybookHypothesis{
-			{TargetID: "bctf2026-08", Path: "double URL encode SQLi", Status: HypothesisDisproved},
+			{TargetID: "api.corp.test", Path: "double URL encode SQLi", Status: HypothesisDisproved},
 		},
 	}
 	if err := ValidatePlaybook(&pb); err == nil {
@@ -68,13 +68,13 @@ func TestPlaybookValidationAndGuards(t *testing.T) {
 
 	// 7. >5 hypotheses on one target_id soft-evicts oldest disproved -> inconclusive -> active.
 	pb.Hypotheses = []PlaybookHypothesis{
-		{TargetID: "bctf2026-36", Path: "path-active-1", Status: HypothesisActive},
-		{TargetID: "bctf2026-36", Path: "path-disproved-1", Status: HypothesisDisproved, EvidenceRef: "fact#10"},
-		{TargetID: "bctf2026-36", Path: "path-inconclusive-1", Status: HypothesisInconclusive, EvidenceRef: "timeout"},
-		{TargetID: "bctf2026-36", Path: "path-active-2", Status: HypothesisActive},
-		{TargetID: "bctf2026-36", Path: "path-active-3", Status: HypothesisActive},
-		{TargetID: "bctf2026-36", Path: "path-active-4", Status: HypothesisActive},
-		{TargetID: "bctf2026-36", Path: "path-active-5", Status: HypothesisActive},
+		{TargetID: "admin.corp.test", Path: "path-active-1", Status: HypothesisActive},
+		{TargetID: "admin.corp.test", Path: "path-disproved-1", Status: HypothesisDisproved, EvidenceRef: "fact#10"},
+		{TargetID: "admin.corp.test", Path: "path-inconclusive-1", Status: HypothesisInconclusive, EvidenceRef: "timeout"},
+		{TargetID: "admin.corp.test", Path: "path-active-2", Status: HypothesisActive},
+		{TargetID: "admin.corp.test", Path: "path-active-3", Status: HypothesisActive},
+		{TargetID: "admin.corp.test", Path: "path-active-4", Status: HypothesisActive},
+		{TargetID: "admin.corp.test", Path: "path-active-5", Status: HypothesisActive},
 	}
 	warnings, err = NormalizePlaybook(&pb)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestPlaybookValidationAndGuards(t *testing.T) {
 	}
 }
 
-func TestPlaybookSharedIndexAndReconcileAutoPrune(t *testing.T) {
+func TestPlaybookSharedIndexAndReconcile(t *testing.T) {
 	workDir := t.TempDir()
 	taskDir := filepath.Join(workDir, "tasks", "4")
 	if err := os.MkdirAll(filepath.Join(taskDir, "shared_tools"), 0o755); err != nil {
@@ -128,28 +128,15 @@ func TestPlaybookSharedIndexAndReconcileAutoPrune(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(workDir, "skills"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(workDir, ".benchctl"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(taskDir, "shared_tools", "sqli.py"), []byte("# ok"), 0o644)
-	_ = os.WriteFile(filepath.Join(workDir, "benchctl.py"), []byte("# ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "shared_tools", "auth_diff.py"), []byte("# ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "asset_inventory.md"), []byte("# assets"), 0o644)
 	_ = os.MkdirAll(filepath.Join(workDir, "skills", "jwt-audit"), 0o755)
-	_ = os.WriteFile(filepath.Join(workDir, ".benchctl", "state_abc.json"), []byte(`{
-		"challenges": {
-			"bctf2026-21": {"solved_at": 1795590710},
-			"bctf2026-23": {"env_broken": true, "last_reason": "nginx 502"},
-			"bctf2026-08": {"deferred": true}
-		}
-	}`), 0o644)
 
-	// Persist initial playbook via helper.
 	initial := Playbook{
 		Phase:       "deep_push",
 		GlobalRules: []string{"profile #30 disabled"},
 		Hypotheses: []PlaybookHypothesis{
-			{TargetID: "bctf2026-21", Path: "boolean sqli", Status: HypothesisActive, EvidenceRef: "fact#957"},
-			{TargetID: "bctf2026-23", Path: "502 probe", Status: HypothesisInconclusive, EvidenceRef: "fact#940"},
-			{TargetID: "bctf2026-08", Path: "pg_read_file heap", Status: HypothesisActive, EvidenceRef: "fact#1095"},
+			{TargetID: "api.corp.test", Path: "cross-tenant order IDOR", Status: HypothesisActive, EvidenceRef: "fact#1095"},
 		},
 	}
 	if err := savePlaybookUnlocked(playbookPath(taskDir), initial); err != nil {
@@ -160,19 +147,18 @@ func TestPlaybookSharedIndexAndReconcileAutoPrune(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if len(pruned) != 2 || pruned[0] != "bctf2026-21" || pruned[1] != "bctf2026-23" {
-		t.Fatalf("expected solved/env_broken pruned [bctf2026-21 bctf2026-23], got %v", pruned)
+	if len(pruned) != 0 {
+		t.Fatalf("expected no pruned hypotheses without ignored triage, got %v", pruned)
 	}
-	if len(pb.Hypotheses) != 1 || pb.Hypotheses[0].TargetID != "bctf2026-08" {
-		t.Fatalf("expected only bctf2026-08 kept, got %+v", pb.Hypotheses)
+	if len(pb.Hypotheses) != 1 || pb.Hypotheses[0].TargetID != "api.corp.test" {
+		t.Fatalf("expected api.corp.test kept, got %+v", pb.Hypotheses)
 	}
-	if !strings.Contains(pb.SharedIndex, "benchctl.py") || !strings.Contains(pb.SharedIndex, "sqli.py") || !strings.Contains(pb.SharedIndex, "jwt-audit") {
+	if !strings.Contains(pb.SharedIndex, "asset_inventory.md") || !strings.Contains(pb.SharedIndex, "auth_diff.py") || !strings.Contains(pb.SharedIndex, "jwt-audit") {
 		t.Fatalf("shared_index missing discovered L1 artifacts: %q", pb.SharedIndex)
 	}
 
-	// Tail render must include JSON and pruned notice, and stay within budget.
 	tail := renderPlaybookTail(pb, pruned)
-	if !strings.Contains(tail, "PLAYBOOK.json") || !strings.Contains(tail, "bctf2026-08") {
+	if !strings.Contains(tail, "PLAYBOOK.json") || !strings.Contains(tail, "api.corp.test") {
 		t.Fatalf("unexpected tail render: %s", tail)
 	}
 }

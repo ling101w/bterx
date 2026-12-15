@@ -24,8 +24,8 @@ var plannerToolNames = map[string]bool{
 	"steer_work": true, "list_companies": true,
 	"list_assets":          true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, anti-hallucination retraction, semantic asset triage, asset-scoped intel, L0 playbook, bounded deadline extension).
-	"list_llm_profiles": true, "retract_fact": true, "record_asset_note": true, TriageAssetsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true,
+	// Unified SRC Commander tools (model tiering, anti-hallucination retraction, semantic asset triage, asset-scoped intel, L0 playbook, bounded deadline extension, read-only identity diff).
+	"list_llm_profiles": true, "retract_fact": true, "record_asset_note": true, TriageAssetsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true, "diff_identity": true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
@@ -81,7 +81,7 @@ const plannerCommanderInstruction = `
 【SRC 战略调度官纪律（语义漏斗 + 跨资产串联 + 静默观测 + 零策略闹钟自主拍板）】
 0. **静默观测优先（NO_CHANGE > 语义评级/记账 > 纠偏/换代）**：
    - 当高价值 ` + "`deep`" + ` 主攻意图仍在健康推进（无探针告警、无无进展复查闹钟）时，**默认保持静默（NO_CHANGE）**，不打断 Worker、不把同一主目标切碎成微意图；**首棒保护期**内给予 Worker 完整端到端自主权。
-   - **` + "`steer_work`" + ` 是罕见动作（Rare Action）**：仅在明确偏离授权范围、触发探针告警或有已验证跨资产新事实/约束变更必须同步时调用；**只同步客观事实与约束变化，严禁手把手下达具体解题步骤**。
+   - **` + "`steer_work`" + ` 是罕见动作（Rare Action）**：仅在明确偏离授权范围、触发探针告警或有已验证跨资产新事实/约束变更必须同步时调用；**只同步客观事实与约束变化，严禁手把手下达具体探测步骤**。
 1. **语义攻击面评级与主动剪枝（` + "`triage_assets`" + ` / ` + "`unscored_inbox`" + `）**：
    - 先扫 ` + "`graph_overview`" + ` 的 ` + "`unscored_inbox`" + `（新发现、尚未评级的资产）与 ` + "`chain_view`" + `；由你结合业务语义、技术栈与暴露面给资产定级：` + "`S`" + `（极高危核心业务/边缘后台/鉴权越权面）、` + "`A`" + `（高价值业务接口）、` + "`B`" + `（常规待查）、` + "`C`" + `（低价值）、` + "`ignore`" + `（纯静态/CDN/死水噪音，剪枝后不再占用视野与防早停配额）。
    - 既可用 ` + "`triage_assets`" + ` 批量评级剪枝，也可在 ` + "`add_intent`" + ` 时顺带填 ` + "`asset_value_tier`" + ` / ` + "`asset_value_reason`" + `。

@@ -165,7 +165,6 @@ func BuildSharedIndex(workDir, taskDir string) string {
 	for _, candidate := range []struct {
 		dir, name string
 	}{
-		{workDir, "benchctl.py"},
 		{taskDir, "asset_inventory.md"},
 	} {
 		if candidate.dir == "" || extraSeen[candidate.name] {
@@ -476,8 +475,7 @@ func ValidatePlaybook(pb *Playbook) error {
 }
 
 // ReconcilePlaybook refreshes Go-owned shared_index and auto-prunes hypotheses
-// whose target_id has been solved or marked env_broken (either in .benchctl
-// state files or via met goals / solved findings in the exploration store).
+// whose target_id has been explicitly triaged as ignore in the exploration store.
 func ReconcilePlaybook(workDir, taskDir string, ts *db.ExplorationStore) (Playbook, []string, error) {
 	if strings.TrimSpace(taskDir) == "" {
 		return Playbook{}, nil, nil
@@ -528,54 +526,16 @@ func ReconcilePlaybook(workDir, taskDir string, ts *db.ExplorationStore) (Playbo
 	return pb, pruned, nil
 }
 
-func collectResolvedPlaybookTargets(workDir string, ts *db.ExplorationStore) map[string]bool {
+func collectResolvedPlaybookTargets(_ string, ts *db.ExplorationStore) map[string]bool {
 	resolved := map[string]bool{}
-	// 1. Auto-detect solved / env_broken benchmark challenges from .benchctl state files.
-	if strings.TrimSpace(workDir) != "" {
-		pattern := filepath.Join(workDir, ".benchctl", "state_*.json")
-		if matches, err := filepath.Glob(pattern); err == nil {
-			for _, fp := range matches {
-				raw, err := os.ReadFile(fp)
-				if err != nil {
-					continue
-				}
-				var st struct {
-					Challenges map[string]struct {
-						SolvedAt   any    `json:"solved_at"`
-						EnvBroken  bool   `json:"env_broken"`
-						LastReason string `json:"last_reason"`
-					} `json:"challenges"`
-				}
-				if json.Unmarshal(raw, &st) != nil {
-					continue
-				}
-				for cid, info := range st.Challenges {
-					lowReason := strings.ToLower(info.LastReason)
-					isBroken := info.EnvBroken || strings.Contains(lowReason, "env-broken") || strings.Contains(lowReason, "env_broken")
-					if info.SolvedAt != nil || isBroken {
-						resolved[strings.ToLower(strings.TrimSpace(cid))] = true
-					}
-				}
-			}
-		}
+	if ts == nil {
+		return resolved
 	}
-	// 2. Check met goals or explicitly solved benchmark findings in ExplorationStore.
-	if ts != nil {
-		if findings, err := ts.ListByKind(db.KindFinding, 200); err == nil {
-			for _, f := range findings {
-				var fp struct {
-					Summary string `json:"summary"`
-					Target  string `json:"target_id"`
-				}
-				if json.Unmarshal(f.Payload, &fp) != nil {
-					continue
-				}
-				low := strings.ToLower(fp.Summary)
-				if strings.Contains(low, "all_flags_solved") || strings.Contains(low, "满分攻破") || strings.Contains(low, "已提交全部") {
-					if fp.Target != "" {
-						resolved[strings.ToLower(strings.TrimSpace(fp.Target))] = true
-					}
-				}
+	// Auto-prune targets explicitly triaged as "ignore" by Planner (e.g. "asset#123").
+	if triage, err := ts.AssetTriageMap(); err == nil {
+		for aid, tr := range triage {
+			if strings.EqualFold(strings.TrimSpace(tr.Tier), AssetTierIgnore) {
+				resolved[fmt.Sprintf("asset#%d", aid)] = true
 			}
 		}
 	}
@@ -596,7 +556,7 @@ func renderPlaybookTail(pb Playbook, pruned []string) string {
 	}
 	note := ""
 	if len(pruned) > 0 {
-		note = fmt.Sprintf("（运行时已自动清理已解决/环境异常目标：%s）", strings.Join(pruned, ", "))
+		note = fmt.Sprintf("（运行时已自动清理已归档/忽略的目标：%s）", strings.Join(pruned, ", "))
 	}
 	return fmt.Sprintf("\n\n【L0 战术剧本 PLAYBOOK.json（尾挂态，硬上限 4KB；用 update_playbook 增量维护）%s】：\n%s", note, string(b))
 }
@@ -684,7 +644,7 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 		"维护本任务的 L0 强结构化战术剧本 PLAYBOOK.json（硬上限 4KB，禁止写流水账；超长字段或超上限条数会自动截断/按最早已证伪项淘汰并在 warnings 中提示，无需手工删改重试）。仅允许维护 3 个可写字段（第 4 个字段 shared_index 由运行时自动生成、只读）：\n"+
 			"1. phase（≤120 字）：当前阶段与调度节奏（如 sweep / deep_push / salvage）；\n"+
 			"2. global_rules（最多 10 条，单条 ≤240 字）：本场运行期热补丁规则（如故障渠道避让、范围红线、跨目标共性 WAF 规则；勿把历史封矿清单全塞进这里，善用图谱 digest/fact 编号）；\n"+
-			"3. hypotheses（每 target_id 最多 5 条，path ≤200 字）：跟踪未解高价值目标/题目的关键路径假设，严格区分 active / disproved / inconclusive；标 disproved 必须给确定性反证 evidence_ref（如 fact#ID / 代码拦截点），弱模型超时未果只能标 inconclusive；目标已解决/封矿/env_broken 请用 remove_targets 及时清理释放 4KB 配额。",
+			"3. hypotheses（每 target_id 最多 5 条，path ≤200 字）：跟踪高价值目标的关键路径假设，严格区分 active / parked / disproved / inconclusive；标 disproved 必须给确定性反证 evidence_ref（如 fact#ID / 代码拦截点），弱模型超时未果只能标 inconclusive；已闭环或标 ignore 归档的目标请用 remove_targets 及时清理释放 4KB 配额。",
 		obj(map[string]any{
 			"phase":        str("可选：更新当前阶段与调度节奏（≤120 字），如 sweep / deep_push / salvage"),
 			"global_rules": map[string]any{"type": "array", "maxItems": playbookMaxRules, "items": map[string]any{"type": "string"}, "description": "可选：整体替换全局热补丁规则（最多 10 条，单条 ≤240 字）"},
@@ -694,7 +654,7 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 				"type":        "array",
 				"description": "可选：按 (target_id, path) 新增或更新假设状态（每 target_id 最多 5 条）",
 				"items": obj(map[string]any{
-					"target_id":         str("目标/题目/核心域名标识，如 creator.douyin.com"),
+					"target_id":         str("目标资产/核心域名标识，如 api.corp.test 或 asset#101"),
 					"path":              str("一句精炼机理假设（禁止流水账）"),
 					"status":            map[string]any{"type": "string", "enum": []string{HypothesisActive, HypothesisParked, HypothesisDisproved, HypothesisInconclusive}, "description": "active(进行中) | parked(暂挂等待前置条件) | disproved(有确定性反证) | inconclusive(超时/未决)"},
 					"evidence_ref":      str("证据引用（fact#ID / intent#ID / 代码位置）；status=disproved 时必填确定性反证"),
@@ -702,7 +662,7 @@ func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 					"revisit_condition": str("status=parked 时必填：触发重开的前置条件关键词（如 valid_session / second_account / internal_ssrf / waf_bypass / source_leak）"),
 				}, "target_id", "path", "status"),
 			},
-			"remove_targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：清理已解决、已封矿或 env_broken 的 target_id 对应全部假设"},
+			"remove_targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：清理已闭环、已封矿或标记 ignore 的 target_id 对应全部假设"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if strings.TrimSpace(t.playbookTaskDir) == "" {

@@ -8,7 +8,9 @@
 - **零策略运行期探针与无进展复查闹钟**：Go 引擎层内置零成本内存探针（`server/supervisor_probe.go`），只提供客观遥测（`since_last_progress_seconds`、`tool_calls_since_progress`、`workpad_digest`）与无策略复查闹钟（`progress_checkin`，支持 Planner 在 `add_intent` 自定 `check_in_minutes`，同时覆盖快模型、已升档 `pinned` 强模型与多漏洞场景），100% 由 Planner 拍板继续推进、纠偏、换正交面、升降模型或挂起；Watchdog 将逻辑死循环（`AbortWatchdogLoopStop`）直接交回 Planner 换角度，不再原地重跑。
 - **双车道调度 + 同 Host 深度互斥 + WAF 冷却**：`add_intent` 支持 `lane=recon|deep` 与 `host_lock`（`deep` 默认同 Host 互斥），`Engine.claimNext` 自动防止多深度 Worker 互踢登录态或同时打爆同一域名 WAF；连续 429/WAF 信号触发 Host 级自动冷却避让。
 - **Planner 语义价值漏斗 + `unscored_inbox` + `cross_asset_clues`**：不做脆性正则猜分，由 Planner 通过 `triage_assets`（或在 `add_intent` 中传 `asset_value_tier`）对资产做 `S/A/B/C/ignore` 语义评级；`graph_overview` 新增 `unscored_inbox` 待评级收件箱与 `cross_asset_clues` 跨资产线索置顶栏，已标 `ignore` 的静态/CDN 噪音退出主视野且不再阻拦早停。
-- **条件挂起（`parked` + `revisit_condition`）**：`PLAYBOOK.json` 支持将缺前置的高价值假设标为 `parked` 并写明 `checkpoint` 与 `revisit_condition`，新事实命中条件时自动发 `revisit_triggered` 唤醒 Planner 复开；并彻底移除易失的内存 `TodoWrite`，关键调度计数器持久化落库。
+- **条件挂起（`parked` + `revisit_condition`）**：`PLAYBOOK.json` 支持将缺前置的高价值假设标为 `parked` 并写明 `checkpoint` 与 `revisit_condition`，新事实命中条件时自动发 `revisit_triggered` 唤醒 Planner 复开；并彻底移除易失的内存 `TodoWrite` 与残余 CTF/赛题剪枝逻辑，关键调度计数器持久化落库。
+- **纯 Go Proof-Carrying 确定性验真器 + `diff_identity`**：新增 `evidence/verifier.go` 与 `traffic/identity_diff.go`，支持 `verify_poc` 前置核验与 `report_finding(verify_spec)` 落库门禁（涵盖 `idor_triplet` 三元组 + SPA 200 壳拦截、`cors`、`open_redirect`、`secret_leak` 去占位符、`oob_nonce`、`http_replay`、`boolean_blind` 抗 LB 轮询交错重放、`time_blind` 中位数统计）；`deterministic_reject` 禁止通过 `ProveGoal`。
+- **身份矩阵 + ADR-001 Nonce 隔离围栏 + 后台 Dreamer 拼图合成**：`graph_overview` 新增脱敏 `identity_matrix` 与只读 `dreamer_leads`；Planner/Worker/Dreamer 的目标来源数据全部包裹在单消息随机 Nonce 围栏（`agent/data_envelope.go`）内防反注入；`server/dreamer.go` 在低频冷却窗口内执行无工具、严格原文引用校验的跨资产拼图合成。
 
 ## 2. Task Commander（Planner）新增能力
 
