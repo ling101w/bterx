@@ -253,4 +253,17 @@ func TestPlannerCommanderPolicyAllowlist(t *testing.T) {
 			t.Fatalf("unexpected execution tool %s allowed for planner", forbidden)
 		}
 	}
+	// Execution control and evidence revision must be explicitly distinct authorities.
+	if got := PlannerToolAuthority("steer_work"); got != AuthorityExecutionControl {
+		t.Fatalf("steer_work authority = %q, want %q", got, AuthorityExecutionControl)
+	}
+	if got := PlannerToolAuthority("kill_work"); got != AuthorityExecutionControl {
+		t.Fatalf("kill_work authority = %q, want %q", got, AuthorityExecutionControl)
+	}
+	if got := PlannerToolAuthority("retract_fact"); got != AuthorityEvidenceRevision {
+		t.Fatalf("retract_fact authority = %q, want %q", got, AuthorityEvidenceRevision)
+	}
+	if got := PlannerToolAuthority("prove_goal"); got != AuthorityGoalVerification {
+		t.Fatalf("prove_goal authority = %q, want %q", got, AuthorityGoalVerification)
+	}
 }

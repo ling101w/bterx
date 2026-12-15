@@ -185,23 +185,56 @@ func TestSupervisorWorkflowPG(t *testing.T) {
 		t.Fatalf("unexpected supervisor_board output (isErr=%v): %s", isErr, boardOut)
 	}
 
-	// 2. supervisor_retract_fact retracts fact and cascade-stops childIntentID.
-	retractOut, isErr := callSupervisorTool(t, s.toolSupervisorRetractFact(), map[string]any{
+	// 2a. supervisor_retract_fact separates evidence revision from execution control by default:
+	// marking disputed records history and surfaces dependent_active_intent_ids without killing childIntentID.
+	disputeOut, isErr := callSupervisorTool(t, s.toolSupervisorRetractFact(), map[string]any{
 		"task_id": task.ID,
 		"fact_id": factID,
-		"reason":  "HTTP 200 正文实际为 SPA 登录回退页，非真实越权",
+		"state":   db.StateFactDisputed,
+		"reason":  "初查响应异常，待进一步核对",
+	})
+	if isErr {
+		t.Fatalf("supervisor_retract_fact disputed failed: %s", disputeOut)
+	}
+	var disputeRes struct {
+		Authority                string  `json:"authority"`
+		State                    string  `json:"state"`
+		HistoryLength            int     `json:"history_length"`
+		DependentActiveIntentIDs []int64 `json:"dependent_active_intent_ids"`
+		StoppedIntentIDs         []int64 `json:"stopped_intent_ids"`
+	}
+	if err := json.Unmarshal([]byte(disputeOut), &disputeRes); err != nil {
+		t.Fatal(err)
+	}
+	if disputeRes.Authority != agent.AuthorityEvidenceRevision || disputeRes.State != db.StateFactDisputed ||
+		disputeRes.HistoryLength != 1 || len(disputeRes.DependentActiveIntentIDs) != 1 ||
+		disputeRes.DependentActiveIntentIDs[0] != childIntentID || len(disputeRes.StoppedIntentIDs) != 0 {
+		t.Fatalf("default retract_fact must not implicitly stop child intents: %+v", disputeRes)
+	}
+	stillOpen, _ := task.Store.GetNode(childIntentID)
+	if stillOpen == nil || stillOpen.State != "open" {
+		t.Fatalf("expected child intent still open after default evidence revision, got %+v", stillOpen)
+	}
+
+	// 2b. Subsequent retraction appends history (length=2) and stops childIntentID only when explicitly requested.
+	retractOut, isErr := callSupervisorTool(t, s.toolSupervisorRetractFact(), map[string]any{
+		"task_id":              task.ID,
+		"fact_id":              factID,
+		"reason":               "HTTP 200 正文实际为 SPA 登录回退页，非真实越权",
+		"cascade_stop_intents": true,
 	})
 	if isErr {
 		t.Fatalf("supervisor_retract_fact failed: %s", retractOut)
 	}
 	var retractRes struct {
 		State            string  `json:"state"`
+		HistoryLength    int     `json:"history_length"`
 		StoppedIntentIDs []int64 `json:"stopped_intent_ids"`
 	}
 	if err := json.Unmarshal([]byte(retractOut), &retractRes); err != nil {
 		t.Fatal(err)
 	}
-	if retractRes.State != db.StateFactRetracted || len(retractRes.StoppedIntentIDs) != 1 || retractRes.StoppedIntentIDs[0] != childIntentID {
+	if retractRes.State != db.StateFactRetracted || retractRes.HistoryLength != 2 || len(retractRes.StoppedIntentIDs) != 1 || retractRes.StoppedIntentIDs[0] != childIntentID {
 		t.Fatalf("unexpected retract result: %+v", retractRes)
 	}
 	stoppedNode, _ := task.Store.GetNode(childIntentID)
@@ -418,12 +451,13 @@ func TestUnifiedCommanderWorkflowPG(t *testing.T) {
 		t.Fatalf("planner add_intent failed (isErr=%v): %s", isErr, addOut)
 	}
 
-	// 2. Planner retracts the hallucinated fact → cascade-stops the intent.
+	// 2. Planner retracts the hallucinated fact (explicit cascade_stop_intents=true to also stop child intent).
 	retOut, isErr := callSupervisorTool(t, retractTool, map[string]any{
-		"fact_id": factID,
-		"reason":  "核对响应体实为前端 SPA 登录壳",
+		"fact_id":              factID,
+		"reason":               "核对响应体实为前端 SPA 登录壳",
+		"cascade_stop_intents": true,
 	})
-	if isErr || !strings.Contains(retOut, `"state":"retracted"`) {
+	if isErr || !strings.Contains(retOut, `"state":"retracted"`) || !strings.Contains(retOut, `"authority":"evidence_revision"`) {
 		t.Fatalf("planner retract_fact failed (isErr=%v): %s", isErr, retOut)
 	}
 

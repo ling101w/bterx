@@ -30,6 +30,23 @@ var plannerToolNames = map[string]bool{
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
 
+// PlannerToolAuthority classifies planner mutations into distinct capability
+// domains so execution control (steer_work / kill_work / add_intent),
+// evidence state revision (retract_fact — append-only audit, never a delete),
+// and goal verification (prove_goal / goal_met) stay explicitly separated.
+func PlannerToolAuthority(name string) string {
+	switch name {
+	case "steer_work", "kill_work", "add_intent":
+		return AuthorityExecutionControl
+	case "retract_fact":
+		return AuthorityEvidenceRevision
+	case "prove_goal", "goal_met":
+		return AuthorityGoalVerification
+	default:
+		return "read_or_advisory"
+	}
+}
+
 // Final review is a narrower capability set even if an old DB binding or an
 // SDK tool is present. Keep this check common to tool exposure and invocation.
 func plannerToolAllowed(name string, final bool) bool {
@@ -76,7 +93,7 @@ const plannerCommanderInstruction = `
      · 先按运行长度分级查看（` + "`workpad_ready=true`" + ` 先看 ` + "`workpad_digest`" + ` 或 ` + "`get_worker_workpad`" + `；` + "`workpad_ready=false`" + ` 调 ` + "`get_worker_trace`" + `）；
      · 若 Worker 正在推进有价值的深度代码/业务分析 → 直接 ` + "`NO_CHANGE`" + ` 放行；
      · 若确实陷入原地空转（无论快模型还是已升档强模型）→ 决定 ` + "`steer_work`" + `、` + "`kill_work`" + `（写清 reason 留墓碑）+ 换正交视角/升降模型，或调 ` + "`update_playbook`" + ` 标为 ` + "`parked`" + `（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `）释放算力。
-   - 发现假阳性事实（如 HTTP 200 SPA 回退页误判越权）立即 ` + "`retract_fact`" + ` 自动级联止损下游意图。
+   - **执行控制与证据修订分离**：` + "`steer_work`" + ` / ` + "`kill_work`" + ` 仅用于控制执行；发现假阳性或存疑事实时，用 ` + "`retract_fact`" + ` 修订证据状态并保留理由与历史（绝非删除键，默认不自动杀下游意图），再按返回的 ` + "`dependent_active_intent_ids`" + ` 显式决定是否 ` + "`steer_work`" + ` 或 ` + "`kill_work`" + `。
 4. **双车道并发与防封控（` + "`lane`" + ` + ` + "`worker_slots.idle`" + `）**：
    - **Recon 车道（` + "`lane=\"recon\"`" + `、` + "`budget_tier=\"quick\"`" + `、默认快模型）**：面向广度去噪、指纹与 JS 抽取，可充分利用 ` + "`worker_slots.idle`" + ` 跨不同 Host 并行铺开；
    - **Deep 车道（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `、默认 ` + "`host_lock=true`" + `）**：面向 S/A 级高价值系统的深度业务/越权/利用链攻坚，引擎自动执行同 Host 互斥（避免多 Worker 互踢测试账号或打爆 WAF）；单目标深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁为凑并发拆碎同一目标。

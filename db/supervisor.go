@@ -8,8 +8,67 @@ import (
 	"time"
 )
 
-// RetractFact marks a non-origin fact node as retracted or disputed and records
-// structured retraction provenance inside its payload without deleting history.
+// ApplyFactRetractionPayload appends an immutable revision entry to a fact
+// payload without deleting original content (summary/detail/evidence) or
+// overwriting prior retraction reasons. It preserves the original initial state
+// in `original_state`, appends each transition to `retraction_history`, and
+// updates `retraction` to point to the latest entry for backward compatibility.
+func ApplyFactRetractionPayload(rawPayload []byte, curState, newState, reason, by string, evidenceActivityID int64, now time.Time) ([]byte, map[string]any, int, error) {
+	if newState != StateFactRetracted && newState != StateFactDisputed {
+		return nil, nil, 0, fmt.Errorf("invalid fact state %q: must be %q or %q", newState, StateFactRetracted, StateFactDisputed)
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, nil, 0, fmt.Errorf("retraction reason is required")
+	}
+	if strings.TrimSpace(by) == "" {
+		by = "supervisor"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	payload := map[string]any{}
+	if len(rawPayload) > 0 {
+		_ = json.Unmarshal(rawPayload, &payload)
+	}
+	if _, hasOrig := payload["original_state"]; !hasOrig && strings.TrimSpace(curState) != "" {
+		payload["original_state"] = curState
+	}
+
+	var history []any
+	if existing, ok := payload["retraction_history"].([]any); ok && len(existing) > 0 {
+		history = append(history, existing...)
+	} else if prev, ok := payload["retraction"].(map[string]any); ok && len(prev) > 0 {
+		// Migrate legacy single-slot retraction into history before appending.
+		history = append(history, prev)
+	}
+
+	entry := map[string]any{
+		"seq":        len(history) + 1,
+		"state":      newState,
+		"reason":     reason,
+		"by":         by,
+		"prev_state": curState,
+		"at":         now.UTC().Format(time.RFC3339),
+	}
+	if evidenceActivityID > 0 {
+		entry["evidence_activity_id"] = evidenceActivityID
+	}
+	history = append(history, entry)
+	payload["retraction_history"] = history
+	payload["retraction"] = entry
+
+	updatedPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return jsonbClean(updatedPayload), entry, len(history), nil
+}
+
+// RetractFact marks a non-origin fact node as retracted or disputed and appends
+// structured revision provenance inside its payload without deleting the node or
+// overwriting prior revision history.
 func (s *ExplorationStore) RetractFact(factID int64, state, reason, by string, evidenceActivityID int64) (*Node, error) {
 	if factID <= 0 {
 		return nil, fmt.Errorf("invalid fact_id")
@@ -48,26 +107,10 @@ WHERE id=$1 AND exploration_id=$2 FOR UPDATE`, factID, s.expID).Scan(&kind, &cur
 		return nil, fmt.Errorf("origin fact #%d cannot be retracted", factID)
 	}
 
-	payload := map[string]any{}
-	if len(rawPayload) > 0 {
-		_ = json.Unmarshal(rawPayload, &payload)
-	}
-	retraction := map[string]any{
-		"state":      state,
-		"reason":     reason,
-		"by":         by,
-		"prev_state": curState,
-		"at":         time.Now().UTC().Format(time.RFC3339),
-	}
-	if evidenceActivityID > 0 {
-		retraction["evidence_activity_id"] = evidenceActivityID
-	}
-	payload["retraction"] = retraction
-	updatedPayload, err := json.Marshal(payload)
+	updatedPayload, _, _, err := ApplyFactRetractionPayload(rawPayload, curState, state, reason, by, evidenceActivityID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
-	updatedPayload = jsonbClean(updatedPayload)
 
 	node, err := scanNode(tx.QueryRow(`UPDATE exploration_nodes
 SET state=$1, payload=$2, content_version=content_version+1

@@ -105,15 +105,24 @@ type IntentTelemetryInfo struct {
 	EscalationStage          string   `json:"escalation_stage,omitempty"`
 }
 
+// ToolAuthority classifies planner/commander capabilities so execution control
+// and evidence state revision are never conflated into a single delete-like
+// operation.
+const (
+	AuthorityExecutionControl = "execution_control" // steer_work / kill_work / add_intent
+	AuthorityEvidenceRevision = "evidence_revision" // retract_fact (append-only state & reason audit, never deletes)
+	AuthorityGoalVerification = "goal_verification" // prove_goal / goal_met
+)
+
 func (t *ToolSet) retractFactTool() actool.CoreTool {
 	return t.writeExpTool("retract_fact",
-		"将核查确认为幻觉、假阳性（如 HTTP 200 拦截页/SPA 回退页误判）或已失效的 fact 标为 retracted 或 disputed（保留审计不物理删除），并默认级联终止所有依赖该 fact 的 open/running/paused 下游意图。调用前请先用 node_detail 或 get_worker_trace 核实原始证据。",
+		"【证据修订权（非删除键，不隐式终止执行）】将核查确认为误判或存疑的 fact 修订为 retracted 或 disputed，保留原始事实内容与完整追加式修订历史（reason/前态/操作者/时间/证据记录），绝不物理删除节点。默认不停止下游执行（返回受影响的 dependent_active_intent_ids，如需纠偏或终止请显式调用 steer_work / kill_work，或显式传 cascade_stop_intents=true）。",
 		obj(map[string]any{
-			"fact_id":              idp("要撤回或质疑的 fact 节点 id"),
+			"fact_id":              idp("要修订状态的 fact 节点 id"),
 			"state":                map[string]any{"type": "string", "enum": []string{db.StateFactRetracted, db.StateFactDisputed}, "description": "默认 retracted；存疑待补证填 disputed"},
-			"reason":               str("撤回或质疑的明确技术依据"),
+			"reason":               str("必填：修订该证据状态的明确技术依据（追加记入不可覆盖的修订历史）"),
 			"evidence_activity_id": idp("可选：支撑本判定的真实执行记录 id"),
-			"cascade_stop_intents": map[string]any{"type": "boolean", "description": "默认 true：自动终止所有依赖该 fact 的 open/running/paused 下游意图"},
+			"cascade_stop_intents": map[string]any{"type": "boolean", "description": "默认 false（证据修订与执行控制分离）；仅在显式传入 true 时才联动终止下游依赖意图"},
 		}, "fact_id", "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -150,38 +159,60 @@ func (t *ToolSet) retractFactTool() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			cascade := a.CascadeStopIntents == nil || *a.CascadeStopIntents
+
+			// Always surface dependent active intents so the coordinator can make
+			// an explicit execution-control decision (steer_work / kill_work).
+			deps, depErr := t.ts.DependentActiveIntents(fid)
+			var depIDs []int64
+			if depErr == nil {
+				for _, dep := range deps {
+					depIDs = append(depIDs, dep.ID)
+				}
+			}
+			sort.Slice(depIDs, func(i, j int) bool { return depIDs[i] < depIDs[j] })
+
+			// Execution control is separated from evidence revision by default:
+			// cascade stop runs ONLY when explicitly requested.
+			cascade := a.CascadeStopIntents != nil && *a.CascadeStopIntents
 			var stoppedIDs []int64
-			if cascade {
-				deps, err := t.ts.DependentActiveIntents(fid)
-				if err == nil {
-					for _, dep := range deps {
-						stopped := false
-						switch dep.State {
-						case "running":
-							if t.killWork != nil && t.killWork(dep.ID) == nil {
-								stopped = true
-							}
-							if ok, _ := t.ts.CompareAndSetIntentState(dep.ID, "running", "stopped"); ok {
-								stopped = true
-							}
-						case "open", "paused":
-							if ok, _ := t.ts.CompareAndSetIntentState(dep.ID, dep.State, "stopped"); ok {
-								stopped = true
-							}
+			if cascade && depErr == nil {
+				for _, dep := range deps {
+					stopped := false
+					switch dep.State {
+					case "running":
+						if t.killWork != nil && t.killWork(dep.ID) == nil {
+							stopped = true
 						}
-						if stopped {
-							_ = t.ts.SetIntentStopReason(dep.ID, fmt.Sprintf("上游事实 #%d 已%s：%s", fid, state, reason))
-							stoppedIDs = append(stoppedIDs, dep.ID)
+						if ok, _ := t.ts.CompareAndSetIntentState(dep.ID, "running", "stopped"); ok {
+							stopped = true
 						}
+					case "open", "paused":
+						if ok, _ := t.ts.CompareAndSetIntentState(dep.ID, dep.State, "stopped"); ok {
+							stopped = true
+						}
+					}
+					if stopped {
+						_ = t.ts.SetIntentStopReason(dep.ID, fmt.Sprintf("上游事实 #%d 已%s：%s", fid, state, reason))
+						stoppedIDs = append(stoppedIDs, dep.ID)
 					}
 				}
 			}
 			sort.Slice(stoppedIDs, func(i, j int) bool { return stoppedIDs[i] < stoppedIDs[j] })
+
+			var meta struct {
+				Retraction        map[string]any `json:"retraction"`
+				RetractionHistory []any          `json:"retraction_history"`
+			}
+			_ = json.Unmarshal(updated.Payload, &meta)
 			return jsonResult(map[string]any{
-				"fact_id":            fid,
-				"state":              updated.State,
-				"stopped_intent_ids": stoppedIDs,
+				"authority":                   AuthorityEvidenceRevision,
+				"fact_id":                     fid,
+				"state":                       updated.State,
+				"reason":                      reason,
+				"history_length":              len(meta.RetractionHistory),
+				"retraction":                  meta.Retraction,
+				"dependent_active_intent_ids": depIDs,
+				"stopped_intent_ids":          stoppedIDs,
 			})
 		})
 }

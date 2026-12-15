@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -619,14 +620,14 @@ func (s *Server) toolSupervisorDispatchIntent() actool.CoreTool {
 
 func (s *Server) toolSupervisorRetractFact() actool.CoreTool {
 	return wrTool("supervisor_retract_fact",
-		"将核查确认为幻觉、假阳性（如 HTTP 200 拦截页/SPA 回退页误判）或已失效的 fact 标为 retracted 或 disputed，保留历史审计，并默认级联终止所有依赖该 fact 的 open/running/paused 下游意图。",
+		"【证据修订权（非删除键，默认不隐式杀执行）】将核查确认为误判或存疑的 fact 修订为 retracted 或 disputed，保留原始内容与完整追加式修订历史（理由/前态/操作者/时间）。默认不终止下游意图（返回 dependent_active_intent_ids，如需终止请显式调用 supervisor_kill_intent / supervisor_steer_worker 或显式传 cascade_stop_intents=true）。",
 		objSchema(map[string]any{
 			"task_id":              strParam("任务 id"),
-			"fact_id":              map[string]any{"type": "integer", "description": "要撤回或质疑的 fact 节点 id"},
+			"fact_id":              map[string]any{"type": "integer", "description": "要修订状态的 fact 节点 id"},
 			"state":                map[string]any{"type": "string", "enum": []string{db.StateFactRetracted, db.StateFactDisputed}, "description": "默认 retracted；存疑待补证填 disputed"},
-			"reason":               strParam("撤回/质疑的明确技术依据"),
+			"reason":               strParam("必填：撤回/质疑的明确技术依据（追加记入不可覆盖的修订历史）"),
 			"evidence_activity_id": map[string]any{"type": "integer", "description": "可选：支撑本判定的真实执行记录 id"},
-			"cascade_stop_intents": map[string]any{"type": "boolean", "description": "默认 true：自动终止所有依赖该 fact 的 open/running/paused 下游意图"},
+			"cascade_stop_intents": map[string]any{"type": "boolean", "description": "默认 false（证据修订与执行控制分离）；仅在显式传入 true 时才联动终止下游依赖意图"},
 		}, "task_id", "fact_id", "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -670,32 +671,47 @@ func (s *Server) toolSupervisorRetractFact() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 
-			cascade := a.CascadeStopIntents == nil || *a.CascadeStopIntents
+			deps, depErr := t.Store.DependentActiveIntents(fid)
+			var depIDs []int64
+			if depErr == nil {
+				for _, dep := range deps {
+					depIDs = append(depIDs, dep.ID)
+				}
+			}
+			sort.Slice(depIDs, func(i, j int) bool { return depIDs[i] < depIDs[j] })
+
+			cascade := a.CascadeStopIntents != nil && *a.CascadeStopIntents
 			var stoppedIDs []int64
-			if cascade {
-				deps, err := t.Store.DependentActiveIntents(fid)
-				if err == nil {
-					for _, dep := range deps {
-						prev, _, stopErr := s.stopOneIntent(t, dep.ID)
-						if stopErr == nil && (prev == "running" || prev == "open" || prev == "paused") {
-							stoppedIDs = append(stoppedIDs, dep.ID)
-						}
+			if cascade && depErr == nil {
+				for _, dep := range deps {
+					prev, _, stopErr := s.stopOneIntent(t, dep.ID)
+					if stopErr == nil && (prev == "running" || prev == "open" || prev == "paused") {
+						stoppedIDs = append(stoppedIDs, dep.ID)
 					}
 				}
 			}
 			sort.Slice(stoppedIDs, func(i, j int) bool { return stoppedIDs[i] < stoppedIDs[j] })
 
+			var meta struct {
+				RetractionHistory []any `json:"retraction_history"`
+			}
+			_ = json.Unmarshal(updated.Payload, &meta)
 			nid := fid
-			msg := fmt.Sprintf("Supervisor 将事实 #%d 标记为 %s（级联止损意图 %d 条）：%s", fid, updated.State, len(stoppedIDs), reason)
+			msg := fmt.Sprintf("Supervisor 将事实 #%d 修订为 %s（历史记录 %d 条，下游活跃意图 %d 条，已联动停止 %d 条）：%s",
+				fid, updated.State, len(meta.RetractionHistory), len(depIDs), len(stoppedIDs), reason)
 			s.engine.emitActivity(t, db.Activity{
 				NodeID: &nid, Worker: supervisorWorkerName, Kind: "text",
 				Summary: preview(msg, 200), Detail: msg,
 			})
 			t.NotifyHint([]string{msg})
 			return jsonResult(map[string]any{
-				"fact_id":            fid,
-				"state":              updated.State,
-				"stopped_intent_ids": stoppedIDs,
+				"authority":                   agent.AuthorityEvidenceRevision,
+				"fact_id":                     fid,
+				"state":                       updated.State,
+				"reason":                      reason,
+				"history_length":              len(meta.RetractionHistory),
+				"dependent_active_intent_ids": depIDs,
+				"stopped_intent_ids":          stoppedIDs,
 			})
 		})
 }
