@@ -852,6 +852,45 @@ func (e *Engine) KillWork(intentID int64) error {
 	return nil
 }
 
+// EscalateWork relays an existing intent in-place onto targetProfileID without
+// deleting the intent or losing its workspace files. The strong model receives
+// ONLY objective raw terminal/tool outputs and disk files (no weak-model
+// subjective WORKPAD conclusions).
+func (e *Engine) EscalateWork(t *Task, intentID, targetProfileID int64, reason string) error {
+	if t == nil || t.Store == nil {
+		return fmt.Errorf("任务探索图不可用")
+	}
+	prevID, state, err := t.Store.EscalateIntentModel(intentID, targetProfileID, reason)
+	if err != nil {
+		return err
+	}
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run != nil {
+		run.cancel(agent.AbortEscalateRelay)
+		log.Printf("[escalation] task %s 意图 #%d 正在运行，已发原地升档接力信号 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
+		return nil
+	}
+	switch state {
+	case "exhausted", "blocked", "stopped", "paused":
+		if err := transitionIntentState(t.Store, intentID, state, "open"); err != nil {
+			return fmt.Errorf("意图 #%d 重新入队失败: %w", intentID, err)
+		}
+		log.Printf("[escalation] task %s 意图 #%d (%s->open) 原地升档接力入队 (profile #%d -> #%d)", t.ID, intentID, state, prevID, targetProfileID)
+		return nil
+	case "open":
+		log.Printf("[escalation] task %s 排队意图 #%d 已原地更新目标模型 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
+		return nil
+	case "running":
+		// DB says running but not in local work map (stale); return to open safely.
+		_ = transitionIntentState(t.Store, intentID, "running", "open")
+		return nil
+	default:
+		return fmt.Errorf("意图 #%d 当前状态为 %s，无法原地升档接力", intentID, state)
+	}
+}
+
 // Broadcaster exposes the engine's live activity pub/sub (used by the SSE handler).
 func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
@@ -1674,6 +1713,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 迟到结果忽略（任务已终态），意图标记 stopped", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return true
+	}
+	// In-place strong-model escalation relay: requeue the SAME intent to open
+	// without deleting workspace files or emitting a false stopped/done wake.
+	if errors.Is(workCause, agent.AbortEscalateRelay) {
+		iid := intent.ID
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+			log.Printf("[escalation] task %s 意图 #%d 升档回退 open 失败: %v", t.ID, intent.ID, err)
+		} else {
+			msg := fmt.Sprintf("[Escalation] 意图 #%d 已原地移交强模型接力（保留磁盘文件与客观终端结果，屏蔽前任主观结论）", intent.ID)
+			log.Printf("[escalation] task %s %s", t.ID, msg)
+			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
+		}
 		e.touch(t.ID)
 		return true
 	}

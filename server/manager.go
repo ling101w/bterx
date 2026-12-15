@@ -337,6 +337,9 @@ const (
 	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
 	// 每 run 读一次,切换只影响之后启动的 run。
 	settingNoaCompaction = "noa_compaction"
+	// 全量 MITM 录包开关（默认开启 true）：开启时所有 Worker HTTP 请求默认走录制代理自动留证；
+	// 在平台设置里关闭后切回按需 bterx-capture 录包模式。每 run 读一次，即时生效。
+	settingWorkerFullMITM = "worker_full_mitm_capture"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend calls DeepSeek's independent web-search API.
@@ -737,6 +740,21 @@ func (m *Manager) NoaCompactionEnabled() bool {
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// WorkerFullMITMCaptureEnabled reports whether Worker HTTP requests are routed
+// through the MITM recording proxy by default (default true). Operators can
+// toggle this off in Settings to switch back to opt-in bterx-capture.
+func (m *Manager) WorkerFullMITMCaptureEnabled() bool {
+	if m == nil || m.pg == nil {
+		return true
+	}
+	return m.pg.GetBool(settingWorkerFullMITM, true)
+}
+
+// SetWorkerFullMITMCapture persists the worker full-MITM capture setting.
+func (m *Manager) SetWorkerFullMITMCapture(on bool) error {
+	return m.pg.SetBool(settingWorkerFullMITM, on)
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；

@@ -4,14 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+const (
+	ListMaterialsToolName = "list_materials"
+	GetMaterialToolName   = "get_material"
+	SaveMaterialToolName  = "save_material"
+)
+
 // Missing host/setting means off. Rechecked on every write for running sessions.
 var IntelligenceEnabled func() bool
 var IntelligenceRecord func(context.Context, int64, int64, string, db.IntelligenceInput) (int64, error)
+var IntelligenceList func(context.Context, db.IntelligenceFilter) (*db.IntelligencePage, error)
+var IntelligenceGet func(context.Context, int64, int64) (*db.Intelligence, error)
+var MaterialSave func(context.Context, int64, int64, string, db.IntelligenceInput) (int64, error)
 var CredentialRecorded func()
 
 func intelligenceEnabled() bool { return IntelligenceEnabled != nil && IntelligenceEnabled() }
@@ -61,6 +71,178 @@ func (t *ToolSet) recordIntelligence() actool.CoreTool {
 		}
 		return actool.Text(fmt.Sprintf("intelligence recorded: %d", id)), nil
 	})
+}
+
+// listMaterialsTool exposes a redacted index of task materials/credentials
+// (accounts, Cookies, JWTs, API keys, leads) stored in task_intelligence. Safe
+// for Planner, Worker, and MainAgent — raw secret contents are never returned here.
+func (t *ToolSet) listMaterialsTool() actool.CoreTool {
+	return readTool(ListMaterialsToolName,
+		"查看当前任务（及直接关联父任务）物料/凭据库的脱敏目录（测试账号、Cookie、JWT、API Key、敏感线索等，不含明文秘密）。Planner 据此了解可用身份物料；Worker 查到 id 后调 get_material(id) 取真实凭据使用。",
+		obj(map[string]any{
+			"kind":   map[string]any{"type": "string", "enum": []string{"credential", "lead", "sensitive_data"}, "description": "可选：按物料类型过滤（默认查全部）"},
+			"query":  str("可选：按标题/域名关键字过滤"),
+			"limit":  intp("返回上限，默认 20，最大 50"),
+		}),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			if IntelligenceList == nil {
+				return actool.Text(`{"items":[],"total":0,"note":"物料库存储未初始化"}`), nil
+			}
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID = RunInfoFrom(ctx).TaskID
+			}
+			if taskID <= 0 {
+				return actool.Errorf("list_materials 需要当前任务上下文"), nil
+			}
+			var a struct {
+				Kind  string `json:"kind"`
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &a)
+			if a.Limit <= 0 || a.Limit > 50 {
+				a.Limit = 20
+			}
+			page, err := IntelligenceList(ctx, db.IntelligenceFilter{
+				TaskID: taskID,
+				Kind:   strings.TrimSpace(a.Kind),
+				Query:  strings.TrimSpace(a.Query),
+				Limit:  a.Limit,
+			})
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			items := make([]map[string]any, 0, len(page.Items))
+			for _, it := range page.Items {
+				row := map[string]any{
+					"id":         it.ID,
+					"kind":       it.Kind,
+					"title":      redactIdentitySummary(it.Title),
+					"status":     it.Status,
+					"confidence": it.Confidence,
+				}
+				if len(it.AssetIDs) > 0 {
+					row["asset_ids"] = it.AssetIDs
+				}
+				if it.Inherited {
+					row["inherited"] = true
+					row["source_task_id"] = it.TaskID
+				}
+				items = append(items, row)
+			}
+			return jsonResult(map[string]any{
+				"total":  page.Total,
+				"counts": page.Counts,
+				"items":  items,
+			})
+		})
+}
+
+// getMaterialTool fetches the full content of one task material/credential by
+// id for Workers and MainAgent (blocked from Planner to avoid bloating or
+// leaking raw secrets into planning rounds).
+func (t *ToolSet) getMaterialTool() actool.CoreTool {
+	return readTool(GetMaterialToolName,
+		"按 id 读取当前任务物料/凭据库中的完整内容（测试账号、Cookie、JWT、API Key、来源证据等），供 Worker 直接在请求/越权测试中使用。",
+		obj(map[string]any{
+			"id": idp("list_materials 返回的物料 id"),
+		}, "id"),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			if IntelligenceGet == nil {
+				return actool.Errorf("get_material 当前不可用：物料库未初始化"), nil
+			}
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID = RunInfoFrom(ctx).TaskID
+			}
+			if taskID <= 0 {
+				return actool.Errorf("get_material 需要当前任务上下文"), nil
+			}
+			var a struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &a); err != nil || pid(a.ID) <= 0 {
+				return actool.Errorf("id 必须为正整数"), nil
+			}
+			item, err := IntelligenceGet(ctx, taskID, pid(a.ID))
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(item)
+		})
+}
+
+// saveMaterialTool lets Workers or operators (MainAgent) deposit test accounts,
+// Cookies, JWTs, API keys, or reusable task materials into the shared vault
+// independently of automatic intelligence extraction settings.
+func (t *ToolSet) saveMaterialTool() actool.CoreTool {
+	return writeTool(SaveMaterialToolName,
+		"向当前任务共享物料/凭据库存入一条可复用的测试账号、Cookie、JWT、API Key 或关键物料，方便同任务其他 Worker 通过 list_materials / get_material 直接复用（title 禁止含密码/Token 原文，原文放 content）。",
+		intelligenceSchema(),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			var in db.IntelligenceInput
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return actool.Errorf("无效物料参数: " + err.Error()), nil
+			}
+			if strings.TrimSpace(in.Kind) == "" {
+				in.Kind = "credential"
+			}
+			if strings.TrimSpace(in.Confidence) == "" {
+				in.Confidence = "observed"
+			}
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID = RunInfoFrom(ctx).TaskID
+			}
+			if taskID <= 0 {
+				return actool.Errorf("save_material 需要当前任务上下文"), nil
+			}
+			nodeID := t.ownerNode
+			if nodeID <= 0 {
+				nodeID = RunInfoFrom(ctx).IntentID
+			}
+			saver := MaterialSave
+			if saver == nil {
+				saver = IntelligenceRecord
+			}
+			if saver == nil {
+				return actool.Errorf("物料库存储未初始化"), nil
+			}
+			id, err := saver(ctx, taskID, nodeID, t.worker, in)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			t.writes.Intelligence++
+			return jsonResult(map[string]any{"ok": true, "material_id": id, "kind": in.Kind, "title": in.Title})
+		})
+}
+
+// buildWorkerResourceIndex builds a compact 1-line startup index telling a
+// Worker how many asset_notes and task materials exist for this intent/task, so
+// it knows to pull them via list_asset_notes / list_materials without bloating
+// the system prompt with raw notes or secrets.
+func buildWorkerResourceIndex(ctx context.Context, taskID int64, ts *db.ExplorationStore, assetIDs []int64) string {
+	var parts []string
+	if ts != nil && len(assetIDs) > 0 {
+		if notes, err := ts.AssetNotesForAssets(assetIDs, 6); err == nil && len(notes) > 0 {
+			parts = append(parts, fmt.Sprintf("本资产有 %d 条前人备注（含 WAF/鉴权踩坑，调 list_asset_notes 查看）", len(notes)))
+		}
+	}
+	if taskID > 0 && IntelligenceList != nil {
+		if page, err := IntelligenceList(ctx, db.IntelligenceFilter{TaskID: taskID, Limit: 5}); err == nil && page != nil && page.Total > 0 {
+			credN := page.Counts["credential"]
+			if credN > 0 {
+				parts = append(parts, fmt.Sprintf("任务物料库有 %d 份物料（含 %d 份凭据/账号，调 list_materials / get_material 取用）", page.Total, credN))
+			} else {
+				parts = append(parts, fmt.Sprintf("任务物料库有 %d 份共享物料（调 list_materials / get_material 取用）", page.Total))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\n\n【可用线索/物料索引（1 行目录，正文按需调工具拉取）】：\n" + strings.Join(parts, "；")
 }
 func intelligenceWorkflow(ctx context.Context, tools []actool.CoreTool) ([]actool.CoreTool, string) {
 	enabled := intelligenceEnabled() && RunInfoFrom(ctx).TaskID > 0

@@ -704,24 +704,47 @@ func (s *Server) seedPlannerDeadlineTool() {
 	}
 }
 
-// seedSRCPlannerTools binds SRC P1/P2 tools (triage_assets, verify_poc,
-// diff_identity) on existing databases and refreshes schemas for add_intent,
-// update_playbook, triage_assets, verify_poc, and report_finding.
+// seedSRCPlannerTools binds SRC P1/P2 tools (triage_assets, escalate_work,
+// materials vault, and downstream reporter/retester verification tools) on
+// existing databases and refreshes their schemas.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v2"
+	const flag = "src_planner_funnel_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-	_ = s.m.pg.AddAgentToToolBinding("planner", []string{agent.TriageAssetsToolName, "diff_identity"})
-	_ = s.m.pg.AddAgentToToolBinding("worker", []string{agent.VerifyPoCToolName, "diff_identity"})
-	_ = s.m.pg.AddAgentToToolBinding("retester", []string{"diff_identity"})
+	_ = s.m.pg.AddAgentToToolBinding("planner", []string{
+		agent.TriageAssetsToolName,
+		agent.EscalateWorkToolName,
+		agent.ListMaterialsToolName,
+		"diff_identity",
+	})
+	_ = s.m.pg.AddAgentToToolBinding("worker", []string{
+		agent.ListMaterialsToolName,
+		agent.GetMaterialToolName,
+		agent.SaveMaterialToolName,
+		"diff_identity",
+	})
+	_ = s.m.pg.AddAgentToToolBinding("mainagent", []string{
+		agent.ListMaterialsToolName,
+		agent.GetMaterialToolName,
+		agent.SaveMaterialToolName,
+	})
+	// Verification & traffic-diff belong to downstream Finding agents (reporter / retester),
+	// keeping Workers focused on exploitation and fast finding ingestion.
+	_ = s.m.pg.AddAgentToToolBinding("reporter", []string{agent.VerifyPoCToolName, "diff_identity"})
+	_ = s.m.pg.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity"})
+	_ = s.m.pg.RemoveAgentFromTool("worker", agent.VerifyPoCToolName)
 	refreshKeys := map[string]bool{
-		agent.TriageAssetsToolName: true,
-		agent.VerifyPoCToolName:    true,
-		"add_intent":               true,
-		"update_playbook":          true,
-		"report_finding":           true,
+		agent.TriageAssetsToolName:  true,
+		agent.EscalateWorkToolName:  true,
+		agent.ListMaterialsToolName: true,
+		agent.GetMaterialToolName:   true,
+		agent.SaveMaterialToolName:  true,
+		agent.VerifyPoCToolName:     true,
+		"add_intent":                true,
+		"update_playbook":           true,
+		"report_finding":            true,
 	}
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if !refreshKeys[seed.Key] {

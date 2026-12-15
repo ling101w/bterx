@@ -318,11 +318,24 @@ func workerKBScopeAuth(taskID int64, as *db.AssetStore) KBScopeAuth {
 	return auth
 }
 
-// forceWorkerMITMProxy returns true when operators explicitly opt back into
-// routing all worker commands through the MITM recording proxy.
+// WorkerFullMITMCaptureEnabled is wired by the server from platform settings
+// (default true: full MITM traffic recording for workers; set false in Settings
+// to switch to opt-in per-command bterx-capture).
+var WorkerFullMITMCaptureEnabled func() bool
+
+// forceWorkerMITMProxy returns whether all worker HTTP traffic should route
+// through the MITM recording proxy by default. Priority:
+//  1. Explicit ARTEX_FORCE_MITM_PROXY env var (1/true/yes/on vs 0/false/no/off)
+//  2. Platform setting callback WorkerFullMITMCaptureEnabled (default true)
+//  3. Built-in default: true (full MITM recording enabled)
 func forceWorkerMITMProxy() bool {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_FORCE_MITM_PROXY")))
-	return v == "1" || v == "true" || v == "yes"
+	if v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_FORCE_MITM_PROXY"))); v != "" {
+		return v == "1" || v == "true" || v == "yes" || v == "on"
+	}
+	if WorkerFullMITMCaptureEnabled != nil {
+		return WorkerFullMITMCaptureEnabled()
+	}
+	return true
 }
 
 func (w *Worker) resolveWorkerProxies() (egressAddr, recordAddr, recordCA string) {
@@ -614,6 +627,77 @@ func intentHasExplicitRunSeconds(intent *db.Node) bool {
 	return json.Unmarshal(intent.Payload, &p) == nil && pid(p.RunSeconds) > 0
 }
 
+func intentTerminalOnlyHandoff(intent *db.Node) (bool, string) {
+	if intent == nil || len(intent.Payload) == 0 {
+		return false, ""
+	}
+	var p struct {
+		Handoff struct {
+			TerminalOnly bool   `json:"terminal_only"`
+			Reason       string `json:"reason"`
+		} `json:"_handoff"`
+	}
+	if json.Unmarshal(intent.Payload, &p) != nil {
+		return false, ""
+	}
+	return p.Handoff.TerminalOnly, strings.TrimSpace(p.Handoff.Reason)
+}
+
+// renderObjectiveTerminalHandoff builds a strictly objective handoff block for
+// an escalated strong-model worker: workspace disk files (excluding subjective
+// WORKPAD.json) + raw terminal/tool outputs from the prior run, framed inside
+// the per-run Nonce data envelope so weak-model opinions never poison the relay.
+func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, runDir, reason string, env dataEnvelope) string {
+	var body strings.Builder
+	if reason != "" {
+		body.WriteString("升档理由: " + reason + "\n")
+	}
+	if runDir != "" {
+		if entries, err := os.ReadDir(runDir); err == nil {
+			var files []string
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, ".") || strings.EqualFold(name, "WORKPAD.json") {
+					continue
+				}
+				if info, err := e.Info(); err == nil {
+					if e.IsDir() {
+						files = append(files, name+"/")
+					} else {
+						files = append(files, fmt.Sprintf("%s (%dB)", name, info.Size()))
+					}
+				}
+			}
+			if len(files) > 0 {
+				body.WriteString("工作目录现有真实文件: " + strings.Join(files, ", ") + "\n")
+			}
+		}
+	}
+	if ts != nil && intentID > 0 {
+		if acts, err := ts.RecentIntentToolResults(intentID, 16); err == nil && len(acts) > 0 {
+			body.WriteString("前任客观终端/工具原始返回（已过滤模型主观总结与 JSON 笔记）：\n")
+			for _, a := range acts {
+				statusTag := "ok"
+				if a.IsError {
+					statusTag = "err"
+				}
+				snippet := strings.TrimSpace(a.Detail)
+				if snippet == "" {
+					snippet = strings.TrimSpace(a.Summary)
+				}
+				snippet = truncateRunes(snippet, 420)
+				body.WriteString(fmt.Sprintf("- [step#%d %s %s] %s\n", a.ID, a.Tool, statusTag, snippet))
+			}
+		}
+	}
+	if strings.TrimSpace(body.String()) == "" {
+		return ""
+	}
+	return "\n\n【强模型原地接力（仅客观终端证据，已隔离前任弱模型主观结论/WORKPAD）】\n" +
+		"前任弱模型的主观推断与 JSON 笔记已全部屏蔽，以下仅为工作目录真实文件与客观工具原始输出；请以原始输出与你亲自实测为准继续深挖：\n" +
+		env.wrap("terminal_handoff", body.String())
+}
+
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
 // launch USER message for AWARENESS ONLY. The framing is deliberately strong: the overview
 // must NOT widen the worker's job — it still does only its assigned intent. Its sole
@@ -673,9 +757,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetWorkpadRunDir(runDir)
 	workpad, _ := LoadWorkpad(runDir)
 	usePi := piWorkerEnabled() && w.cfgResolver != nil
+	terminalOnlyHandoff, escalateReason := intentTerminalOnlyHandoff(intent)
 	relaySeg := workpad.RelayCount
 	freshRelay := false
-	if message == "" && WorkpadIsSubstantive(workpad) && workerHasPriorSession(w.tx, w.workDir, usePi, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
+	if terminalOnlyHandoff && message == "" {
+		// Strong-model escalation relay: always start a brand-new clean session
+		// segment and NEVER inject the prior weaker model's subjective WORKPAD.json.
+		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
+			relaySeg = nextRelay
+			workpad.RelayCount = nextRelay
+		}
+	} else if message == "" && WorkpadIsSubstantive(workpad) && workerHasPriorSession(w.tx, w.workDir, usePi, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
 		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
 			relaySeg = nextRelay
 			workpad.RelayCount = nextRelay
@@ -762,7 +854,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			sysBody += RenderMechanismCardsBlock(mechCards)
 		}
 	}
-	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
+	if idxLine := buildWorkerResourceIndex(ctx, taskID, ts, intentAssetIDs(intent)); idxLine != "" {
+		sysBody += idxLine
+	}
+	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；发现真实漏洞时优先直接 report_finding 入库（下游报告/复测 Agent 会接手流量整理与报告撰写）。若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
@@ -840,9 +935,19 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
+	if terminalOnlyHandoff {
+		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workerEnv); hb != "" {
+			input += hb
+		}
+		emitWrap(db.Activity{
+			Kind:    "text",
+			Summary: fmt.Sprintf("[Escalation] 强模型原地接力 (r%d)：已隔离前任弱模型主观结论/WORKPAD，仅加载客观终端返回与工作目录文件", relaySeg),
+			Detail:  escalateReason,
+		})
+	}
 
 	if usePi {
-		resumingPi := !freshRelay && workerPiSessionHasTranscript(w.workDir, sessionID)
+		resumingPi := !freshRelay && !terminalOnlyHandoff && workerPiSessionHasTranscript(w.workDir, sessionID)
 		piInput := buildPiLaunchInput(input, intent, workpad, freshRelay, resumingPi, requestID, message)
 		if freshRelay {
 			emitWrap(db.Activity{
@@ -862,12 +967,16 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
 	// Fresh-context relay vs legacy resume:
+	// - On strong-model escalation (terminalOnlyHandoff), start a clean session
+	//   with objective terminal outputs only (zero weak-model WORKPAD/chat).
 	// - When a substantive WORKPAD.json exists from a prior lease/segment and
 	//   this is an automated continuation (message == ""), start cleanly on the
 	//   new relay segment with WORKPAD.json injected — zero chat-history rot.
 	// - Otherwise fall back to resuming the active segment transcript.
 	alreadyRecorded := false
-	if freshRelay {
+	if terminalOnlyHandoff {
+		// Clean fresh session; objective terminal handoff already appended to input.
+	} else if freshRelay {
 		input += RenderWorkpadBlock(workpad)
 		emitWrap(db.Activity{
 			Kind:    "text",

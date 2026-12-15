@@ -542,23 +542,49 @@ func collectResolvedPlaybookTargets(_ string, ts *db.ExplorationStore) map[strin
 	return resolved
 }
 
-// renderPlaybookTail appends L0 PLAYBOOK.json at the TAIL of the planner wake-up
-// user message (Path A: static prefix untouched, fresh playbook attached to the
-// trailing event snapshot).
+// renderPlaybookTail renders PLAYBOOK.json in ultra-dense line-oriented form
+// at the tail of the planner wake-up user message. Only non-overlapping state
+// (phase, global_rules, parked revisit items, shared_index) is emitted; active/
+// disproved/inconclusive hypotheses are intentionally omitted here because
+// graph_overview.chain_view and retracted_facts already own them.
 func renderPlaybookTail(pb Playbook, pruned []string) string {
-	empty := pb.Phase == "" && len(pb.GlobalRules) == 0 && len(pb.Hypotheses) == 0 && pb.SharedIndex == ""
-	if empty {
-		return "\n\n【L0 战术剧本 PLAYBOOK.json（当前为空，硬上限 4KB）】：{}\n提示：进入多轮攻坚/发现跨目标规律或需跟踪未解高价值假设时，可用 update_playbook 维护 phase / global_rules / hypotheses（严禁写流水账；无确定性反证禁标 disproved）。"
+	var parked []PlaybookHypothesis
+	for _, h := range pb.Hypotheses {
+		if h.Status == HypothesisParked {
+			parked = append(parked, h)
+		}
 	}
-	b, err := json.Marshal(pb)
-	if err != nil {
-		return ""
+	if pb.Phase == "" && len(pb.GlobalRules) == 0 && len(parked) == 0 && pb.SharedIndex == "" {
+		return "\n[PLAYBOOK] empty (only store phase / global_rules / parked+revisit_condition via update_playbook)"
 	}
-	note := ""
+	var b strings.Builder
+	b.WriteString("\n[PLAYBOOK]")
+	if pb.Phase != "" {
+		b.WriteString(" phase=")
+		b.WriteString(pb.Phase)
+	}
+	if pb.SharedIndex != "" {
+		b.WriteString(" ")
+		b.WriteString(pb.SharedIndex)
+	}
 	if len(pruned) > 0 {
-		note = fmt.Sprintf("（运行时已自动清理已归档/忽略的目标：%s）", strings.Join(pruned, ", "))
+		b.WriteString(" pruned=")
+		b.WriteString(strings.Join(pruned, ","))
 	}
-	return fmt.Sprintf("\n\n【L0 战术剧本 PLAYBOOK.json（尾挂态，硬上限 4KB；用 update_playbook 增量维护）%s】：\n%s", note, string(b))
+	for i, r := range pb.GlobalRules {
+		b.WriteString(fmt.Sprintf("\nR%d: %s", i+1, r))
+	}
+	for i, h := range parked {
+		line := fmt.Sprintf("\nP%d: %s | %s", i+1, h.TargetID, h.Path)
+		if strings.TrimSpace(h.Checkpoint) != "" {
+			line += " | cp:" + strings.TrimSpace(h.Checkpoint)
+		}
+		if strings.TrimSpace(h.RevisitCondition) != "" {
+			line += " | need:" + strings.TrimSpace(h.RevisitCondition)
+		}
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 type playbookUpdateInput struct {
@@ -641,10 +667,10 @@ func applyPlaybookUpdate(pb *Playbook, in playbookUpdateInput) {
 
 func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 	return t.writeExpTool("update_playbook",
-		"维护本任务的 L0 强结构化战术剧本 PLAYBOOK.json（硬上限 4KB，禁止写流水账；超长字段或超上限条数会自动截断/按最早已证伪项淘汰并在 warnings 中提示，无需手工删改重试）。仅允许维护 3 个可写字段（第 4 个字段 shared_index 由运行时自动生成、只读）：\n"+
-			"1. phase（≤120 字）：当前阶段与调度节奏（如 sweep / deep_push / salvage）；\n"+
-			"2. global_rules（最多 10 条，单条 ≤240 字）：本场运行期热补丁规则（如故障渠道避让、范围红线、跨目标共性 WAF 规则；勿把历史封矿清单全塞进这里，善用图谱 digest/fact 编号）；\n"+
-			"3. hypotheses（每 target_id 最多 5 条，path ≤200 字）：跟踪高价值目标的关键路径假设，严格区分 active / parked / disproved / inconclusive；标 disproved 必须给确定性反证 evidence_ref（如 fact#ID / 代码拦截点），弱模型超时未果只能标 inconclusive；已闭环或标 ignore 归档的目标请用 remove_targets 及时清理释放 4KB 配额。",
+		"维护本任务的精简 L0 战略备忘 PLAYBOOK（仅存黑板未覆盖的 3 类非重叠信息，硬上限 4KB）：\n"+
+			"1. phase（≤120 字）：当前阶段节奏（如 sweep / deep_push）；\n"+
+			"2. global_rules（最多 10 条，单条 ≤240 字）：跨目标硬规律与红线（WAF 阈值、故障渠道避让等）；\n"+
+			"3. hypotheses（重点用于 status=parked 挂起线索）：仅在缺前置条件（如第二套账号/内网 SSRF）需暂挂等条件唤醒时写入 parked + checkpoint + revisit_condition；常规进行中/已结束/已撤回状态已在 graph_overview 体现，无需重复抄写。",
 		obj(map[string]any{
 			"phase":        str("可选：更新当前阶段与调度节奏（≤120 字），如 sweep / deep_push / salvage"),
 			"global_rules": map[string]any{"type": "array", "maxItems": playbookMaxRules, "items": map[string]any{"type": "string"}, "description": "可选：整体替换全局热补丁规则（最多 10 条，单条 ≤240 字）"},

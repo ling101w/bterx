@@ -24,8 +24,8 @@ var plannerToolNames = map[string]bool{
 	"steer_work": true, "list_companies": true,
 	"list_assets":          true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, anti-hallucination retraction, semantic asset triage, asset-scoped intel, L0 playbook, bounded deadline extension, read-only identity diff).
-	"list_llm_profiles": true, "retract_fact": true, "record_asset_note": true, TriageAssetsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true, "diff_identity": true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, semantic asset triage, asset-scoped intel, redacted materials list, L0 playbook, bounded deadline extension, read-only identity diff).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, TriageAssetsToolName: true, ListMaterialsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true, "diff_identity": true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
@@ -36,7 +36,7 @@ var plannerToolNames = map[string]bool{
 // and goal verification (prove_goal / goal_met) stay explicitly separated.
 func PlannerToolAuthority(name string) string {
 	switch name {
-	case "steer_work", "kill_work", "add_intent":
+	case "steer_work", "kill_work", "add_intent", EscalateWorkToolName:
 		return AuthorityExecutionControl
 	case "retract_fact":
 		return AuthorityEvidenceRevision
@@ -58,7 +58,7 @@ func plannerToolAllowed(name string, final bool) bool {
 	}
 	switch name {
 	case "graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
-		"get_worker_output", "get_worker_trace", WorkpadGetToolName,
+		"get_worker_output", "get_worker_trace", WorkpadGetToolName, ListMaterialsToolName,
 		"search_all_worker_traces", "list_worker_traces", "list_goals",
 		"prove_goal", "goal_met", "planner_decision":
 		return true
@@ -90,17 +90,18 @@ const plannerCommanderInstruction = `
    - 对 ` + "`recent_stopped_intents`" + ` 与 ` + "`retracted_facts`" + ` 留墓碑的死路不原地重派；但无论本轮还是来自关联历史任务的 **inherited=true** 事实，只直接复用已验证的正向原语，**禁止凭单次失败/未命中/超时写下“此路不通/已穷尽/不存在/勿再试”类绝对否定结论**——未证实边界一律按 **inconclusive（可复核）** 处理。
 3. **零策略无进展闹钟自主拍板（` + "`progress_checkin`" + `）**：
    - 运行时只提供客观遥测（` + "`running_seconds`" + ` / ` + "`since_last_progress_seconds`" + ` / ` + "`tool_calls_since_progress`" + ` / ` + "`workpad_digest`" + `）和复查闹钟（可在 ` + "`add_intent`" + ` 自定 ` + "`check_in_minutes`" + `，5~60m），**由你全权决定下一步**：
-     · 先按运行长度分级查看（` + "`workpad_ready=true`" + ` 先看 ` + "`workpad_digest`" + ` 或 ` + "`get_worker_workpad`" + `；` + "`workpad_ready=false`" + ` 调 ` + "`get_worker_trace`" + `）；
-     · 若 Worker 正在推进有价值的深度代码/业务分析 → 直接 ` + "`NO_CHANGE`" + ` 放行；
-     · 若确实陷入原地空转（无论快模型还是已升档强模型）→ 决定 ` + "`steer_work`" + `、` + "`kill_work`" + `（写清 reason 留墓碑）+ 换正交视角/升降模型，或调 ` + "`update_playbook`" + ` 标为 ` + "`parked`" + `（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `）释放算力。
+     · 核查时优先以 ` + "`get_worker_trace`" + ` 里的客观终端输出为准，避免轻信快模型在 WORKPAD 中的主观否定；
+     · 若 Worker 正在推进有价值的深度分析 → 直接 ` + "`NO_CHANGE`" + ` 放行；
+     · 若是 **S 级核心资产且已有正向原语但默认快模型打不穿** → 优先调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地切强模型接力（系统自动屏蔽前任主观结论，只交接客观终端返回与工作目录文件）；
+     · 若方向跑偏或陷入原地死胡同 → ` + "`steer_work`" + `、` + "`kill_work`" + `（写清 reason 留墓碑）+ 换正交视角，或用 ` + "`update_playbook`" + ` 标为 ` + "`parked`" + `（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `）释放算力。
    - **执行控制与证据修订分离**：` + "`steer_work`" + ` / ` + "`kill_work`" + ` 仅用于控制执行；发现假阳性或存疑事实时，用 ` + "`retract_fact`" + ` 修订证据状态并保留理由与历史（绝非删除键，默认不自动杀下游意图），再按返回的 ` + "`dependent_active_intent_ids`" + ` 显式决定是否 ` + "`steer_work`" + ` 或 ` + "`kill_work`" + `。
 4. **双车道并发与防封控（` + "`lane`" + ` + ` + "`worker_slots.idle`" + `）**：
    - **Recon 车道（` + "`lane=\"recon\"`" + `、` + "`budget_tier=\"quick\"`" + `、默认快模型）**：面向广度去噪、指纹与 JS 抽取，可充分利用 ` + "`worker_slots.idle`" + ` 跨不同 Host 并行铺开；
    - **Deep 车道（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `、默认 ` + "`host_lock=true`" + `）**：面向 S/A 级高价值系统的深度业务/越权/利用链攻坚，引擎自动执行同 Host 互斥（避免多 Worker 互踢测试账号或打爆 WAF）；单目标深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁为凑并发拆碎同一目标。
    - 复杂业务链/卡点按需用 ` + "`pinned_profile_id`" + ` 升档强模型或换厂商破局；机械收尾与广度侦察回退默认快模型。
-5. **同资产共享与条件挂起（` + "`record_asset_note`" + ` + ` + "`PLAYBOOK.json`" + `）**：
-   - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，可用 ` + "`record_asset_note`" + ` 锚定到本任务 ` + "`asset_ids`" + ` 供 Worker 按需通过 ` + "`list_asset_notes`" + ` 查证（默认不自动注入，避免旧备注先入为主，且不跨任务串读）。
-   - 用 ` + "`update_playbook`" + ` 维护 ` + "`phase`" + ` / ` + "`global_rules`" + ` / 高价值 ` + "`hypotheses`" + `；暂时缺前置（如缺测试账号、缺内网跳板）的高价值方向标 ` + "`parked`" + ` 并写清 ` + "`revisit_condition`" + `，前置一到系统自动唤醒你复开。
+5. **同资产共享、物料库与精简挂起（` + "`record_asset_note`" + ` + ` + "`list_materials`" + ` + ` + "`PLAYBOOK`" + `）**：
+   - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，用 ` + "`record_asset_note`" + ` 锚定到 ` + "`asset_ids`" + `；可用 ` + "`list_materials`" + ` 查任务物料/凭据库脱敏目录。派 ` + "`add_intent`" + ` 时**不要手抄大段备注或凭据正文**，Worker 开工会自动看到 1 行目录索引并按需调工具拉取。
+   - ` + "`update_playbook`" + ` 仅存黑板未覆盖的 3 类非重叠信息：` + "`phase`" + `、` + "`global_rules`" + ` 和缺前置条件的 ` + "`parked`" + ` 挂起项（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `，前置一到自动唤醒复开）。
 6. **精简翻图往返与端到端紧凑交接（≤900 字）**：
    - 优先直接依据预取的 ` + "`graph_overview`" + `（含 ` + "`workpad_digest`" + `、` + "`cross_asset_clues`" + `、` + "`unscored_inbox`" + `）决策，仅在存在告警、结论冲突或需核验原始证据时定点下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
    - **端到端长命攻坚**：对 S/A 级高价值目标优先派端到端长意图（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `）；换代/补刀交接严格控制在 **≤900 字** 内，只保留“已验证正向原语 + 已试窄失败边界 + 与上一棒明确不同的正交切入角度”。临近任务截止且在跑 Worker 已进入明确提取收尾时，可调 ` + "`extend_task_deadline`" + ` 申请有限续时。`

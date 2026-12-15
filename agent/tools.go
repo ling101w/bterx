@@ -87,7 +87,8 @@ type ToolSet struct {
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
-	steerWork func(intentID int64, msg string) error
+	steerWork        func(intentID int64, msg string) error
+	escalateWork     func(intentID, targetProfileID int64, reason string) error
 	// Commander callbacks wired by Planner for active model tiering and live
 	// runtime anomaly visibility. nil = unavailable / no-op.
 	listProfiles     func() []PlannerLLMProfile
@@ -773,7 +774,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
-	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
+	doneCompact := compactIntents(recentDone, parentsOf, yieldsOf)
+	for i, n := range recentDone {
+		if r := strings.TrimSpace(n.DeleteReason); r != "" {
+			doneCompact[i]["stop_reason"] = truncateRunes(r, 120)
+		} else if r := strings.TrimSpace(n.BlockedReason); r != "" {
+			doneCompact[i]["stop_reason"] = truncateRunes(r, 120)
+		}
+		if (n.State == "exhausted" || n.State == "blocked") && t.playbookTaskDir != "" {
+			if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
+				if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {
+					doneCompact[i]["workpad_ready"] = true
+				}
+			}
+		}
+	}
+	out["recent_done_intents"] = doneCompact
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
 	const coldDigestsCap = 15
@@ -1677,8 +1693,9 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 // VerifyPoCToolName is the pure-Go deterministic Proof-Carrying verification
-// tool exposed to Workers so PoCs and witness triplets can be verified before
-// report_finding.
+// tool bound to downstream Finding agents (reporter / retester), NOT workers,
+// so workers stay focused on exploitation while downstream agents handle
+// traffic binding, verification, and reporting.
 const VerifyPoCToolName = "verify_poc"
 
 func verifySpecSchema() map[string]any {
@@ -1691,7 +1708,7 @@ func verifySpecSchema() map[string]any {
 		"timeout_seconds":  intp("单次超时秒数（默认 15，最大 45）"),
 	}, "url")
 	return obj(map[string]any{
-		"mode":                map[string]any{"type": "string", "enum": []string{evidence.VerifyModeIDORTriplet, evidence.VerifyModeCORS, evidence.VerifyModeOpenRedirect, evidence.VerifyModeSecretLeak, evidence.VerifyModeOOBNonce, evidence.VerifyModeHTTPReplay, evidence.VerifyModeBooleanBlind, evidence.VerifyModeTimeBlind}, "description": "纯代码核验模式：idor_triplet / cors / open_redirect / secret_leak / oob_nonce / http_replay / boolean_blind / time_blind"},
+		"mode":                map[string]any{"type": "string", "enum": []string{evidence.VerifyModeIDORTriplet, evidence.VerifyModeCORS, evidence.VerifyModeOpenRedirect, evidence.VerifyModeSecretLeak, evidence.VerifyModeHTTPReplay, evidence.VerifyModeBooleanBlind, evidence.VerifyModeTimeBlind}, "description": "纯代码核验模式：idor_triplet / cors / open_redirect / secret_leak / http_replay / boolean_blind / time_blind"},
 		"baseline_id":         str("idor_triplet：账号 A 基准流量 ID"),
 		"attack_id":           str("idor_triplet / cors / open_redirect / secret_leak：攻击/证明流量 ID"),
 		"neg_ctrl_id":         str("idor_triplet：不存在资源 ID 的负对照流量 ID"),
@@ -1699,7 +1716,6 @@ func verifySpecSchema() map[string]any {
 		"expected_host":       str("open_redirect：期望跳转到的外部域名"),
 		"expected_pattern":    str("可选：期望在正向响应出现（且负对照不出现）的字面量或正则"),
 		"expected_status":     intp("http_replay：可选期望状态码"),
-		"oob_nonce":           str("oob_nonce：唯一带外回调 Nonce（≥8 字符）"),
 		"canary":              str("http_replay：动态 Canary 标记（正向命中、负对照未命中）"),
 		"positive_req":        reqSchema,
 		"negative_req":        reqSchema,
@@ -1711,7 +1727,7 @@ func verifySpecSchema() map[string]any {
 
 func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 	return readTool(VerifyPoCToolName,
-		"纯 Go Proof-Carrying 确定性验真器（0 LLM）：在调用 report_finding 前，对已录制流量（idor_triplet/cors/open_redirect/secret_leak）、OOB Nonce 或独立 HTTP 重放+负对照（http_replay/boolean_blind/time_blind）跑确定性断言，自动排除 SPA 200 壳、占位符密钥、LB 轮询漂移和网络抖动假阳性。",
+		"纯 Go Proof-Carrying 确定性验真器（0 LLM，供下游报告/复测 Agent 使用）：对已录制流量（idor_triplet/cors/open_redirect/secret_leak）或独立 HTTP 重放+负对照（http_replay/boolean_blind/time_blind）跑确定性断言，自动排除 SPA 200 壳、占位符密钥、LB 轮询漂移和网络抖动假阳性。",
 		verifySpecSchema(),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.verifier == nil {
@@ -1727,22 +1743,20 @@ func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 }
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。支持附带 verify_spec 触发纯 Go Proof-Carrying 确定性核验（若显式传入 verify_spec 且被确定性驳回则不会写入假漏洞）。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的漏洞并优先入库（下游报告/复测 Agent 会负责流量核验、补绑与成文，Worker 专注打穿与提供可复现 evidence 即可）。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
-		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
+		"traffic_refs": map[string]any{"type": "array", "description": "可选；如有现成流量 ID 可顺手传入，缺失也不阻止入库（下游报告 Agent 会结合全量录包核验与补绑）。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
-		"verify_spec": verifySpecSchema(),
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
-			IntentID                                     json.RawMessage      `json:"intent_id"`
-			AssetIDs                                     []json.RawMessage    `json:"asset_ids"`
-			TrafficRefs                                  []db.TrafficRef      `json:"traffic_refs"`
-			EvidenceHintID                               json.RawMessage      `json:"evidence_hint_id"`
-			VerifySpec                                   *evidence.VerifySpec `json:"verify_spec"`
+			IntentID                                     json.RawMessage   `json:"intent_id"`
+			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
+			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
+			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1750,11 +1764,6 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
 		}
-		// Auto-binding off: ignore the evidence params instead of rejecting the call.
-		// stripTrafficParameters already removes them from the advertised schema, but
-		// models routinely emit fields anyway — failing here would discard a confirmed
-		// finding over a stray parameter. The success path below reports evidence_status
-		// "not_bound" with the "已关闭，可在页面人工关联" note, which is what the caller needs.
 		if !findingTrafficBindingEnabled() {
 			a.TrafficRefs, a.EvidenceHintID = nil, nil
 		}
@@ -1765,18 +1774,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		// P2.1 Proof-Carrying Gate: when caller supplies an explicit verify_spec,
-		// run pure-Go verification BEFORE persisting so deterministic false
-		// positives never pollute the finding store.
-		var verdict *evidence.VerificationVerdict
-		if a.VerifySpec != nil && t.verifier != nil {
-			v := t.verifier.Verify(ctx, *a.VerifySpec)
-			verdict = &v
-			if v.Status == evidence.VerdictDeterministicReject {
-				rawV, _ := json.Marshal(v)
-				return actool.Errorf("纯代码验真驳回（未写入漏洞，请核实证据并补齐负对照/重放后重试）：" + string(rawV)), nil
-			}
-		}
+		// Priority: persist finding immediately so Worker never loses valid discoveries.
+		// Downstream reporter/retester agents handle traffic binding, verification, and reporting.
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
@@ -1789,33 +1788,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		// If no explicit verify_spec was supplied, attempt non-destructive witness
-		// inference from bound traffic_refs so Planner still gets deterministic status.
-		if verdict == nil && t.verifier != nil {
-			if inferred := evidence.InferTrafficWitnessSpec(a.VulnClass, refs); inferred != nil {
-				v := t.verifier.Verify(ctx, *inferred)
-				verdict = &v
-			} else {
-				verdict = &evidence.VerificationVerdict{
-					Status:     evidence.VerdictNeedsSemanticReview,
-					Summary:    "未提供 verify_spec，标记为待语义/独立复测核验",
-					VerifiedAt: time.Now().UTC(),
-				}
-			}
-		}
-		if verdict != nil && recorded.NodeID > 0 {
-			_ = t.ts.SetNodeVerification(recorded.NodeID, verdict)
-		}
 		if t.notifyFinding != nil {
 			iid := input.IntentID
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
-			note := a.Summary
-			if verdict != nil && verdict.Status != "" {
-				note = fmt.Sprintf("[%s] %s", verdict.Status, a.Summary)
-			}
-			t.notifyFinding(iid, note)
+			t.notifyFinding(iid, a.Summary)
 		} else if t.notify != nil {
 			t.notify()
 		}
@@ -1827,10 +1805,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string                        `json:"evidence_status"`
-			EvidenceNote   string                        `json:"evidence_note,omitempty"`
-			Verification   *evidence.VerificationVerdict `json:"verification,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", Verification: verdict}
+			EvidenceStatus string `json:"evidence_status"`
+			EvidenceNote   string `json:"evidence_note,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -2768,7 +2745,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
-		t.killWorkTool(), t.steerWorkTool(),
+		t.killWorkTool(), t.steerWorkTool(), t.escalateWorkTool(),
+		t.listMaterialsTool(),
 		// A planner cannot create its own findings or widen the task scope.
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),

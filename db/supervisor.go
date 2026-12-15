@@ -542,3 +542,105 @@ LIMIT $2`, s.expID, limit)
 	}
 	return out, rows.Err()
 }
+
+// EscalateIntentModel updates an existing intent in-place with a new
+// pinned_profile_id and records a terminal_only handoff marker so the strong
+// model receives only objective terminal/tool outputs and workspace files
+// without being biased by the previous weaker model's subjective JSON/workpad.
+func (s *ExplorationStore) EscalateIntentModel(intentID, targetProfileID int64, reason string) (prevProfileID int64, state string, err error) {
+	if s == nil || s.db == nil || intentID <= 0 || targetProfileID <= 0 {
+		return 0, "", fmt.Errorf("intent_id 与 target_profile_id 必须为正整数")
+	}
+	node, err := s.GetNode(intentID)
+	if err != nil {
+		return 0, "", err
+	}
+	if node == nil || node.Kind != KindIntent {
+		return 0, "", fmt.Errorf("意图 #%d 不存在", intentID)
+	}
+	var payload map[string]any
+	if len(node.Payload) > 0 {
+		_ = json.Unmarshal(node.Payload, &payload)
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if v, ok := payload["pinned_profile_id"]; ok && v != nil {
+		switch n := v.(type) {
+		case float64:
+			prevProfileID = int64(n)
+		case int64:
+			prevProfileID = n
+		}
+	}
+	payload["pinned_profile_id"] = targetProfileID
+	if r := strings.TrimSpace(reason); r != "" {
+		payload["model_reason"] = r
+	}
+	payload["_handoff"] = map[string]any{
+		"terminal_only":          true,
+		"escalated_from_profile": prevProfileID,
+		"escalated_to_profile":   targetProfileID,
+		"reason":                 strings.TrimSpace(reason),
+		"escalated_at":           time.Now().Unix(),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, "", err
+	}
+	raw = jsonbClean(raw)
+	if _, err := s.db.Exec(
+		`UPDATE exploration_nodes SET payload=$1::jsonb WHERE id=$2 AND exploration_id=$3 AND kind='intent'`,
+		string(raw), intentID, s.expID,
+	); err != nil {
+		return 0, "", err
+	}
+	return prevProfileID, node.State, nil
+}
+
+// RecentIntentToolResults returns ONLY objective raw tool execution outputs
+// (kind='tool_result') for intentID, excluding subjective model-authored prose
+// tools (update_workpad / record_fact / record_intelligence / TodoWrite) so an
+// escalated strong model relies strictly on raw terminal/tool truth.
+func (s *ExplorationStore) RecentIntentToolResults(intentID int64, limit int) ([]Activity, error) {
+	if s == nil || s.db == nil || intentID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 32 {
+		limit = 16
+	}
+	rows, err := s.db.Query(`
+SELECT id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,''), COALESCE(detail,''), created_at
+FROM activity
+WHERE exploration_id=$1
+  AND node_id=$2
+  AND kind='tool_result'
+  AND COALESCE(tool,'') NOT IN ('update_workpad', 'record_fact', 'record_intelligence', 'TodoWrite', 'report_finding')
+ORDER BY id DESC
+LIMIT $3`, s.expID, intentID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rev []Activity
+	for rows.Next() {
+		var a Activity
+		var nid sql.NullInt64
+		if err := rows.Scan(&a.ID, &nid, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary, &a.Detail, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		if nid.Valid {
+			v := nid.Int64
+			a.NodeID = &v
+		}
+		rev = append(rev, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Reverse to chronological order for natural reading by the strong model.
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev, nil
+}

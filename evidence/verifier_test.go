@@ -15,17 +15,6 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
-type stubOOBLookup struct {
-	nonces map[string]string
-}
-
-func (s *stubOOBLookup) HasNonce(_ context.Context, nonce string) (bool, string, error) {
-	if d, ok := s.nonces[nonce]; ok {
-		return true, d, nil
-	}
-	return false, "nonce not observed in callback log", nil
-}
-
 var fixtureExchangeSeq atomic.Int64
 
 func recordFixtureFlow(t *testing.T, tr *traffic.Traffic, rawURL, method string, status int, reqHdrs, respHdrs map[string]string, respBody []byte) string {
@@ -84,7 +73,7 @@ func TestVerifierIDORTripletTruePositiveAndFalsePositives(t *testing.T) {
 		map[string]string{"Authorization": "Bearer tokB"}, nil,
 		[]byte(`{"error":"not found"}`))
 
-	v := NewVerifier(tr, nil, nil)
+	v := NewVerifier(tr, nil)
 	okVerdict := v.Verify(context.Background(), VerifySpec{
 		Mode:            VerifyModeIDORTriplet,
 		BaselineID:      base,
@@ -124,15 +113,14 @@ func TestVerifierIDORTripletTruePositiveAndFalsePositives(t *testing.T) {
 	}
 }
 
-func TestVerifierCORSRedirectSecretAndOOB(t *testing.T) {
+func TestVerifierCORSRedirectAndSecret(t *testing.T) {
 	tr, err := traffic.Open(t.TempDir(), ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tr.Close()
 
-	oob := &stubOOBLookup{nonces: map[string]string{"bterx9988aabbcc": "DNS A query from 10.0.0.5"}}
-	v := NewVerifier(tr, nil, oob)
+	v := NewVerifier(tr, nil)
 
 	// CORS true positive vs wildcard+credentials false positive.
 	corsOK := recordFixtureFlow(t, tr, "https://api.corp.test/me", "GET", 200,
@@ -172,14 +160,6 @@ func TestVerifierCORSRedirectSecretAndOOB(t *testing.T) {
 		nil, map[string]string{"Content-Type": "application/javascript"}, []byte(`const key = "AKIAIOSFODNN7EXAMPLE";`))
 	if got := v.Verify(context.Background(), VerifySpec{Mode: VerifyModeSecretLeak, AttackID: secFake}); got.Status != VerdictDeterministicReject {
 		t.Fatalf("placeholder EXAMPLE key must be rejected, got %+v", got)
-	}
-
-	// OOB Nonce hit vs miss.
-	if got := v.Verify(context.Background(), VerifySpec{Mode: VerifyModeOOBNonce, OOBNonce: "bterx9988aabbcc"}); got.Status != VerdictVerifiedByCode {
-		t.Fatalf("expected observed OOB nonce verified_by_code, got %+v", got)
-	}
-	if got := v.Verify(context.Background(), VerifySpec{Mode: VerifyModeOOBNonce, OOBNonce: "unseen99887766"}); got.Status != VerdictDeterministicReject {
-		t.Fatalf("unseen OOB nonce must be rejected, got %+v", got)
 	}
 
 	// InferTrafficWitnessSpec infers IDOR triplet automatically.
@@ -229,7 +209,7 @@ func TestVerifierReplayBooleanAndTimeBlind(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	v := NewVerifier(nil, srv.Client(), nil)
+	v := NewVerifier(nil, srv.Client())
 
 	// 1. Clean HTTP Replay + Negative Control.
 	if got := v.Verify(context.Background(), VerifySpec{

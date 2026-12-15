@@ -51,7 +51,12 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 	}
 
 	t.Setenv("ARTEX_FORCE_MITM_PROXY", "")
-	env := buildPiEnv(
+	origMITM := WorkerFullMITMCaptureEnabled
+	t.Cleanup(func() { WorkerFullMITMCaptureEnabled = origMITM })
+	WorkerFullMITMCaptureEnabled = nil
+
+	// Default: full MITM recording ON while still isolating LLM API via NO_PROXY.
+	fullEnv := strings.Join(buildPiEnv(
 		[]string{"PATH=/usr/bin", "HTTP_PROXY=http://old:8080", "SSL_CERT_FILE=/stale/ca.pem"},
 		"",
 		"http://127.0.0.1:8788",
@@ -61,14 +66,13 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 		"/tmp/ag",
 		"http://127.0.0.1:9999",
 		"tok123",
-	)
-	joined := strings.Join(env, "\n")
-	for _, forbidden := range []string{"http://old:8080", "HTTP_PROXY=", "HTTPS_PROXY=", "SSL_CERT_FILE=", "NODE_EXTRA_CA_CERTS="} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("pi env must not leak stale/MITM %q by default:\n%s", forbidden, joined)
-		}
+	), "\n")
+	if strings.Contains(fullEnv, "http://old:8080") || strings.Contains(fullEnv, "/stale/ca.pem") {
+		t.Fatalf("pi env leaked stale proxy/CA:\n%s", fullEnv)
 	}
 	for _, want := range []string{
+		"HTTPS_PROXY=http://127.0.0.1:8788",
+		"SSL_CERT_FILE=/data/ca.pem",
 		"NO_PROXY=127.0.0.1,localhost,::1,api.deepseek.com",
 		"no_proxy=127.0.0.1,localhost,::1,api.deepseek.com",
 		"ARTEX_RECORD_PROXY=http://127.0.0.1:8788",
@@ -78,12 +82,13 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 		"BTERX_BRIDGE_URL=http://127.0.0.1:9999",
 		"BTERX_BRIDGE_TOKEN=tok123",
 	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("missing %q in env:\n%s", want, joined)
+		if !strings.Contains(fullEnv, want) {
+			t.Fatalf("missing %q in default full-MITM pi env:\n%s", want, fullEnv)
 		}
 	}
 
-	// Even when a plain egress proxy is set, LLM host stays bypassed via NO_PROXY and MITM CA is not injected.
+	// Setting toggled OFF -> opt-in mode: plain egress proxy with LLM NO_PROXY bypass and no global MITM CA.
+	WorkerFullMITMCaptureEnabled = func() bool { return false }
 	egEnv := strings.Join(buildPiEnv(
 		[]string{"PATH=/usr/bin"},
 		"http://127.0.0.1:19999",
@@ -99,7 +104,7 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 		t.Fatalf("expected plain egress + LLM NO_PROXY bypass:\n%s", egEnv)
 	}
 	if strings.Contains(egEnv, "SSL_CERT_FILE=") {
-		t.Fatalf("plain egress mode must not inject MITM CA into pi:\n%s", egEnv)
+		t.Fatalf("opt-in mode must not inject MITM CA into pi:\n%s", egEnv)
 	}
 }
 

@@ -136,7 +136,8 @@ func TestPlaybookSharedIndexAndReconcile(t *testing.T) {
 		Phase:       "deep_push",
 		GlobalRules: []string{"profile #30 disabled"},
 		Hypotheses: []PlaybookHypothesis{
-			{TargetID: "api.corp.test", Path: "cross-tenant order IDOR", Status: HypothesisActive, EvidenceRef: "fact#1095"},
+			{TargetID: "api.corp.test", Path: "cross-tenant order IDOR", Status: HypothesisParked, Checkpoint: "endpoint 401 anon", RevisitCondition: "second_account"},
+			{TargetID: "www.corp.test", Path: "already in chain_view", Status: HypothesisActive, EvidenceRef: "fact#1095"},
 		},
 	}
 	if err := savePlaybookUnlocked(playbookPath(taskDir), initial); err != nil {
@@ -150,16 +151,17 @@ func TestPlaybookSharedIndexAndReconcile(t *testing.T) {
 	if len(pruned) != 0 {
 		t.Fatalf("expected no pruned hypotheses without ignored triage, got %v", pruned)
 	}
-	if len(pb.Hypotheses) != 1 || pb.Hypotheses[0].TargetID != "api.corp.test" {
-		t.Fatalf("expected api.corp.test kept, got %+v", pb.Hypotheses)
-	}
 	if !strings.Contains(pb.SharedIndex, "asset_inventory.md") || !strings.Contains(pb.SharedIndex, "auth_diff.py") || !strings.Contains(pb.SharedIndex, "jwt-audit") {
 		t.Fatalf("shared_index missing discovered L1 artifacts: %q", pb.SharedIndex)
 	}
 
 	tail := renderPlaybookTail(pb, pruned)
-	if !strings.Contains(tail, "PLAYBOOK.json") || !strings.Contains(tail, "api.corp.test") {
-		t.Fatalf("unexpected tail render: %s", tail)
+	if !strings.Contains(tail, "[PLAYBOOK]") || !strings.Contains(tail, "R1: profile #30 disabled") || !strings.Contains(tail, "P1: api.corp.test") || !strings.Contains(tail, "need:second_account") {
+		t.Fatalf("unexpected ultra-dense tail render: %s", tail)
+	}
+	// Overlapping active hypothesis must NOT bloat the rendered Playbook tail.
+	if strings.Contains(tail, "www.corp.test") {
+		t.Fatalf("overlapping active hypothesis leaked into dense Playbook tail: %s", tail)
 	}
 }
 

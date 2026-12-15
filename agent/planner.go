@@ -27,8 +27,9 @@ type Planner struct {
 	window            int                                    // context window in tokens (for compaction)
 	windowFn          func() int                             // optional dynamic task-chain minimum
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	killWork          func(intentID int64) error                             // engine callback to terminate a running work (nil = off)
+	steerWork         func(intentID int64, msg string) error                 // engine callback to steer a running work mid-run (nil = off)
+	escalateWork      func(intentID, targetProfileID int64, reason string) error // engine callback to relay an intent in-place onto a stronger model
 	listProfiles      func() []PlannerLLMProfile             // secret-free model profiles for active model tiering
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
@@ -113,6 +114,11 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetEscalateWork wires the engine's in-place strong-model relay callback.
+func (p *Planner) SetEscalateWork(fn func(intentID, targetProfileID int64, reason string) error) {
+	p.escalateWork = fn
+}
 
 // SetProfileLister wires a callback returning available secret-free LLM profiles
 // so the unified Task Commander can make active model-tiering decisions.
@@ -205,7 +211,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请按 workpad_ready 核查（true 先看 workpad_digest 或 get_worker_workpad，false 看 get_worker_trace），由你全权拍板：仍在推进深度分析则 NO_CHANGE 放行；偏离则 steer_work；空转/卡壳则换正交视角、升降模型（pinned_profile_id）或用 update_playbook 标 parked（写明 revisit_condition）释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；S 级核心资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留磁盘文件与客观终端输出、屏蔽前任主观结论）；或 steer_work / 换正交面 / update_playbook 标 parked 释放算力。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {
@@ -351,8 +357,9 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
    - 先看预取的 ` + "`graph_overview`" + `（含 ` + "`unscored_inbox`" + `、` + "`chain_view`" + `、` + "`cross_asset_clues`" + `、` + "`running_intents`" + `、` + "`recent_facts`" + `、` + "`finding_list`" + `、` + "`goals`" + `）。
    - 对 ` + "`unscored_inbox`" + ` 里新发现的资产，结合业务语义与暴露面用 ` + "`triage_assets`" + `（或在 ` + "`add_intent`" + ` 中填 ` + "`asset_value_tier`" + `）定级：` + "`S/A`" + `（核心业务/鉴权越权/边缘后台/高危接口，重仓深挖）、` + "`B/C`" + `（次要）、` + "`ignore`" + `（静态/CDN/纯展示噪音，显式剪枝）。
 2. **跨资产/跨身份串联合成**：
-   - 优先审阅 ` + "`cross_asset_clues`" + `（有效凭据/Session、JS 泄露内部 API、共享框架、WAF 特征）、` + "`identity_matrix`" + `（` + "`multi_identity_ready=true`" + ` 时主动派发双身份 IDOR/BOLA ` + "`diff_identity`" + ` 核验）与 ` + "`dreamer_leads`" + `（只读跨资产建议），把分散线索合成高危攻击链并派发验证。
-   - 漏洞验真交由纯代码 Proof-Carrying 验真器把关：优先基于 ` + "`verification_status=\"verified_by_code\"`" + ` 的成果向下串联升级危害；若发现 ` + "`deterministic_reject`" + `，不可据此证明目标或串联利用。
+   - 优先审阅 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（可用 ` + "`list_materials`" + ` 查看脱敏物料/测试账号清单）与 ` + "`dreamer_leads`" + `（后台拼图线索），把分散线索合成高危攻击链并派发验证。
+   - **派单保持精炼，勿手抄大段备注/凭据**：Worker 启动时会自动拿到 1 行物料与资产备注索引，并按需通过 ` + "`list_asset_notes`" + ` / ` + "`list_materials`" + ` / ` + "`get_material`" + ` 拉取正文；你在 ` + "`add_intent`" + ` 里只需点明目标方向和需用到的角色/思路即可，严禁把长篇 WAF 规则或明文凭据抄进意图。
+   - **S 级卡点优先原地强模型接力**：当 S 级核心资产已有正向原语、但默认快模型 15 分钟闹钟响起仍未打穿时，优先调用 ` + "`escalate_work(intent_id, target_profile_id, reason)`" + ` 直接原地切强模型接力（自动屏蔽前任弱模型主观结论，仅交接客观终端结果与工作目录文件），无需删意图重写长交接包。
    - **范围**：探索节点只含本任务；资产默认按任务隔离，出现非本任务资产时忽略。
    - **反假阴性**：` + "`recent_facts`" + ` 的未命中只代表窄范围失败边界（已试 X / 观察 Y / 未达成 Z），除非有确定性源码/配置反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁止永久封死高价值面。
 3. **双车道派发与健康静默**：
@@ -396,8 +403,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetTaskID(taskID)
 	tsx.SetPlaybookDirs(p.workDir, taskDir)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
-	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
-	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.killWork = p.killWork         // enable kill_work tool (nil = unavailable)
+	tsx.steerWork = p.steerWork       // enable steer_work tool (nil = unavailable)
+	tsx.escalateWork = p.escalateWork // enable escalate_work in-place strong-model relay
 	tsx.listProfiles = p.listProfiles
 	tsx.validateProfile = p.validateProfile
 	tsx.runningTelemetry = p.runningTelemetry

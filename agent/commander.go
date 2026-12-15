@@ -1158,3 +1158,59 @@ func extractIdentityMatrix(facts []*db.Node, anchors map[int64][]int64, assetMet
 		Identities:         entries,
 	}
 }
+
+// EscalateWorkToolName is the planner-only tool for in-place strong-model relay
+// on an existing intent (carrying only objective terminal outputs & workspace
+// files, never the prior weak model's subjective WORKPAD conclusions).
+const EscalateWorkToolName = "escalate_work"
+
+func (t *ToolSet) escalateWorkTool() actool.CoreTool {
+	return t.writeExpTool(EscalateWorkToolName,
+		"原地换强模型接力继续推进同一条意图（不删除意图、保留工作目录真实文件）。为防前任快模型的主观错误结论误导，交接时自动屏蔽其 WORKPAD/自写结论，仅向新模型交接客观终端/工具原始返回与磁盘文件。适用于 S/A 级高价值资产闹钟到点或快模型卡壳（running/exhausted/blocked/open）时直接升档打穿。",
+		obj(map[string]any{
+			"intent_id":         idp("要原地升档接力的意图 ID"),
+			"target_profile_id": idp("目标强模型的 LLM profile id（来自 graph_overview.llm_profiles）"),
+			"reason":            str("必填：说明升档接力原因（如 S 级接口已拿到正向原语，快模型 15m 未打穿，切强模型继续攻坚）"),
+		}, "intent_id", "target_profile_id", "reason"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if taskClockFrom(ctx).Final {
+				return actool.Errorf("任务已进入终局收尾阶段，禁止再升档接力"), nil
+			}
+			if t.escalateWork == nil {
+				return actool.Errorf("escalate_work 当前不可用"), nil
+			}
+			var a struct {
+				IntentID        json.RawMessage `json:"intent_id"`
+				TargetProfileID json.RawMessage `json:"target_profile_id"`
+				Reason          string          `json:"reason"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			iid := pid(a.IntentID)
+			targetID := pid(a.TargetProfileID)
+			reason := strings.TrimSpace(a.Reason)
+			if iid <= 0 || targetID <= 0 || reason == "" {
+				return actool.Errorf("intent_id、target_profile_id 和 reason 均为必填"), nil
+			}
+			var modelName string
+			if t.validateProfile != nil {
+				m, ok := t.validateProfile(targetID)
+				if !ok {
+					return actool.Errorf(fmt.Sprintf("target_profile_id %d 无效或已不可用，请从 graph_overview.llm_profiles 中选择", targetID)), nil
+				}
+				modelName = m
+			}
+			if err := t.escalateWork(iid, targetID, reason); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"ok":                true,
+				"intent_id":         iid,
+				"target_profile_id": targetID,
+				"model":             modelName,
+				"handoff_mode":      "in_place_terminal_only_relay",
+				"reason":            reason,
+			})
+		})
+}

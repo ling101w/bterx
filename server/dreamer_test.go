@@ -53,3 +53,66 @@ func TestDreamerBackgroundSynthesisAndQuietGateWake(t *testing.T) {
 		t.Fatalf("expected dreamer_advice wake trigger, got %+v", evs)
 	}
 }
+
+func TestEscalateWorkAndWorkerFullMITMSettingPG(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	// 1. WorkerFullMITMCaptureEnabled defaults to true and toggles cleanly via settings.
+	if !m.WorkerFullMITMCaptureEnabled() {
+		t.Fatal("expected WorkerFullMITMCaptureEnabled default=true")
+	}
+	if err := m.SetWorkerFullMITMCapture(false); err != nil {
+		t.Fatal(err)
+	}
+	if m.WorkerFullMITMCaptureEnabled() {
+		t.Fatal("expected WorkerFullMITMCaptureEnabled=false after toggle")
+	}
+	if err := m.SetWorkerFullMITMCapture(true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. EscalateWork cancels active worker with AbortEscalateRelay and requeues exhausted intent in-place.
+	task, err := m.CreateTask("escalate-relay-test", "原地强模型接力测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+
+	e := NewEngine(m)
+	iid1, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{"summary": "S级支付接口"}, 9, nil, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := transitionIntentState(task.Store, iid1, "open", "running"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	e.registerWork(iid1, cancel)
+	defer e.detachWork(iid1)
+
+	if err := e.EscalateWork(task, iid1, 9, "切强模型接力"); err != nil {
+		t.Fatalf("EscalateWork running: %v", err)
+	}
+	if cause := context.Cause(ctx); cause != agent.AbortEscalateRelay {
+		t.Fatalf("expected AbortEscalateRelay cancel cause, got %v", cause)
+	}
+
+	// Exhausted intent is re-queued to open with updated pinned_profile_id.
+	iid2, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{"summary": "已耗尽的接口"}, 8, nil, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = transitionIntentState(task.Store, iid2, "open", "running")
+	_ = transitionIntentState(task.Store, iid2, "running", "exhausted")
+	if err := e.EscalateWork(task, iid2, 11, "强模型补刀接力"); err != nil {
+		t.Fatalf("EscalateWork exhausted: %v", err)
+	}
+	n2, err := task.Store.GetNode(iid2)
+	if err != nil || n2.State != "open" || intentPinnedProfileID(n2) != 11 {
+		t.Fatalf("expected exhausted intent #%d requeued open with profile 11, got state=%q pin=%d err=%v", iid2, n2.State, intentPinnedProfileID(n2), err)
+	}
+}

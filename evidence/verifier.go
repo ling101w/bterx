@@ -33,7 +33,6 @@ const (
 	VerifyModeCORS         = "cors"
 	VerifyModeOpenRedirect = "open_redirect"
 	VerifyModeSecretLeak   = "secret_leak"
-	VerifyModeOOBNonce     = "oob_nonce"
 	VerifyModeHTTPReplay   = "http_replay"
 	VerifyModeBooleanBlind = "boolean_blind"
 	VerifyModeTimeBlind    = "time_blind"
@@ -46,13 +45,6 @@ const (
 	verifierDefaultTimeRounds = 5
 	verifierDefaultTimeMinMs  = 1500
 )
-
-// OOBLookup checks whether an out-of-band callback listener recorded a specific
-// cryptographically unique nonce. Implementations may back onto DNSLog / Interactsh /
-// an internal callback server.
-type OOBLookup interface {
-	HasNonce(ctx context.Context, nonce string) (seen bool, detail string, err error)
-}
 
 // ReplayHTTPRequest describes one clean standalone HTTP request executed by the
 // pure-Go PoC verifier without LLM involvement.
@@ -76,7 +68,6 @@ type VerifySpec struct {
 	ExpectedHost     string             `json:"expected_host,omitempty"`
 	ExpectedPattern  string             `json:"expected_pattern,omitempty"`
 	ExpectedStatus   int                `json:"expected_status,omitempty"`
-	OOBNonce         string             `json:"oob_nonce,omitempty"`
 	PositiveReq      *ReplayHTTPRequest `json:"positive_req,omitempty"`
 	NegativeReq      *ReplayHTTPRequest `json:"negative_req,omitempty"`
 	Canary           string             `json:"canary,omitempty"`
@@ -106,12 +97,11 @@ type VerificationVerdict struct {
 type Verifier struct {
 	Traffic *traffic.Traffic
 	Client  *http.Client
-	OOB     OOBLookup
 }
 
-// NewVerifier creates a deterministic verifier backed by recorded traffic, an
-// optional HTTP client (for clean PoC replay), and an optional OOB callback lookup.
-func NewVerifier(tr *traffic.Traffic, client *http.Client, oob OOBLookup) *Verifier {
+// NewVerifier creates a deterministic verifier backed by recorded traffic and an
+// optional HTTP client (for clean PoC replay).
+func NewVerifier(tr *traffic.Traffic, client *http.Client) *Verifier {
 	if client == nil {
 		client = &http.Client{
 			Timeout: time.Duration(verifierDefaultTimeoutSec) * time.Second,
@@ -120,7 +110,7 @@ func NewVerifier(tr *traffic.Traffic, client *http.Client, oob OOBLookup) *Verif
 			},
 		}
 	}
-	return &Verifier{Traffic: tr, Client: client, OOB: oob}
+	return &Verifier{Traffic: tr, Client: client}
 }
 
 // Verify evaluates spec deterministically and returns a typed VerificationVerdict.
@@ -144,8 +134,6 @@ func (v *Verifier) Verify(ctx context.Context, spec VerifySpec) VerificationVerd
 		out = v.verifyOpenRedirect(ctx, spec)
 	case VerifyModeSecretLeak:
 		out = v.verifySecretLeak(ctx, spec)
-	case VerifyModeOOBNonce:
-		out = v.verifyOOBNonce(ctx, spec)
 	case VerifyModeHTTPReplay:
 		out = v.verifyHTTPReplay(ctx, spec)
 	case VerifyModeBooleanBlind:
@@ -468,34 +456,6 @@ func looksLikePlaceholder(s string) bool {
 		}
 	}
 	return false
-}
-
-func (v *Verifier) verifyOOBNonce(ctx context.Context, spec VerifySpec) VerificationVerdict {
-	nonce := strings.TrimSpace(spec.OOBNonce)
-	if len(nonce) < 8 {
-		return VerificationVerdict{
-			Status:  VerdictDeterministicReject,
-			Summary: "oob_nonce 长度不足（需至少 8 位随机唯一标识）",
-			Checks:  []VerifyCheck{{Name: "nonce_entropy", Passed: false, Detail: fmt.Sprintf("len=%d", len(nonce))}},
-		}
-	}
-	if v == nil || v.OOB == nil {
-		return VerificationVerdict{
-			Status:  VerdictNeedsSemanticReview,
-			Summary: "未配置 OOB 回调查询源（OOBLookup），转人工/复测核验",
-		}
-	}
-	seen, detail, err := v.OOB.HasNonce(ctx, nonce)
-	if err != nil {
-		return VerificationVerdict{
-			Status:  VerdictNeedsSemanticReview,
-			Summary: "查询 OOB 回调源出错: " + err.Error(),
-		}
-	}
-	checks := []VerifyCheck{
-		{Name: "oob_nonce_observed", Passed: seen, Detail: detail},
-	}
-	return finalizeChecks(checks, "OOB 带外 Nonce 纯代码核验")
 }
 
 type replayOutcome struct {

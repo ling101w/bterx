@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -242,6 +243,42 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		}
 		return item.ID, nil
 	}
+	agent.IntelligenceList = func(ctx context.Context, filter db.IntelligenceFilter) (*db.IntelligencePage, error) {
+		return pg.ListIntelligence(ctx, filter)
+	}
+	agent.IntelligenceGet = func(ctx context.Context, taskID, id int64) (*db.Intelligence, error) {
+		item, err := pg.GetIntelligence(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		// Enforce task boundary: allow current task or directly inherited source tasks.
+		if taskID > 0 && item.TaskID != taskID {
+			page, listErr := pg.ListIntelligence(ctx, db.IntelligenceFilter{TaskID: taskID, Limit: 100})
+			allowed := false
+			if listErr == nil && page != nil {
+				for _, row := range page.Items {
+					if row.ID == item.ID {
+						allowed = true
+						break
+					}
+				}
+			}
+			if !allowed {
+				return nil, db.ErrIntelligenceNotFound
+			}
+		}
+		return item, nil
+	}
+	agent.MaterialSave = func(ctx context.Context, taskID, nodeID int64, worker string, input db.IntelligenceInput) (int64, error) {
+		item, err := pg.RecordIntelligence(ctx, taskID, nodeID, worker, input)
+		if err != nil {
+			return 0, err
+		}
+		if item.Kind == "credential" && agent.CredentialRecorded != nil {
+			agent.CredentialRecorded()
+		}
+		return item.ID, nil
+	}
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
@@ -378,12 +415,13 @@ func contains(ss []string, v string) bool {
 // (they only need the AssetStore); the exploration-graph tools refuse with a
 // clear message via ToolSet.needExploration. Binding one of them to a task-less
 // agent in the tools table is therefore a useless tool, not a crash.
-func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
+func buildDomainReg(as *db.AssetStore, tr *traffic.Traffic) map[string]actool.CoreTool {
 	if as == nil {
 		return nil
 	}
 	serverTS := agent.NewToolSet(nil, "")
 	serverTS.SetAssetStore(as, as.Companies())
+	serverTS.SetVerifier(evidence.NewVerifier(tr, nil))
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
 		reg[t.Name()] = t

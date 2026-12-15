@@ -125,7 +125,7 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 	escTrig := renderTriggers(&db.ExplorationStore{}, []TriggerEvent{
 		{Kind: "progress_checkin", IntentID: 88, Summary: "primary audit", Detail: "第 1 次复查闹钟：默认快模型 已运行 15 分钟"},
 	})
-	if !strings.Contains(escTrig, "无进展复查闹钟") || !strings.Contains(escTrig, "pinned_profile_id") || !strings.Contains(escTrig, "NO_CHANGE") {
+	if !strings.Contains(escTrig, "无进展复查闹钟") || !strings.Contains(escTrig, "escalate_work") || !strings.Contains(escTrig, "NO_CHANGE") {
 		t.Fatalf("progress_checkin trigger missing expected guidance: %s", escTrig)
 	}
 	if !strings.Contains(plannerCommanderInstruction, "端到端长命攻坚") || !strings.Contains(plannerCommanderInstruction, "progress_checkin") {

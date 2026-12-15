@@ -7,6 +7,8 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -111,10 +113,10 @@ func TestDreamerReflectStrictCitationAndNoToolCalls(t *testing.T) {
 	}
 }
 
-func TestReportFindingProofCarryingGateAndGoalProofPG(t *testing.T) {
+func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
-	task, err := d.CreateTask("p2-verifier-gate", "纯代码验真门禁与目标证明隔离测试", nil, 0, 0)
+	task, err := d.CreateTask("p2-verifier-relay", "优先入库+下游验真+原地终端接力+物料库测试", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,70 +134,133 @@ func TestReportFindingProofCarryingGateAndGoalProofPG(t *testing.T) {
 	es := d.Exploration(task.ExplorationID)
 	ts := NewToolSet(es, "work#1")
 	ts.SetTaskID(task.ID)
-	ts.SetVerifier(evidence.NewVerifier(nil, srv.Client(), nil))
+	ts.SetVerifier(evidence.NewVerifier(nil, srv.Client()))
 
-	// 1. Pre-flight verify_poc returns verified_by_code.
+	// 1. WorkerTools must NOT expose verify_poc (kept on downstream reporter/retester via AllDomainTools).
+	for _, tl := range ts.WorkerTools() {
+		if tl.Name() == VerifyPoCToolName {
+			t.Fatal("verify_poc must not burden WorkerTools; it belongs to downstream finding agents")
+		}
+	}
+
+	// 2. Downstream verify_poc returns verified_by_code on valid replay and rejects negative-control collision.
 	pocRes, err := ts.verifyPoCTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(
 		`{"mode":"http_replay","canary":"bterx_proof_7711","positive_req":{"url":"%s/?id=1"},"negative_req":{"url":"%s/?id=999"}}`,
 		srv.URL, srv.URL,
 	)), nil)
 	if err != nil || pocRes.IsError || !strings.Contains(pocRes.Flatten(), evidence.VerdictVerifiedByCode) {
-		t.Fatalf("verify_poc failed: err=%v res=%+v", err, pocRes)
+		t.Fatalf("downstream verify_poc failed: err=%v res=%+v", err, pocRes)
 	}
-
-	// 2. report_finding with failing verify_spec (same positive & negative URL) MUST reject before writing.
-	rejRes, err := ts.addFinding().Call(t.Context(), json.RawMessage(fmt.Sprintf(
-		`{"vulnclass":"LFI","severity":"high","summary":"假阳性漏洞","verify_spec":{"mode":"http_replay","canary":"bterx_proof_7711","positive_req":{"url":"%s/?id=1"},"negative_req":{"url":"%s/?id=1"}}}`,
+	pocRej, err := ts.verifyPoCTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(
+		`{"mode":"http_replay","canary":"bterx_proof_7711","positive_req":{"url":"%s/?id=1"},"negative_req":{"url":"%s/?id=1"}}`,
 		srv.URL, srv.URL,
 	)), nil)
-	if err != nil || !rejRes.IsError {
-		t.Fatalf("expected failing verify_spec to reject report_finding, got err=%v res=%+v", err, rejRes)
-	}
-	if findings, _ := es.ListByKind(db.KindFinding, 10); len(findings) != 0 {
-		t.Fatalf("rejected finding must not be persisted, found %d", len(findings))
+	if err != nil || pocRej.IsError || !strings.Contains(pocRej.Flatten(), evidence.VerdictDeterministicReject) {
+		t.Fatalf("downstream verify_poc must reject identical neg_ctrl: err=%v res=%+v", err, pocRej)
 	}
 
-	// 3. report_finding with passing verify_spec persists and stamps verified_by_code.
-	okRes, err := ts.addFinding().Call(t.Context(), json.RawMessage(fmt.Sprintf(
-		`{"vulnclass":"IDOR","severity":"high","summary":"订单越权读取","verify_spec":{"mode":"http_replay","canary":"bterx_proof_7711","positive_req":{"url":"%s/?id=1"},"negative_req":{"url":"%s/?id=999"}}}`,
-		srv.URL, srv.URL,
-	)), nil)
-	if err != nil || okRes.IsError || !strings.Contains(okRes.Flatten(), evidence.VerdictVerifiedByCode) {
-		t.Fatalf("expected passing report_finding verified_by_code, got err=%v res=%+v", err, okRes)
+	// 3. report_finding saves straight to DB without requiring verify_spec on Worker (ingest-first).
+	okRes, err := ts.addFinding().Call(t.Context(), json.RawMessage(
+		`{"vulnclass":"IDOR","severity":"high","summary":"订单越权读取","evidence":"curl 实测账号B读取账号A订单 #1001"}`,
+	), nil)
+	if err != nil || okRes.IsError {
+		t.Fatalf("report_finding must ingest directly without gatekeeping worker: err=%v res=%+v", err, okRes)
 	}
 	var nodeID int64
 	if _, err := fmt.Sscanf(okRes.Flatten(), "finding recorded: %d", &nodeID); err != nil || nodeID <= 0 {
 		t.Fatalf("failed to parse finding node id from %q", okRes.Flatten())
 	}
 
-	// graph_overview surfaces verification_status=verified_by_code.
-	overview := ts.graphOverviewData()
-	rawOv, _ := json.Marshal(overview)
-	if !strings.Contains(string(rawOv), evidence.VerdictVerifiedByCode) {
-		t.Fatalf("graph_overview missing verification_status=verified_by_code: %s", string(rawOv))
-	}
-
-	// 4. ProveGoal accepts verified_by_code, and REJECTS deterministic_reject findings.
-	g1, err := es.AddGoal(map[string]any{"text": "验证高危漏洞"}, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := es.ProveGoal(t.Context(), g1, nodeID); err != nil {
-		t.Fatalf("ProveGoal should accept verified_by_code finding #%d: %v", nodeID, err)
-	}
-
+	// 4. ProveGoal still blocks any finding later stamped deterministic_reject.
 	badNodeID, err := es.AddNode(db.KindFinding, map[string]any{
-		"summary":      "被代码驳回的假漏洞",
+		"summary":      "被下游验真驳回的假漏洞",
 		"verification": map[string]any{"status": evidence.VerdictDeterministicReject, "passed": false},
 	}, 5, db.StateFactConfirmed, "work#1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g2, err := es.AddGoal(map[string]any{"text": "第二个目标"}, "test")
+	g2, err := es.AddGoal(map[string]any{"text": "验证高危越权"}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := es.ProveGoal(t.Context(), g2, badNodeID); err == nil {
 		t.Fatalf("ProveGoal MUST reject finding #%d with verification.status=deterministic_reject", badNodeID)
+	}
+
+	// 5. In-place EscalateIntentModel + renderObjectiveTerminalHandoff isolates weak-model subjective WORKPAD/facts.
+	intentID, err := es.AddIntentWithParentsContext(t.Context(), map[string]any{"summary": "深挖 pay.corp.test 越权"}, 9, nil, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed one raw Bash tool_result AND one subjective update_workpad tool_result + WORKPAD.json on disk.
+	_, _ = es.AppendActivity(db.Activity{NodeID: &intentID, Worker: "work#1", Kind: "tool_result", Tool: "Bash", Summary: "HTTP/1.1 200 OK {\"order\":1001}", Detail: "HTTP/1.1 200 OK {\"order\":1001}"})
+	_, _ = es.AppendActivity(db.Activity{NodeID: &intentID, Worker: "work#1", Kind: "tool_result", Tool: "update_workpad", Summary: "WEAK_MODEL_WRONG_CONCLUSION: impossible", Detail: "WEAK_MODEL_WRONG_CONCLUSION: impossible"})
+	runDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(runDir, "WORKPAD.json"), []byte(`{"stage":"WRONG_WORKPAD_CONCLUSION"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(runDir, "probe.py"), []byte("# real script"), 0o644)
+
+	if _, _, err := es.EscalateIntentModel(intentID, 9, "S 级接口切强模型接力"); err != nil {
+		t.Fatalf("EscalateIntentModel: %v", err)
+	}
+	reloaded, err := es.GetNode(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	termOnly, reason := intentTerminalOnlyHandoff(reloaded)
+	if !termOnly || !strings.Contains(reason, "强模型接力") {
+		t.Fatalf("expected terminal_only handoff metadata, got (%v, %q)", termOnly, reason)
+	}
+	handoff := renderObjectiveTerminalHandoff(es, intentID, runDir, reason, newDataEnvelope())
+	if !strings.Contains(handoff, "probe.py") || !strings.Contains(handoff, `{"order":1001}`) {
+		t.Fatalf("objective terminal handoff missing disk file or raw Bash output:\n%s", handoff)
+	}
+	if strings.Contains(handoff, "WORKPAD.json") || strings.Contains(handoff, "WRONG_WORKPAD_CONCLUSION") || strings.Contains(handoff, "WEAK_MODEL_WRONG_CONCLUSION") {
+		t.Fatalf("subjective weak-model WORKPAD/conclusion leaked into terminal handoff:\n%s", handoff)
+	}
+
+	// 6. Materials vault tools: list_materials redacts secrets; get_material returns full secret for Worker; Planner blocked from get_material.
+	origList, origGet, origSave := IntelligenceList, IntelligenceGet, MaterialSave
+	t.Cleanup(func() { IntelligenceList, IntelligenceGet, MaterialSave = origList, origGet, origSave })
+	IntelligenceList = func(ctx context.Context, f db.IntelligenceFilter) (*db.IntelligencePage, error) {
+		return d.ListIntelligence(ctx, f)
+	}
+	IntelligenceGet = func(ctx context.Context, tid, id int64) (*db.Intelligence, error) {
+		return d.GetIntelligence(ctx, id)
+	}
+	MaterialSave = func(ctx context.Context, tid, nid int64, worker string, in db.IntelligenceInput) (int64, error) {
+		it, err := d.RecordIntelligence(ctx, tid, nid, worker, in)
+		if err != nil {
+			return 0, err
+		}
+		return it.ID, nil
+	}
+
+	saveRes, err := ts.saveMaterialTool().Call(t.Context(), json.RawMessage(
+		`{"kind":"credential","title":"账号A测试会话","content":"{\"cookie\":\"SESSION=TOP_SECRET_9988\"}","evidence":"用户启动前提供","confidence":"observed"}`,
+	), nil)
+	if err != nil || saveRes.IsError {
+		t.Fatalf("save_material failed: err=%v res=%+v", err, saveRes)
+	}
+	listRes, err := ts.listMaterialsTool().Call(t.Context(), json.RawMessage(`{}`), nil)
+	if err != nil || listRes.IsError || !strings.Contains(listRes.Flatten(), "账号A测试会话") || strings.Contains(listRes.Flatten(), "TOP_SECRET_9988") {
+		t.Fatalf("list_materials must show redacted title without raw secret: err=%v res=%+v", err, listRes)
+	}
+	var listParsed struct {
+		Items []struct{ ID int64 `json:"id"` } `json:"items"`
+	}
+	_ = json.Unmarshal([]byte(listRes.Flatten()), &listParsed)
+	if len(listParsed.Items) != 1 {
+		t.Fatalf("expected 1 material listed, got %+v", listParsed)
+	}
+	getRes, err := ts.getMaterialTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, listParsed.Items[0].ID)), nil)
+	if err != nil || getRes.IsError || !strings.Contains(getRes.Flatten(), "TOP_SECRET_9988") {
+		t.Fatalf("get_material must return full secret for worker: err=%v res=%+v", err, getRes)
+	}
+	if plannerToolAllowed(GetMaterialToolName, false) || !plannerToolAllowed(ListMaterialsToolName, false) || !plannerToolAllowed(EscalateWorkToolName, false) {
+		t.Fatal("planner tool allowlist mismatch for materials/escalate_work")
+	}
+	idxLine := buildWorkerResourceIndex(t.Context(), task.ID, es, nil)
+	if !strings.Contains(idxLine, "任务物料库有 1 份物料") || !strings.Contains(idxLine, "list_materials") {
+		t.Fatalf("unexpected 1-line worker resource index: %q", idxLine)
 	}
 }
