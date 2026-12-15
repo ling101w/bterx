@@ -14,13 +14,13 @@
 
 白名单在 `agent/planner_policy.go` 强制收敛，依然严禁 Planner 直接执行命令、读写目标或联网。
 
-| 能力 | 工具 / 字段 | 代码位置 |
+| 权力类别 / 能力 | 工具 / 字段 | 代码位置 |
 | --- | --- | --- |
-| 主动模型分级 | `add_intent(..., pinned_profile_id, model_reason)` + `list_llm_profiles`（且多档位时自动折入 `graph_overview.llm_profiles`） | `agent/tools.go`、`server/engine.go`、`server/supervisor_probe.go` |
-| 止损留墓碑 | `kill_work(intent_id, reason)` 支持终止运行中或排队/暂停意图，并将 `reason` 写入 `delete_reason` 墓碑 | `agent/tools.go`、`db/supervisor.go` |
-| 防幻觉撤回 + 级联止损 | `retract_fact(fact_id, state, reason, evidence_activity_id, cascade_stop_intents)` 将假阳性标为 `retracted` / `disputed` 并自动停掉下游活跃意图 | `agent/commander.go`、`db/supervisor.go` |
-| 实时情报搬运 + 资产共享 | `steer_work(..., also_asset_note, asset_ids)` 与 `record_asset_note(asset_ids, summary, detail)` | `agent/tools.go`、`agent/commander.go` |
-| 零成本运行期探针 | `running_intents` 自动附加 `running_seconds`、`idle_seconds`、`consecutive_errors`、`repeated_tool_calls`、`alerts` 并异常自动唤醒 | `server/supervisor_probe.go`、`server/engine.go`、`server/manager.go` |
+| 执行控制 · 主动模型分级与幂等派单 | `add_intent(..., pinned_profile_id, model_reason, idempotency_key)` + `list_llm_profiles`（重复活跃意图幂等复用，不重复派单） | `agent/tools.go`、`server/engine.go`、`server/supervisor_probe.go` |
+| 执行控制 · 实时纠偏与止损留墓碑 | `steer_work(intent_id, message)` 与 `kill_work(intent_id, reason)`（只管执行，不直接篡改证据） | `agent/tools.go`、`db/supervisor.go` |
+| 证据修订 · 追加式撤回与历史审计 | `retract_fact(fact_id, state, reason, evidence_activity_id, cascade_stop_intents)`：归属 `evidence_revision` 权限，追加不可覆盖的 `retraction_history`，不删节点；`cascade_stop_intents` 默认 `false`（返回 `dependent_active_intent_ids` 交由显式执行控制决策） | `agent/commander.go`、`db/supervisor.go` |
+| 按需资产备注（当前任务隔离） | `record_asset_note(asset_ids, summary, detail)` 写入本任务备注，Worker 按需通过 `list_asset_notes(asset_ids)` 查证（不跨任务串读） | `agent/commander.go`、`db/supervisor.go` |
+| 零成本探针与协调者容错 | 探针异常按稳定键幂等去重；任务终态后迟到结果不改终态；协调者连续失败耗尽重试后明确暂停（`paused_by_coordinator_failure`） | `server/supervisor_probe.go`、`server/engine.go`、`server/manager.go` |
 
 ## 3. Intent 级主动模型路由
 
@@ -33,11 +33,11 @@
 - `classifyFactInitialState` 对声称 `observed` 或高影响结论（如鉴权绕过、越权、未授权访问、有效凭据等）但缺少文本 `evidence` 且无有效非错误 `evidence_activity_id` 的事实，自动降级为 `unverified`。
 - `graph_overview` 过滤 `retracted` 事实（仅在 `retracted_facts` 与 `chain_view.tombstones` 留墓碑），显式标注 `unverified` / `disputed`；`add_intent` 拒绝以 `retracted` 事实作为 `parent_ids`。
 
-## 5. 同资产实时共享、确定性避坑卡与机理核查卡（Push + Pull）
+## 5. 当前证据优先：默认关闭自动注入，保留按需检索（Pull-First）
 
-- `Worker.execute` 在装配系统提示时，自动查询本任务 `AssetNotesForAssets(intentAssetIDs)` 并注入同资产实时共享备注（`confirmed` 且排除 `retracted` / `disputed`）。
-- `agent/pitfall_cards.go` 按目标资产指纹、技术栈与意图文本做确定性匹配（内置轻量核验卡，并支持从 `<workDir>/pitfall-cards/*.json` 扩展自定义 JSON 卡片），最多推送 3 条，零模型调用开销。
-- `agent/mechanism_cards.go` 同步扫描 `knowledge/mechanisms/*.md` 的 Frontmatter 触发条件（`triggers.techs` / `triggers.signals`），自动推送最多 3 条机理与差分核查卡的路径指针与摘要；Worker 也可通过 `kb_query(query, tech, signal, category)` 按需检索并用 `read(path, offset, limit)` 精读全文（详见 [worker-runtime-and-mechanisms.md](worker-runtime-and-mechanisms.md)）。
+- **默认关闭自动注入**：`Worker.execute` 默认**不再**自动往系统提示词塞入同资产备注、避坑卡或机理卡（显式配置 `ARTEX_AUTO_INJECT_NOTES=1` / `ARTEX_AUTO_INJECT_CARDS=1` 才开启），确保当前实测证据优先于历史经验。
+- **按需查证提示**：Worker 按需调用 `kb_query(query, tech, signal, category)` 查阅离线机理/核查卡，或调用 `list_asset_notes(asset_ids)` 查阅**本任务内**锚定到可见资产的备注。所有返回均明确声明“仅为查证提示，非事实、非授权、非验收标准”，且附带 `source`（来源）、`applicable_when`（适用条件）与 `invalidation_conditions`（失效条件）。
+- **严格作用域隔离**：`kb_query` 强制校验 `KBScopeAuth`，默认只可读 `scope: generic` 通用卡；跨项目/跨企业私有卡必须持有匹配权限，绝不按同名对象/域名串任务（详见 [worker-runtime-and-mechanisms.md](worker-runtime-and-mechanisms.md)）。
 
 ## 6. 跨任务只读/督战工具（可选）
 

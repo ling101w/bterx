@@ -23,9 +23,17 @@
     - `ARTEX_PI_STRICT_ISOLATION=1`：恢复旧版强隔离参数；
     - `ARTEX_PI_CONTEXT_FILES=1`：允许 `pi` 加载上下文文件。
 
-## 3. 结构化机理与差分核查知识库（`knowledge/mechanisms/`）
+## 3. 当前证据优先的按需机理知识库（`knowledge/mechanisms/`）
 
-- **设计原则**：字典文件归入独立 `wordlists/` 目录供程序工具消费；面向强代码基座模型的知识库采用结构化**“前置指纹/触发特征 → 底层解析与边界原理 → 最小区分探针 → 常见拦截点与等价变形维度 → 真伪确认与排误判据”**卡片（见 [knowledge/mechanisms/README.md](../knowledge/mechanisms/README.md)）。
-- **检索与推送**：
-  - `agent/mechanism_cards.go` 实现零依赖 YAML Frontmatter 解析器与 `MatchMechanismCards` 确定性匹配：Worker 启动时按目标资产技术栈与意图文本零成本推送最多 3 条高相关机理卡摘要与文件路径指针，按需 `read(path, offset, limit)` 精读全文。
-  - `agent/kb_query.go` 升级 `kb_query(query, tech, signal, category, limit)`，支持仅传 `tech`/`signal` 结构化过滤，并对命中 Frontmatter 触发条件的机理卡显著加权排序及展示关联 `skills`。
+- **核心原则**：经验/机理卡与资产备注仅为**查证提示**，不是当前目标的事实、授权或验收标准；**默认关闭自动注入**（仅在显式设置 `ARTEX_AUTO_INJECT_NOTES=1` / `ARTEX_AUTO_INJECT_CARDS=1` 时启用），防止旧经验抢先接管调度或覆盖当前实测证据。
+- **元数据与作用域权限**：每张卡片在 YAML Frontmatter 中声明 `source`（来源）、`scope`（`generic` | `company` | `project`）、`applicable_when`（适用条件）与 `invalidation_conditions`（失效条件）（见 [knowledge/mechanisms/README.md](../knowledge/mechanisms/README.md)）。`kb_query` 通过 `KBScopeAuth` 强制校验跨项目/跨企业权限，绝不按同名对象跨任务串读。
+- **按需检索工具**：
+  - `kb_query(query, tech, signal, category, limit)`：支持按 `tech` / `signal` 结构化过滤与 Frontmatter 加权排序，返回带溯源/适用/失效条件的摘要与路径指针，由 Worker 按需 `read(path, offset, limit)` 精读。
+  - `list_asset_notes(asset_ids)`：严格限于当前任务 `exploration_id` 与本任务可见资产 ID 的按需资产备注查阅。
+
+## 4. 权力分离与运行时可靠性保障
+
+- **执行控制 vs 证据修订分离**：`steer_work` / `kill_work` / `add_intent` 归属 `execution_control`；`retract_fact` 归属 `evidence_revision`，只修订状态并在 `payload.retraction_history` 中追加不可覆盖的理由与历史，不删除节点且默认 `cascade_stop_intents=false`（返回 `dependent_active_intent_ids` 供协调者显式决策）。
+- **探针事件幂等去重与派单去重**：`Task.enqueueRuntimeTrigger` 对探针告警/完成/发现等运行事件按稳定键在去重窗口内幂等吸收；`add_intent` 对活跃重复意图（同 `idempotency_key` 或同归一化摘要+资产）幂等复用，避免重复派单。
+- **终态防迟到结果覆盖**：任务一旦进入 `done` / `failed` / `timeout`，迟到的运行事件、Worker 结果与协调者完成判定均被忽略，绝不改写已提交终态。
+- **协调者连续失败明确暂停**：`Engine.plannerLoop` 在协调者退避重试耗尽后显式将任务置为 `Paused=true`、`PauseReason="paused_by_coordinator_failure"` 并停止空转（参见普通文档任务回归测试 `server/coordinator_reliability_test.go`）。
