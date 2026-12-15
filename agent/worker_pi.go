@@ -42,8 +42,16 @@ type steerDrainer interface {
 	DrainSteer() (string, bool)
 }
 
+// piWorkerEnabled reports whether Workers execute on the native `pi --mode rpc`
+// runtime. Default is true (pi); set ARTEX_WORKER_RUNTIME=norma (or builtin /
+// off / false / 0) to explicitly fall back to the built-in norma session loop.
 func piWorkerEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_WORKER_RUNTIME")), "pi")
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WORKER_RUNTIME"))) {
+	case "norma", "builtin", "off", "false", "0":
+		return false
+	default:
+		return true
+	}
 }
 
 func resolvePiBinary(workDir string) (string, error) {

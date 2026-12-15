@@ -12,10 +12,12 @@
   - `agent/worker_pi.go` 中 `buildPiEnv` 自动将当前 LLM `BaseURL` 主机加入 `NO_PROXY`/`no_proxy`，杜绝模型请求误走目标扫描代理。
   - **兼容开关**：设置 `ARTEX_FORCE_MITM_PROXY=1` 可恢复旧版全局 MITM 注入行为。
 
-## 2. 放开原生 `pi` 生态并补齐工具安全护栏
+## 2. 默认原生 `pi` Worker 运行时与工具安全护栏
 
-- **问题**：此前 `executeWithPi` 硬编码了 `--no-extensions --no-skills --no-prompt-templates --tools ...` 锁死了原生 `pi` 生态，且 `pi` 原生 `bash`/`write`/`edit` 工具绕过了 BTERX 的 `guard` 与 `intercept` 审查。
-- **当前实现**：
+- **默认运行时与开局模式**：
+  - Worker 默认运行在原生 `pi --mode rpc` 运行时（[agent/worker_pi.go](../agent/worker_pi.go) `piWorkerEnabled()` 默认返回 `true`，在 `agent/worker.go` 由 `usePi := piWorkerEnabled() && w.cfgResolver != nil` 分流）；设置 `ARTEX_WORKER_RUNTIME=norma`（或 `builtin`/`off`/`false`/`0`）可显式回退内置 `norma` 会话循环。
+  - 创建任务的 `seed_first_intent` 前后端默认改为 `true`（省略或未显式传 `false` 时，建任务即下发 `origin="seed"` 初始意图由 Worker 直接领取开跑；显式传 `false` 可切回先 Planner 规划再执行）。
+- **原生生态与安全护栏**：
   - 默认原生模式下，移除 `--no-extensions`、`--no-skills`、`--no-prompt-templates` 及限制性 `--tools` 白名单，仅保留无头运行所需的 `--no-themes`、`--offline` 与默认的 `--no-context-files`（防误读宿主机上级仓库 `AGENTS.md`/`CLAUDE.md`）。
   - 自动挂载 BTERX 的 Skill 目录（`--skill`，来自 `server.skillDir`、`ARTEX_SKILL_DIR`、`ARTEX_PI_SKILL_DIRS`、`<workDir>/skills`、`<workDir>/../skills`）及外部扩展（`-e`，来自 `ARTEX_PI_EXTENSIONS`、`ARTEX_PI_EXTENSIONS_DIR`、`<workDir>/pi-extensions`、`<workDir>/../pi-extensions`）。
   - `bterx-bridge.mjs` 新增 `pi.on("tool_call", ...)` → `POST /hook/pre-tool` 与 `pi.on("tool_result", ...)` → `POST /hook/post-tool`，将 `pi` 原生小写工具名（`bash`/`write`/`edit`/`read`/`grep`/`find`/`ls`）归一化为 `Bash`/`Write`/`Edit`/`Read`/`Grep`/`Glob`/`LS` 后接入 BTERX 完整 `PreToolUse` / `PostToolUse` 链路（`guard` 范围守卫、`intercept` 规则与模型审查、Planner 实时 `steer_work` 及 Watchdog 纠偏），并支持参数原地改写。

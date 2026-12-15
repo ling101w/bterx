@@ -597,3 +597,18 @@ func TestPiBridgePreAndPostToolHooks(t *testing.T) {
 		}
 	}
 }
+
+func TestPiWorkerEnabledDefaultTrueAndNormaFallback(t *testing.T) {
+	for _, raw := range []string{"", "   ", "pi", "PI"} {
+		t.Setenv("ARTEX_WORKER_RUNTIME", raw)
+		if !piWorkerEnabled() {
+			t.Fatalf("ARTEX_WORKER_RUNTIME=%q should default to pi enabled", raw)
+		}
+	}
+	for _, raw := range []string{"norma", "NORMA", "builtin", "off", "false", "0"} {
+		t.Setenv("ARTEX_WORKER_RUNTIME", raw)
+		if piWorkerEnabled() {
+			t.Fatalf("ARTEX_WORKER_RUNTIME=%q should disable pi and fall back to norma", raw)
+		}
+	}
+}
