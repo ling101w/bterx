@@ -30,7 +30,7 @@ flowchart TD
     P -. 执行控制: steer_work / kill_work .-> W
     P -. 证据修订: retract_fact 保留理由与历史 .-> D
     D -. 可选跨任务态势板 .-> R[Supervisor / 链路复盘]
-    D --> RP[漏洞报告]
+    D --> RP[报告]
     RP --> C[经验整理]
     C --> K[(候选经验卡片)]
     P -. 按需 ask_experience .-> E[经验检索 Agent]
