@@ -940,10 +940,13 @@ func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
 	}
 	if api == "openai-completions" {
 		maxTokField := strings.TrimSpace(cfg.MaxTokensField)
-		if maxTokField == "" {
+		if maxTokField != "max_completion_tokens" && maxTokField != "max_tokens" {
 			maxTokField = "max_tokens"
 		}
-		thinkFmt := "reasoning_effort"
+		// Pi's ProviderCompatSchema enum uses "openai" for standard reasoning_effort
+		// (NOT "reasoning_effort", which fails models.json schema validation) and
+		// "zai" for thinking.type=enabled.
+		thinkFmt := "openai"
 		if strings.EqualFold(strings.TrimSpace(cfg.ThinkingType), "enabled") {
 			thinkFmt = "zai"
 		}
@@ -957,12 +960,17 @@ func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
 		}
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	apiKey := cfg.APIKey
+	if strings.TrimSpace(apiKey) == "" {
+		// Pi's ProviderConfigSchema enforces apiKey minLength >= 1.
+		apiKey = "bterx-local"
+	}
 	doc := map[string]any{
 		"providers": map[string]any{
 			"bterx": map[string]any{
 				"baseUrl": baseURL,
 				"api":     api,
-				"apiKey":  cfg.APIKey,
+				"apiKey":  apiKey,
 				"models":  []any{modelEntry},
 			},
 		},

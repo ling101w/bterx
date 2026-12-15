@@ -31,7 +31,7 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 	if lvl != "high" {
 		t.Fatalf("expected thinking level high, got %q", lvl)
 	}
-	if !strings.Contains(string(raw), `"thinkingFormat": "reasoning_effort"`) || !strings.Contains(string(raw), `"baseUrl": "http://127.0.0.1:8789/v1"`) {
+	if !strings.Contains(string(raw), `"thinkingFormat": "openai"`) || !strings.Contains(string(raw), `"baseUrl": "http://127.0.0.1:8789/v1"`) {
 		t.Fatalf("unexpected deepseek models.json: %s", string(raw))
 	}
 
