@@ -555,7 +555,7 @@ func renderPlaybookTail(pb Playbook, pruned []string) string {
 		}
 	}
 	if pb.Phase == "" && len(pb.GlobalRules) == 0 && len(parked) == 0 && pb.SharedIndex == "" {
-		return "\n[PLAYBOOK] empty (only store phase / global_rules / parked+revisit_condition via update_playbook)"
+		return "\n[PLAYBOOK] empty (电报体高密度写法: phase='deep_push(pay+ops)', global_rules=['*.corp.test WAF>10rps->429'], parked: path='cross-tenant export' cp='/api/export 401' need='second_account,valid_session')"
 	}
 	var b strings.Builder
 	b.WriteString("\n[PLAYBOOK]")
@@ -667,25 +667,25 @@ func applyPlaybookUpdate(pb *Playbook, in playbookUpdateInput) {
 
 func (t *ToolSet) updatePlaybookTool() actool.CoreTool {
 	return t.writeExpTool("update_playbook",
-		"维护本任务的精简 L0 战略备忘 PLAYBOOK（仅存黑板未覆盖的 3 类非重叠信息，硬上限 4KB）：\n"+
-			"1. phase（≤120 字）：当前阶段节奏（如 sweep / deep_push）；\n"+
-			"2. global_rules（最多 10 条，单条 ≤240 字）：跨目标硬规律与红线（WAF 阈值、故障渠道避让等）；\n"+
-			"3. hypotheses（重点用于 status=parked 挂起线索）：仅在缺前置条件（如第二套账号/内网 SSRF）需暂挂等条件唤醒时写入 parked + checkpoint + revisit_condition；常规进行中/已结束/已撤回状态已在 graph_overview 体现，无需重复抄写。",
+		"维护本任务的精简 L0 战略备忘 PLAYBOOK（仅存黑板未覆盖的 3 类非重叠信息，硬上限 4KB；务必用**电报体高密度短语**，严禁写长句/流水账）：\n"+
+			"1. phase（≤24 字）：简短阶段标签，如 `deep_push(pay+ops)`；\n"+
+			"2. global_rules（≤10 条，单条建议 ≤60 字电报体）：跨目标硬规律与红线，如 `*.corp.test WAF>10rps->429, use low-rate JSON`；\n"+
+			"3. hypotheses（重点用于 status=parked 挂起线索）：仅缺前置条件需暂挂等唤醒时写入；字段全部电报体短写——例：`target_id=\"pay.corp.test\"`, `path=\"cross-tenant export IDOR\"`, `checkpoint=\"/api/v2/export 401 anon\"`, `revisit_condition=\"second_account,valid_session\"`（2~4 个逗号分隔短唤醒暗号词）。常规进行中/已结束/已撤回已在 graph_overview 体现，勿重复抄写。",
 		obj(map[string]any{
-			"phase":        str("可选：更新当前阶段与调度节奏（≤120 字），如 sweep / deep_push / salvage"),
-			"global_rules": map[string]any{"type": "array", "maxItems": playbookMaxRules, "items": map[string]any{"type": "string"}, "description": "可选：整体替换全局热补丁规则（最多 10 条，单条 ≤240 字）"},
-			"add_rules":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：增量追加全局热补丁规则"},
+			"phase":        str("可选：简短阶段词组（建议 ≤24 字），例：sweep / deep_push(pay+ops)"),
+			"global_rules": map[string]any{"type": "array", "maxItems": playbookMaxRules, "items": map[string]any{"type": "string"}, "description": "可选：整体替换全局硬规律（电报体 ≤60 字/条，例：'*.corp.test WAF>10rps->429, slow JSON'）"},
+			"add_rules":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：增量追加电报体全局规律（≤60 字/条）"},
 			"remove_rules": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：按精确文本移除过期规则"},
 			"upsert_hypotheses": map[string]any{
 				"type":        "array",
-				"description": "可选：按 (target_id, path) 新增或更新假设状态（每 target_id 最多 5 条）",
+				"description": "可选：按 (target_id, path) 新增或更新挂起线索（推荐仅写 status=parked；全部电报体短写，勿写长段）",
 				"items": obj(map[string]any{
-					"target_id":         str("目标资产/核心域名标识，如 api.corp.test 或 asset#101"),
-					"path":              str("一句精炼机理假设（禁止流水账）"),
-					"status":            map[string]any{"type": "string", "enum": []string{HypothesisActive, HypothesisParked, HypothesisDisproved, HypothesisInconclusive}, "description": "active(进行中) | parked(暂挂等待前置条件) | disproved(有确定性反证) | inconclusive(超时/未决)"},
-					"evidence_ref":      str("证据引用（fact#ID / intent#ID / 代码位置）；status=disproved 时必填确定性反证"),
-					"checkpoint":        str("可选：挂起/续跑时的进度检查点（做到哪、拿到了什么正向原语）"),
-					"revisit_condition": str("status=parked 时必填：触发重开的前置条件关键词（如 valid_session / second_account / internal_ssrf / waf_bypass / source_leak）"),
+					"target_id":         str("裸域名/资产标识，例：pay.corp.test"),
+					"path":              str("极短攻击面短语（建议 ≤30 字），例：cross-tenant export IDOR"),
+					"status":            map[string]any{"type": "string", "enum": []string{HypothesisActive, HypothesisParked, HypothesisDisproved, HypothesisInconclusive}, "description": "推荐 parked(暂挂等前置条件)；常规进行中/已结束无需重复写"},
+					"evidence_ref":      str("可选证据引用（fact#ID / intent#ID）；status=disproved 时必填"),
+					"checkpoint":        str("电报体客观现状（建议 ≤40 字），例：/api/v2/export 401 anon"),
+					"revisit_condition": str("status=parked 必填：2~4 个逗号分隔的短唤醒暗号词（供新事实自动匹配唤醒），例：second_account,valid_session 或 internal_ssrf"),
 				}, "target_id", "path", "status"),
 			},
 			"remove_targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：清理已闭环、已封矿或标记 ignore 的 target_id 对应全部假设"},

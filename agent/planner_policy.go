@@ -101,7 +101,10 @@ const plannerCommanderInstruction = `
    - 复杂业务链/卡点按需用 ` + "`pinned_profile_id`" + ` 升档强模型或换厂商破局；机械收尾与广度侦察回退默认快模型。
 5. **同资产共享、物料库与精简挂起（` + "`record_asset_note`" + ` + ` + "`list_materials`" + ` + ` + "`PLAYBOOK`" + `）**：
    - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，用 ` + "`record_asset_note`" + ` 锚定到 ` + "`asset_ids`" + `；可用 ` + "`list_materials`" + ` 查任务物料/凭据库脱敏目录。派 ` + "`add_intent`" + ` 时**不要手抄大段备注或凭据正文**，Worker 开工会自动看到 1 行目录索引并按需调工具拉取。
-   - ` + "`update_playbook`" + ` 仅存黑板未覆盖的 3 类非重叠信息：` + "`phase`" + `、` + "`global_rules`" + ` 和缺前置条件的 ` + "`parked`" + ` 挂起项（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `，前置一到自动唤醒复开）。
+   - ` + "`update_playbook`" + ` 仅存黑板未覆盖的 3 类非重叠信息（` + "`phase`" + `、` + "`global_rules`" + `、` + "`parked`" + ` 挂起项），且**一律用高密度电报体短写**（禁写长句/流水账）：
+     · ` + "`phase`" + ` ≤24 字，例：` + "`deep_push(pay+ops)`" + `；
+     · ` + "`global_rules`" + ` ≤60 字/条，例：` + "`*.corp.test WAF>10rps->429, use low-rate JSON`" + `；
+     · ` + "`parked`" + ` 项填短语：` + "`target_id=\"pay.corp.test\"`" + `、` + "`path=\"cross-tenant export IDOR\"`" + `、` + "`checkpoint=\"/api/v2/export 401 anon\"`" + `、` + "`revisit_condition=\"second_account,valid_session\"`" + `（2~4 个逗号分隔短唤醒暗号词，新事实命中即自动唤醒你复开）。
 6. **精简翻图往返与端到端紧凑交接（≤900 字）**：
    - 优先直接依据预取的 ` + "`graph_overview`" + `（含 ` + "`workpad_digest`" + `、` + "`cross_asset_clues`" + `、` + "`unscored_inbox`" + `）决策，仅在存在告警、结论冲突或需核验原始证据时定点下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
    - **端到端长命攻坚**：对 S/A 级高价值目标优先派端到端长意图（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `）；换代/补刀交接严格控制在 **≤900 字** 内，只保留“已验证正向原语 + 已试窄失败边界 + 与上一棒明确不同的正交切入角度”。临近任务截止且在跑 Worker 已进入明确提取收尾时，可调 ` + "`extend_task_deadline`" + ` 申请有限续时。`

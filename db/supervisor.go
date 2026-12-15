@@ -644,3 +644,41 @@ LIMIT $3`, s.expID, intentID, limit)
 	}
 	return rev, nil
 }
+
+// LatestResultSummaries returns each intent's latest worker final conclusion
+// (kind='result') in one batched query for graph_overview.recent_done_intents.
+func (s *ExplorationStore) LatestResultSummaries(intentIDs []int64) (map[int64]string, error) {
+	if s == nil || s.db == nil || len(intentIDs) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(intentIDs)+1)
+	args = append(args, s.expID)
+	marks := make([]string, len(intentIDs))
+	for i, id := range intentIDs {
+		args = append(args, id)
+		marks[i] = fmt.Sprintf("$%d", i+2)
+	}
+	rows, err := s.db.Query(`
+SELECT DISTINCT ON (node_id) node_id, COALESCE(NULLIF(summary,''), detail, '')
+FROM activity
+WHERE exploration_id=$1
+  AND node_id IN (`+strings.Join(marks, ",")+`)
+  AND kind='result'
+ORDER BY node_id, id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]string, len(intentIDs))
+	for rows.Next() {
+		var nid int64
+		var text string
+		if err := rows.Scan(&nid, &text); err != nil {
+			return nil, err
+		}
+		if t := strings.TrimSpace(text); t != "" {
+			out[nid] = t
+		}
+	}
+	return out, rows.Err()
+}

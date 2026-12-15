@@ -775,16 +775,27 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentDone = recentDone[:recentDoneCap]
 	}
 	doneCompact := compactIntents(recentDone, parentsOf, yieldsOf)
+	doneIDs := make([]int64, 0, len(recentDone))
+	for _, n := range recentDone {
+		if n != nil && n.ID > 0 {
+			doneIDs = append(doneIDs, n.ID)
+		}
+	}
+	resultSummaries, _ := t.ts.LatestResultSummaries(doneIDs)
 	for i, n := range recentDone {
 		if r := strings.TrimSpace(n.DeleteReason); r != "" {
 			doneCompact[i]["stop_reason"] = truncateRunes(r, 120)
 		} else if r := strings.TrimSpace(n.BlockedReason); r != "" {
 			doneCompact[i]["stop_reason"] = truncateRunes(r, 120)
 		}
-		if (n.State == "exhausted" || n.State == "blocked") && t.playbookTaskDir != "" {
+		if ws := strings.TrimSpace(resultSummaries[n.ID]); ws != "" {
+			doneCompact[i]["worker_summary"] = truncateRunes(ws, 180)
+		}
+		if t.playbookTaskDir != "" {
 			if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
 				if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {
 					doneCompact[i]["workpad_ready"] = true
+					doneCompact[i]["workpad_digest"] = WorkpadDigest(wp)
 				}
 			}
 		}
