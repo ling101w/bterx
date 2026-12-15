@@ -255,3 +255,16 @@ func TestDocumentTaskCoordinatorConsecutiveFailuresExplicitlyPause(t *testing.T)
 		t.Fatalf("paused coordinator kept executing after explicit pause: attempts=%d", attempts.Load())
 	}
 }
+
+func TestResolveSeedFirstIntentDefaultsTrue(t *testing.T) {
+	if !resolveSeedFirstIntent(nil) {
+		t.Fatal("omitted seed_first_intent must default to true")
+	}
+	yes, no := true, false
+	if !resolveSeedFirstIntent(&yes) {
+		t.Fatal("explicit true must return true")
+	}
+	if resolveSeedFirstIntent(&no) {
+		t.Fatal("explicit false must return false")
+	}
+}
