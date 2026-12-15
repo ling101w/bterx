@@ -210,12 +210,36 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 	if !termOnly || !strings.Contains(reason, "强模型接力") {
 		t.Fatalf("expected terminal_only handoff metadata, got (%v, %q)", termOnly, reason)
 	}
-	handoff := renderObjectiveTerminalHandoff(es, intentID, runDir, reason, newDataEnvelope())
-	if !strings.Contains(handoff, "probe.py") || !strings.Contains(handoff, `{"order":1001}`) {
-		t.Fatalf("objective terminal handoff missing disk file or raw Bash output:\n%s", handoff)
+	priorWP := Workpad{
+		Stage:    "recon_done",
+		DeadEnds: []string{"WEAK_MODEL_GUESS: WAF unbypassable"},
 	}
-	if strings.Contains(handoff, "WORKPAD.json") || strings.Contains(handoff, "WRONG_WORKPAD_CONCLUSION") || strings.Contains(handoff, "WEAK_MODEL_WRONG_CONCLUSION") {
-		t.Fatalf("subjective weak-model WORKPAD/conclusion leaked into terminal handoff:\n%s", handoff)
+	handoff := renderObjectiveTerminalHandoff(es, intentID, runDir, reason, priorWP, newDataEnvelope())
+	if !strings.Contains(handoff, "field=terminal_evidence]]") || !strings.Contains(handoff, "probe.py") || !strings.Contains(handoff, `{"order":1001}`) {
+		t.Fatalf("objective terminal_evidence block missing disk file or raw Bash output:\n%s", handoff)
+	}
+	// Subjective update_workpad activity prose must NOT leak into terminal_evidence.
+	termStart := strings.Index(handoff, "field=terminal_evidence]]")
+	termEnd := strings.Index(handoff, "field=prior_weak_model_workpad_untrusted]]")
+	if termStart < 0 || termEnd < 0 || termEnd <= termStart {
+		t.Fatalf("expected separate terminal_evidence and prior_weak_model_workpad_untrusted nonce blocks:\n%s", handoff)
+	}
+	if strings.Contains(handoff[termStart:termEnd], "WEAK_MODEL_WRONG_CONCLUSION") {
+		t.Fatalf("subjective update_workpad activity leaked into high-trust terminal_evidence block:\n%s", handoff[termStart:termEnd])
+	}
+	// Prior WORKPAD is preserved inside its own explicitly labelled low-trust Nonce fence.
+	if !strings.Contains(handoff[termEnd:], "WEAK_MODEL_GUESS: WAF unbypassable") || !strings.Contains(handoff, "低可信") {
+		t.Fatalf("prior workpad should be preserved with explicit low-trust Nonce warning:\n%s", handoff)
+	}
+	// Worker prompt explicitly documents materials vault tools and full-MITM traffic mode.
+	specPrompt := workerArtifactSpec(runDir)
+	for _, want := range []string{ListMaterialsToolName, GetMaterialToolName, SaveMaterialToolName} {
+		if !strings.Contains(specPrompt, want) {
+			t.Fatalf("workerArtifactSpec missing material tool guidance %q", want)
+		}
+	}
+	if !strings.Contains(workerTrafficBlock(true), "全量") {
+		t.Fatalf("workerTrafficBlock(true) should reflect default full MITM capture: %s", workerTrafficBlock(true))
 	}
 
 	// 6. Materials vault tools: list_materials redacts secrets; get_material returns full secret for Worker; Planner blocked from get_material.

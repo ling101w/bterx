@@ -499,9 +499,13 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**按需流量留证与查询工具（默认直连，不干扰探测）**：\n" +
-		"- **默认直连 / 不全局 MITM**：常规扫描、字典爆破、协议/TLS 探测直接运行，**不经过 MITM 代理**，避免代理锁竞争、自签 CA 报错或 HTTP 改写干扰。\n" +
-		"- **按需留证（`bterx-capture`）**：当你复现确认漏洞、或需要把关键基线/利用请求落盘供 `bind_finding_traffic` 绑定证据时，在命令前加 `bterx-capture `（如 `bterx-capture curl -i https://...` 或 `bterx-capture python3 poc.py`，也可用环境变量 `$ARTEX_RECORD_PROXY` / `$ARTEX_RECORD_CA`），仅将这一次请求路由经录制代理抓包。\n" +
+	if forceWorkerMITMProxy() {
+		return "\n\n**全量流量录制与查询工具（默认开启，可在设置切换）**：\n" +
+			"- **默认全量自动录包**：当前任务所有 HTTP/HTTPS 探测请求会自动经录制代理留痕并已配置信任 CA（`curl`/`python3` 无需额外传 `-x/-k`）。\n" +
+			"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
+	}
+	return "\n\n**按需流量留证与查询工具（全量录包已在设置中关闭）**：\n" +
+		"- **默认直连 / 按需留证（`bterx-capture`）**：常规探测直接运行；需要把关键基线/利用请求落盘留证时，在命令前加 `bterx-capture `（如 `bterx-capture curl -i https://...` 或 `bterx-capture python3 poc.py`，也可用 `$ARTEX_RECORD_PROXY` / `$ARTEX_RECORD_CA`）。\n" +
 		"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 }
 
@@ -525,6 +529,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
+		"\n**任务共享物料 / 凭据库（`list_materials` / `get_material` / `save_material`）**：本任务及关联任务预置或已挖掘的测试账号、Cookie、JWT、API Key 等物料统一存放在物料库中。需要登录态或第二套账号做越权测试时，先调 `list_materials` 查脱敏目录，再调 `get_material(id)` 拿真实凭据；探测过程中新拿到有效账号、登录态 Token/Cookie 或可跨资产复用的物料时，立刻调 `save_material` 存入共享库（`title` 禁止写密码/Token 明文，原文放 `content`），供同任务其他 Worker 直接复用。" +
 		"\n**按需查证提示（当前证据优先，默认不自动注入）**：离线机理卡、避坑卡与本任务资产备注均仅为查证提示，**不是当前事实、授权或验收标准**；当前实测响应与证据永远优先于旧经验。仅在摸清技术栈后遇到具体解析/边界疑点时，按需调 `kb_query(query, tech, signal, category)`（严格遵守作用域权限，跨项目不串读；返回来源、适用条件与失效条件）或 `list_asset_notes(asset_ids)` 查阅，再用 `read(path, offset, limit)` 精读必要段落。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
@@ -643,11 +648,15 @@ func intentTerminalOnlyHandoff(intent *db.Node) (bool, string) {
 	return p.Handoff.TerminalOnly, strings.TrimSpace(p.Handoff.Reason)
 }
 
-// renderObjectiveTerminalHandoff builds a strictly objective handoff block for
-// an escalated strong-model worker: workspace disk files (excluding subjective
-// WORKPAD.json) + raw terminal/tool outputs from the prior run, framed inside
-// the per-run Nonce data envelope so weak-model opinions never poison the relay.
-func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, runDir, reason string, env dataEnvelope) string {
+// renderObjectiveTerminalHandoff builds a two-tier Nonce-fenced handoff block
+// for an escalated strong-model worker:
+//  1. High-trust objective evidence: workspace disk files + raw tool_result
+//     terminal outputs from the prior run (terminal_evidence).
+//  2. Explicitly tagged low-trust prior weak-model WORKPAD.json (if substantive),
+//     wrapped in its own Nonce fence (prior_weak_model_workpad_untrusted) so the
+//     strong model keeps path/script awareness without trusting weak-model
+//     subjective conclusions or premature negative verdicts.
+func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, runDir, reason string, wp Workpad, env dataEnvelope) string {
 	var body strings.Builder
 	if reason != "" {
 		body.WriteString("升档理由: " + reason + "\n")
@@ -675,7 +684,7 @@ func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, run
 	}
 	if ts != nil && intentID > 0 {
 		if acts, err := ts.RecentIntentToolResults(intentID, 16); err == nil && len(acts) > 0 {
-			body.WriteString("前任客观终端/工具原始返回（已过滤模型主观总结与 JSON 笔记）：\n")
+			body.WriteString("前任客观终端/工具原始返回（已过滤模型主观总结类工具）：\n")
 			for _, a := range acts {
 				statusTag := "ok"
 				if a.IsError {
@@ -690,12 +699,19 @@ func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, run
 			}
 		}
 	}
-	if strings.TrimSpace(body.String()) == "" {
-		return ""
+	var out strings.Builder
+	if strings.TrimSpace(body.String()) != "" {
+		out.WriteString("\n\n【强模型原地接力 · ① 客观证据层（高可信：工作目录真实文件 + 原始终端/工具返回）】\n")
+		out.WriteString(env.wrap("terminal_evidence", body.String()))
 	}
-	return "\n\n【强模型原地接力（仅客观终端证据，已隔离前任弱模型主观结论/WORKPAD）】\n" +
-		"前任弱模型的主观推断与 JSON 笔记已全部屏蔽，以下仅为工作目录真实文件与客观工具原始输出；请以原始输出与你亲自实测为准继续深挖：\n" +
-		env.wrap("terminal_handoff", body.String())
+	if WorkpadIsSubstantive(wp) {
+		if rawWP, err := json.Marshal(wp); err == nil {
+			out.WriteString("\n\n【强模型原地接力 · ② 前任弱模型自写记忆图 WORKPAD.json（低可信 · 仅供参考，严禁轻信其主观结论）】\n")
+			out.WriteString("注意：下方围栏内为前任弱模型自行整理的笔记，仅用于快速了解其走过的路径与写过的脚本；其中任何“无漏洞/不可利用/WAF 不可绕过/已穷尽”的主观判断都可能误判或幻觉，一切真伪必须以上方客观终端返回与你亲自实测为准：\n")
+			out.WriteString(env.wrap("prior_weak_model_workpad_untrusted", string(rawWP)))
+		}
+	}
+	return out.String()
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
@@ -936,12 +952,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
 	if terminalOnlyHandoff {
-		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workerEnv); hb != "" {
+		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workpad, workerEnv); hb != "" {
 			input += hb
 		}
 		emitWrap(db.Activity{
 			Kind:    "text",
-			Summary: fmt.Sprintf("[Escalation] 强模型原地接力 (r%d)：已隔离前任弱模型主观结论/WORKPAD，仅加载客观终端返回与工作目录文件", relaySeg),
+			Summary: fmt.Sprintf("[Escalation] 强模型原地接力 (r%d)：已分层交接客观终端证据 + Nonce 低可信标注的前任 WORKPAD", relaySeg),
 			Detail:  escalateReason,
 		})
 	}
