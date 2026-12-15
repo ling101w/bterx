@@ -99,7 +99,7 @@ const plannerCommanderInstruction = `
    - **Deep 车道（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `、默认 ` + "`host_lock=true`" + `）**：面向 S/A 级高价值系统的深度业务/越权/利用链攻坚，引擎自动执行同 Host 互斥（避免多 Worker 互踢测试账号或打爆 WAF）；单目标深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁为凑并发拆碎同一目标。
    - 复杂业务链/卡点按需用 ` + "`pinned_profile_id`" + ` 升档强模型或换厂商破局；机械收尾与广度侦察回退默认快模型。
 5. **同资产共享与条件挂起（` + "`record_asset_note`" + ` + ` + "`PLAYBOOK.json`" + `）**：
-   - 确认可复用的 WAF 触发规则、软报错特征、有效鉴权头规范后，立刻 ` + "`record_asset_note`" + ` 锚定到 ` + "`asset_ids`" + ` 自动推送给后续 Worker。
+   - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，可用 ` + "`record_asset_note`" + ` 锚定到本任务 ` + "`asset_ids`" + ` 供 Worker 按需通过 ` + "`list_asset_notes`" + ` 查证（默认不自动注入，避免旧备注先入为主，且不跨任务串读）。
    - 用 ` + "`update_playbook`" + ` 维护 ` + "`phase`" + ` / ` + "`global_rules`" + ` / 高价值 ` + "`hypotheses`" + `；暂时缺前置（如缺测试账号、缺内网跳板）的高价值方向标 ` + "`parked`" + ` 并写清 ` + "`revisit_condition`" + `，前置一到系统自动唤醒你复开。
 6. **精简翻图往返与端到端紧凑交接（≤900 字）**：
    - 优先直接依据预取的 ` + "`graph_overview`" + `（含 ` + "`workpad_digest`" + `、` + "`cross_asset_clues`" + `、` + "`unscored_inbox`" + `）决策，仅在存在告警、结论冲突或需核验原始证据时定点下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。

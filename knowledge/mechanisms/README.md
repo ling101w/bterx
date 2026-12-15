@@ -1,12 +1,13 @@
 # Mechanism & Differential Review Cards (`knowledge/mechanisms/`)
 
-本目录存放**结构化的“原理 + 差分核查”参考卡片**，由 `kb_query`（支持 `tech` / `signal` / `category` 前置过滤与加权检索）和 Worker 启动期确定性匹配（`MatchMechanismCards`）共同索引。
+本目录存放**结构化的“原理 + 差分核查”参考卡片**，默认通过 `kb_query`（支持 `tech` / `signal` / `category` 前置过滤与加权检索）**按需检索**，不默认自动注入提示词。
 
-## 为什么采用机理卡片
+## 核心治理原则（当前证据优先）
 
-1. **避免低质扁平字典污染上下文**：大体积字典文件由独立的 `wordlists/` 目录承载，只供命令行工具使用，不进入知识检索。
-2. **避免脆性个案脚本失灵**：单次具体环境的命令片断换一个中间件版本、网关或过滤策略就会失效；强代码基座真正需要的是“组件间解析差异的原理 + 可正交推导的检查维度 + 排误判据”。
-3. **零模型开销的精准触达**：Worker 启动时按当前资产指纹和意图文本确定性推送最多 3 条高相关卡片的摘要与路径指针，需要时再通过 `read(path, offset, limit)` 按需精读全文。
+1. **查证提示而非事实或授权**：任何离线卡片、历史经验或资产备注都只是查证提示，**不是当前目标的事实、授权或验收标准**；当前实测响应与证据永远优先于旧经验，旧经验不接管调度。
+2. **完整溯源与失效边界**：每张卡片必须声明 `source`（来源）、`scope`（作用域）、`applicable_when`（适用条件）和 `invalidation_conditions`（失效条件）。
+3. **严格作用域与跨项目权限隔离**：默认仅 `scope: generic` 通用机理卡可被跨任务读取；标注 `scope: company` / `scope: project`（或 `company_id` / `project_id`）的卡片，除非调用方拥有显式匹配权限，否则一律拒绝返回，绝不按同名对象/域名跨项目串读。
+4. **字典与原理分离**：大体积字典文件由独立的 `wordlists/` 目录承载，只供命令行工具使用，不进入知识检索。
 
 ## 标准卡片格式
 
@@ -17,7 +18,11 @@
 id: unique-kebab-case-id
 title: 简明中文或英文标题
 category: parser-differential   # 如 parser-differential / auth-boundary / config-review
-summary: 一句话概括适用前提、核心解析/边界机理与核查目标（<=160字，会被直接推送给 Worker）
+source: standard:http-parser-review   # 必填：来源（规范/评审文档/脱敏编号）
+scope: generic                  # generic | company | project（非 generic 必须显式授权）
+applicable_when: 明确适用前提（组件组合、响应特征或架构形态）
+invalidation_conditions: 明确失效/不适用条件（何时应放弃套用本卡）
+summary: 一句话概括适用前提、核心解析/边界机理与核查目标（<=160字）
 priority: 2                     # 可选，排序微调权重（0-5）
 skills: [api-recon]             # 可选，关联的可执行 Skill 名称
 triggers:

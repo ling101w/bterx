@@ -280,6 +280,41 @@ func (w *Worker) SetRecordingProxyProvider(fn func() (addr, caCert string)) {
 	w.recordProxyFn = fn
 }
 
+// autoInjectAssetNotesEnabled controls whether task-local asset notes are
+// pushed into worker system prompts automatically. Default OFF: current live
+// evidence takes precedence over prior notes; workers pull notes on demand via
+// list_asset_notes when needed.
+func autoInjectAssetNotesEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_AUTO_INJECT_NOTES")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// autoInjectHintCardsEnabled controls whether pitfall/mechanism hint cards are
+// auto-injected into worker system prompts. Default OFF: workers use kb_query
+// on demand so offline cards remain verification hints rather than overriding
+// current evidence or scheduling.
+func autoInjectHintCardsEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("ARTEX_AUTO_INJECT_CARDS")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func workerKBScopeAuth(taskID int64, as *db.AssetStore) KBScopeAuth {
+	var auth KBScopeAuth
+	if taskID > 0 {
+		auth.AllowedProjectIDs = []string{strconv.FormatInt(taskID, 10)}
+	}
+	if as != nil && taskID > 0 {
+		if cids, err := as.TaskCompanyIDs(taskID); err == nil {
+			for _, cid := range cids {
+				if cid > 0 {
+					auth.AllowedCompanyIDs = append(auth.AllowedCompanyIDs, strconv.FormatInt(cid, 10))
+				}
+			}
+		}
+	}
+	return auth
+}
+
 // forceWorkerMITMProxy returns true when operators explicitly opt back into
 // routing all worker commands through the MITM recording proxy.
 func forceWorkerMITMProxy() bool {
@@ -474,7 +509,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n  2. 审计/检索 >500KB 的压缩 JS bundle、APK/JAR 反编译产物、大段源码或批量 HTTP 响应文件；" +
 		"\n  3. 跨多个目录/历史产出做模式挖掘、接口/凭据批量抽取或协议签名还原。" +
 		"\n**局部战术黑板（update_workpad，长跑专用）**：几步能收尾的短任务无需调用；若预计多阶段推进、已写出半成品脚本、证伪多条死路或接近租约收尾，用 `update_workpad` 维护私有 `WORKPAD.json`（≤6KB，含局部假设图/脚本账本/死路/下步动作），既让续租清爽换班不丢手感、不爆上下文，也让规划者在纠偏前一眼看懂你的战局。" +
-		"\n**本地知识检索（kb_query，两段式按需精读）**：摸清目标技术栈或遇到持续卡点时，优先调 `kb_query(query, tech, signal, category)` 检索结构化机理与差分核查卡（支持按 `tech` 组件与 `signal` 特征精确匹配，传 `*` 看目录与字典路径）；命中高相关机理卡后，用原生 `read(path, offset, limit)` 精读底层解析原理、等价变形轴与排误判据，再结合当前目标现场编写验证脚本。" +
+		"\n**按需查证提示（当前证据优先，默认不自动注入）**：离线机理卡、避坑卡与本任务资产备注均仅为查证提示，**不是当前事实、授权或验收标准**；当前实测响应与证据永远优先于旧经验。仅在摸清技术栈后遇到具体解析/边界疑点时，按需调 `kb_query(query, tech, signal, category)`（严格遵守作用域权限，跨项目不串读；返回来源、适用条件与失效条件）或 `list_asset_notes(asset_ids)` 查阅，再用 `read(path, offset, limit)` 精读必要段落。" +
 		"\n**主机防 OOM 检索红线**：严禁对大体积压缩单行 JS/JSON 或整个任务根目录直接运行带通配回溯的 `grep -E '.{50,}...'` 或无范围 `grep -r`（极易吃光主机内存触发 OOM）；检索大文件一律用 `python3` 按块/按偏移窗口提取，或限定具体子目录并加 `--exclude-dir=_blobs --max-count=50`。"
 }
 
@@ -654,8 +689,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
+	kbScope := workerKBScopeAuth(taskID, as)
 	base := append(tsx.WorkerTools(), w.extraTools...)
-	base = append(base, NewKBQueryTool(w.workDir))
+	base = append(base, NewKBQueryToolWithScope(w.workDir, kbScope))
 	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
@@ -689,8 +725,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	var targetAssets []*db.Asset
 	if ids := intentAssetIDs(intent); len(ids) > 0 {
-		if notes, err := ts.AssetNotesForAssets(ids, 6); err == nil && len(notes) > 0 {
-			sysBody += RenderAssetNotesBlock(notes)
+		if autoInjectAssetNotesEnabled() {
+			if notes, err := ts.AssetNotesForAssets(ids, 6); err == nil && len(notes) > 0 {
+				sysBody += RenderAssetNotesBlock(notes)
+			}
 		}
 		if as != nil {
 			if assets, err := as.GetByIDsInScope(taskID, ids); err == nil && len(assets) > 0 {
@@ -710,11 +748,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	if cards := MatchPitfallCards(targetAssets, intentSummaryText(intent), filepath.Join(w.workDir, "pitfall-cards"), 3); len(cards) > 0 {
-		sysBody += RenderPitfallCardsBlock(cards)
-	}
-	if mechCards := MatchMechanismCards(targetAssets, intentSummaryText(intent), resolveKBDirs(w.workDir), 3); len(mechCards) > 0 {
-		sysBody += RenderMechanismCardsBlock(mechCards)
+	if autoInjectHintCardsEnabled() {
+		if cards := MatchPitfallCards(targetAssets, intentSummaryText(intent), filepath.Join(w.workDir, "pitfall-cards"), 3); len(cards) > 0 {
+			sysBody += RenderPitfallCardsBlock(cards)
+		}
+		if mechCards := MatchMechanismCardsWithScope(targetAssets, intentSummaryText(intent), resolveKBDirs(w.workDir), kbScope, 3); len(mechCards) > 0 {
+			sysBody += RenderMechanismCardsBlock(mechCards)
+		}
 	}
 	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)

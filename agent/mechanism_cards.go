@@ -14,18 +14,69 @@ import (
 
 // KBFrontmatter holds optional YAML-style frontmatter metadata at the top of a
 // structured knowledge / mechanism reference card (`--- ... ---`).
-// Cards that provide triggers (techs / signals) and summary can be both:
-//   - matched deterministically at Worker startup (zero LLM retrieval cost), and
-//   - boosted/filtered cleanly by kb_query(query, tech, signal, category).
+// Cards are strictly verification hints (never facts, authorization, or
+// acceptance criteria) and carry provenance, applicability, invalidation
+// conditions, and explicit scope boundaries so cross-project cards cannot leak
+// across unrelated tasks.
 type KBFrontmatter struct {
-	ID       string
-	Title    string
-	Category string
-	Summary  string
-	Priority int
-	Techs    []string
-	Signals  []string
-	Skills   []string
+	ID                     string
+	Title                  string
+	Category               string
+	Summary                string
+	Source                 string
+	Scope                  string // "" or "generic" | "company" | "project"
+	CompanyID              string
+	ProjectID              string
+	ApplicableWhen         string
+	InvalidationConditions string
+	Priority               int
+	Techs                  []string
+	Signals                []string
+	Skills                 []string
+}
+
+// KBScopeAuth defines explicit cross-project/company read permissions for
+// kb_query and card matching. By default (zero value), only generic cards
+// without company/project restrictions are readable; matching by object name
+// alone is never allowed to cross project boundaries.
+type KBScopeAuth struct {
+	AllowedCompanyIDs []string
+	AllowedProjectIDs []string
+}
+
+// Allows reports whether the caller's explicit scope permissions authorize
+// reading a card with frontmatter fm (fail-closed for non-generic scopes).
+func (a KBScopeAuth) Allows(fm KBFrontmatter) bool {
+	scope := strings.ToLower(strings.TrimSpace(fm.Scope))
+	cid := strings.TrimSpace(fm.CompanyID)
+	pid := strings.TrimSpace(fm.ProjectID)
+	if (scope == "" || scope == "generic") && cid == "" && pid == "" {
+		return true
+	}
+	if scope == "company" || (scope == "" && cid != "" && pid == "") {
+		if cid == "" {
+			return false
+		}
+		for _, allowed := range a.AllowedCompanyIDs {
+			if strings.EqualFold(strings.TrimSpace(allowed), cid) {
+				return true
+			}
+		}
+		return false
+	}
+	if scope == "project" || pid != "" {
+		if pid == "" {
+			return false
+		}
+		for _, allowed := range a.AllowedProjectIDs {
+			if strings.EqualFold(strings.TrimSpace(allowed), pid) {
+				return true
+			}
+		}
+		return false
+	}
+	// Unknown non-generic scope fails closed.
+	return false
 }
 
 // IsStructured reports whether the frontmatter declares enough metadata to act
@@ -34,19 +85,21 @@ func (fm KBFrontmatter) IsStructured() bool {
 	return fm.ID != "" && (len(fm.Techs) > 0 || len(fm.Signals) > 0 || fm.Summary != "")
 }
 
-// MechanismCardRef is a compact reference pushed into Worker context when target
-// asset fingerprints or intent context match a local structured card.
-// Only concise metadata + file path are injected so the Worker stays lean and
-// reads full sections on demand via read(path, offset, limit).
+// MechanismCardRef is a compact reference returned for matched structured cards.
+// Cards are verification hints only — never facts, authorization, or proof.
 type MechanismCardRef struct {
-	ID      string
-	Title   string
-	Summary string
-	Path    string
-	RelPath string
-	Techs   []string
-	Skills  []string
-	Score   int
+	ID                     string
+	Title                  string
+	Summary                string
+	Source                 string
+	Scope                  string
+	ApplicableWhen         string
+	InvalidationConditions string
+	Path                   string
+	RelPath                string
+	Techs                  []string
+	Skills                 []string
+	Score                  int
 }
 
 // parseKBFrontmatter parses a lightweight YAML-subset frontmatter block bounded
@@ -128,6 +181,18 @@ func parseKBFrontmatter(raw string) (KBFrontmatter, string) {
 				fm.Category = trimYAMLQuotes(val)
 			case "summary":
 				fm.Summary = trimYAMLQuotes(val)
+			case "source":
+				fm.Source = trimYAMLQuotes(val)
+			case "scope":
+				fm.Scope = strings.ToLower(trimYAMLQuotes(val))
+			case "company_id":
+				fm.CompanyID = trimYAMLQuotes(val)
+			case "project_id", "task_id":
+				fm.ProjectID = trimYAMLQuotes(val)
+			case "applicable_when":
+				fm.ApplicableWhen = trimYAMLQuotes(val)
+			case "invalidation_conditions", "not_applicable":
+				fm.InvalidationConditions = trimYAMLQuotes(val)
 			case "priority":
 				if n, err := strconv.Atoi(trimYAMLQuotes(val)); err == nil {
 					fm.Priority = n
@@ -250,11 +315,14 @@ func dedupeKeepCaseNonEmpty(items []string) []string {
 	return out
 }
 
-// MatchMechanismCards scans structured frontmatter-annotated cards under
-// `<kbDir>/mechanisms` (and top-level `<kbDir>/*.md` that declare structured
-// frontmatter) and deterministically scores them against target asset
-// technologies and the intent summary. Zero LLM calls.
+// MatchMechanismCards scans generic structured cards (no cross-project access).
 func MatchMechanismCards(assets []*db.Asset, intentSummary string, kbDirs []string, maxCards int) []MechanismCardRef {
+	return MatchMechanismCardsWithScope(assets, intentSummary, kbDirs, KBScopeAuth{}, maxCards)
+}
+
+// MatchMechanismCardsWithScope scans structured frontmatter-annotated cards
+// under `<kbDir>/mechanisms` subject to explicit KBScopeAuth permissions.
+func MatchMechanismCardsWithScope(assets []*db.Asset, intentSummary string, kbDirs []string, auth KBScopeAuth, maxCards int) []MechanismCardRef {
 	if maxCards <= 0 {
 		maxCards = 3
 	}
@@ -310,7 +378,7 @@ func MatchMechanismCards(assets []*db.Asset, intentSummary string, kbDirs []stri
 					return nil
 				}
 				fm, body := parseKBFrontmatter(string(raw))
-				if !fm.IsStructured() {
+				if !fm.IsStructured() || !auth.Allows(fm) {
 					return nil
 				}
 				score := 0
@@ -346,14 +414,18 @@ func MatchMechanismCards(assets []*db.Asset, intentSummary string, kbDirs []stri
 					rel = d.Name()
 				}
 				matched = append(matched, MechanismCardRef{
-					ID:      fm.ID,
-					Title:   title,
-					Summary: fm.Summary,
-					Path:    path,
-					RelPath: filepath.ToSlash(rel),
-					Techs:   fm.Techs,
-					Skills:  fm.Skills,
-					Score:   score,
+					ID:                     fm.ID,
+					Title:                  title,
+					Summary:                fm.Summary,
+					Source:                 fm.Source,
+					Scope:                  fm.Scope,
+					ApplicableWhen:         fm.ApplicableWhen,
+					InvalidationConditions: fm.InvalidationConditions,
+					Path:                   path,
+					RelPath:                filepath.ToSlash(rel),
+					Techs:                  fm.Techs,
+					Skills:                 fm.Skills,
+					Score:                  score,
 				})
 				return nil
 			})
@@ -372,19 +444,28 @@ func MatchMechanismCards(assets []*db.Asset, intentSummary string, kbDirs []stri
 	return matched
 }
 
-// RenderMechanismCardsBlock renders compact pointer cards for deterministically
-// matched mechanism & differential review cards. Workers read full principle &
-// variation sections on demand using read(path, offset, limit).
+// RenderMechanismCardsBlock renders compact pointer cards ONLY when opt-in
+// auto-injection is explicitly enabled. By default workers retrieve cards on
+// demand via kb_query so current evidence always takes precedence.
 func RenderMechanismCardsBlock(cards []MechanismCardRef) string {
 	if len(cards) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n【自动匹配的机理与差分核查卡（按当前资产指纹/意图确定性匹配；需要推演边界变形或验证步骤时用 read(path) 精读原文）】")
+	b.WriteString("\n\n【查证提示卡（仅为可选查证线索，非事实、非授权、非验收标准；当前实测证据优先，需要时再用 read(path) 精读）】")
 	for _, c := range cards {
 		b.WriteString(fmt.Sprintf("\n- [%s · %s]", c.ID, c.Title))
 		if c.Summary != "" {
-			b.WriteString(" " + truncateRunes(c.Summary, 180))
+			b.WriteString(" " + truncateRunes(c.Summary, 160))
+		}
+		if c.Source != "" {
+			b.WriteString(" | 来源: " + truncateRunes(c.Source, 60))
+		}
+		if c.ApplicableWhen != "" {
+			b.WriteString(" | 适用: " + truncateRunes(c.ApplicableWhen, 80))
+		}
+		if c.InvalidationConditions != "" {
+			b.WriteString(" | 失效: " + truncateRunes(c.InvalidationConditions, 80))
 		}
 		if len(c.Skills) > 0 {
 			b.WriteString(" | 关联 skill: " + strings.Join(c.Skills, ", "))

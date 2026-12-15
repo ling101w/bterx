@@ -433,31 +433,54 @@ func scoreKBFrontmatter(fm KBFrontmatter, tokens []string, filter kbSearchFilter
 	return score, filterMatched
 }
 
-func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) string {
+func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string, auth KBScopeAuth) string {
 	var b strings.Builder
+	allowedEntries := make([]kbFileEntry, 0, len(entries))
+	restrictedCount := 0
+	fmCache := make(map[string]KBFrontmatter, len(entries))
+	bodyCache := make(map[string]string, len(entries))
+	for _, e := range entries {
+		// Always check frontmatter scope on mechanisms/ or small corpus so
+		// cross-project/company restricted cards are never leaked by listing.
+		if len(entries) <= kbSmallListThreshold || strings.HasPrefix(strings.ToLower(e.RelPath), "mechanisms/") || strings.HasPrefix(strings.ToLower(e.RelPath), "custom/") {
+			if raw, err := os.ReadFile(e.AbsPath); err == nil {
+				fm, body := parseKBFrontmatter(string(raw))
+				if !auth.Allows(fm) {
+					restrictedCount++
+					continue
+				}
+				fmCache[e.AbsPath] = fm
+				bodyCache[e.AbsPath] = body
+			}
+		}
+		allowedEntries = append(allowedEntries, e)
+	}
+	entries = allowedEntries
 	if len(entries) <= kbSmallListThreshold {
 		b.WriteString(fmt.Sprintf("Available local knowledge/skill cards (%d):\n", len(entries)))
 		for _, e := range entries {
 			title := e.RelPath
 			metaTag := ""
-			if raw, err := os.ReadFile(e.AbsPath); err == nil {
-				fm, body := parseKBFrontmatter(string(raw))
-				if fm.Title != "" {
-					title = fm.Title
-				} else {
-					title = extractKBTitle(body, e.RelPath)
+			fm := fmCache[e.AbsPath]
+			body := bodyCache[e.AbsPath]
+			if fm.Title != "" {
+				title = fm.Title
+			} else if body != "" {
+				title = extractKBTitle(body, e.RelPath)
+			}
+			if fm.IsStructured() {
+				var parts []string
+				if len(fm.Techs) > 0 {
+					parts = append(parts, "techs:"+strings.Join(fm.Techs, ","))
 				}
-				if fm.IsStructured() {
-					var parts []string
-					if len(fm.Techs) > 0 {
-						parts = append(parts, "techs:"+strings.Join(fm.Techs, ","))
-					}
-					if len(fm.Skills) > 0 {
-						parts = append(parts, "skills:"+strings.Join(fm.Skills, ","))
-					}
-					if len(parts) > 0 {
-						metaTag = " {" + strings.Join(parts, " | ") + "}"
-					}
+				if len(fm.Skills) > 0 {
+					parts = append(parts, "skills:"+strings.Join(fm.Skills, ","))
+				}
+				if fm.Scope != "" {
+					parts = append(parts, "scope:"+fm.Scope)
+				}
+				if len(parts) > 0 {
+					metaTag = " {" + strings.Join(parts, " | ") + "}"
 				}
 			}
 			b.WriteString(fmt.Sprintf("- [%s/%s] %s%s (path: %s)\n", e.Root, e.RelPath, title, metaTag, e.AbsPath))
@@ -520,6 +543,9 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) 
 			}
 		}
 	}
+	if restrictedCount > 0 {
+		b.WriteString(fmt.Sprintf("\nScope isolation: %d restricted project/company card(s) omitted (explicit permission required).\n", restrictedCount))
+	}
 	if wordlistsDir != "" {
 		b.WriteString(fmt.Sprintf("\nStandalone wordlists directory (not indexed by kb_query): %s\n", wordlistsDir))
 		for _, sub := range []string{"web", "passwords", "usernames"} {
@@ -538,16 +564,18 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string) 
 			}
 		}
 	}
+	b.WriteString("\nNote: Offline cards are verification hints only (not facts, authorization, or acceptance proof); current observed evidence always takes precedence.")
 	b.WriteString("\nSearch with keywords via kb_query(query=\"...\"), then read matched files with read(path, offset, limit).")
 	return truncateKBOutput(b.String(), kbQueryMaxChars)
 }
 
-func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q string, tokens []string, filter kbSearchFilter, limit int) []kbMatch {
+func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q string, tokens []string, filter kbSearchFilter, auth KBScopeAuth, limit int) ([]kbMatch, int) {
 	fullPhrase := strings.ToLower(strings.TrimSpace(q))
 	byAbs := make(map[string]kbFileEntry, len(entries))
 	for _, e := range entries {
 		byAbs[e.AbsPath] = e
 	}
+	restrictedSkipped := 0
 
 	// Build unified search tokens including explicit tech/signal filters so
 	// ripgrep also catches structured mechanism cards cleanly.
@@ -619,6 +647,10 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 				continue
 			}
 			fm, body := parseKBFrontmatter(string(raw))
+			if !auth.Allows(fm) {
+				restrictedSkipped++
+				continue
+			}
 			title := fm.Title
 			if title == "" {
 				title = extractKBTitle(body, e.RelPath)
@@ -667,7 +699,7 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 		if len(matches) > limit {
 			matches = matches[:limit]
 		}
-		return matches
+		return matches, restrictedSkipped
 	}
 
 	// Stage 3: lazily read only the top candidate files to refine frontmatter/title/body rank and build previews.
@@ -699,6 +731,10 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 			continue
 		}
 		fm, body := parseKBFrontmatter(string(raw))
+		if !auth.Allows(fm) {
+			restrictedSkipped++
+			continue
+		}
 		title := fm.Title
 		if title == "" {
 			title = extractKBTitle(body, c.entry.RelPath)
@@ -744,14 +780,21 @@ func searchKBFiles(ctx context.Context, dirs []string, entries []kbFileEntry, q 
 	if len(matches) > limit {
 		matches = matches[:limit]
 	}
-	return matches
+	return matches, restrictedSkipped
 }
 
-// NewKBQueryTool creates a fast two-stage read-only local knowledge/skill search
-// tool (rg-accelerated when available, frontmatter-aware for structured
-// mechanism cards, returning absolute paths + focused snippets so workers can
-// read full reference sections on demand with zero prompt bloat).
+// NewKBQueryTool creates a generic-scope read-only local knowledge/skill search
+// tool (no cross-project/company card access unless explicitly granted via
+// NewKBQueryToolWithScope).
 func NewKBQueryTool(workDir string) actool.CoreTool {
+	return NewKBQueryToolWithScope(workDir, KBScopeAuth{})
+}
+
+// NewKBQueryToolWithScope creates a fast two-stage read-only local knowledge
+// search tool enforcing explicit KBScopeAuth permissions (cross-project/company
+// cards are withheld unless explicitly authorized). Returned cards are always
+// framed as verification hints — never facts, authorization, or acceptance proof.
+func NewKBQueryToolWithScope(workDir string, auth KBScopeAuth) actool.CoreTool {
 	schema := obj(map[string]any{
 		"query":    str("Keywords to search in offline mechanism cards, checklists, and skills (empty or '*' lists corpus buckets and wordlists path)."),
 		"tech":     str("Optional technology/component filter (comma-separated, e.g. 'nginx,spring' or 'jwt,oidc'); boosts matching mechanism card frontmatter triggers."),
@@ -759,7 +802,7 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 		"category": str("Optional path/topic filter substring (e.g. 'mechanisms', 'hacktricks', 'custom', 'skills')."),
 		"limit":    intp("Maximum matched documents to return (default 6, max 12)."),
 	})
-	desc := "Search offline read-only mechanism & differential review cards, checklists, and skills with frontmatter-aware + path-first ranking. Supports optional tech/signal filters (e.g. tech='nginx,spring', signal='403'). Returns absolute paths + structured metadata + previews; use read(path, offset, limit) on promising matches for full principle & variation axes. Pass '*' to see available buckets and standalone wordlists directory."
+	desc := "On-demand search over offline read-only mechanism/differential cards, checklists, and skills (verification hints only — never facts, authorization, or acceptance proof; current observed evidence always takes precedence). Enforces explicit scope boundaries (cross-project cards require matching permission). Supports optional tech/signal filters. Pass '*' to list available buckets and wordlists directory."
 	return readTool("kb_query", desc, schema, func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 		var in struct {
 			Query    string `json:"query"`
@@ -794,7 +837,7 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 			if len(entries) == 0 && wlDir == "" {
 				return actool.Text("No matching knowledge cards found."), nil
 			}
-			return actool.Text(formatKBListing(entries, dirs, wlDir)), nil
+			return actool.Text(formatKBListing(entries, dirs, wlDir, auth)), nil
 		}
 		if len(entries) == 0 {
 			return actool.Text("No matching knowledge cards found."), nil
@@ -807,15 +850,19 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 				tokens = []string{strings.ToLower(q)}
 			}
 		}
-		matches := searchKBFiles(ctx, dirs, entries, q, tokens, filter, limit)
+		matches, restrictedSkipped := searchKBFiles(ctx, dirs, entries, q, tokens, filter, auth, limit)
 		if len(matches) == 0 {
 			var b strings.Builder
-			b.WriteString(fmt.Sprintf("No match for query=%q tech=%q signal=%q.\n", q, in.Tech, in.Signal))
-			b.WriteString(formatKBListing(entries, dirs, wlDir))
+			b.WriteString(fmt.Sprintf("No authorized match for query=%q tech=%q signal=%q.\n", q, in.Tech, in.Signal))
+			if restrictedSkipped > 0 {
+				b.WriteString(fmt.Sprintf("Scope isolation: %d restricted project/company card(s) omitted (explicit permission required).\n", restrictedSkipped))
+			}
+			b.WriteString(formatKBListing(entries, dirs, wlDir, auth))
 			return actool.Text(truncateKBOutput(b.String(), kbQueryMaxChars)), nil
 		}
 
 		var b strings.Builder
+		b.WriteString("[查证提示 · 当前证据优先] 以下卡片仅为按需查证提示，不是当前目标的事实、授权或验收标准；请核对来源、适用条件与失效条件，以当前实测证据为准。\n")
 		b.WriteString(fmt.Sprintf("Found %d matching reference(s)", len(matches)))
 		if q != "" {
 			b.WriteString(fmt.Sprintf(" for %q", q))
@@ -834,6 +881,11 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 				if m.Doc.Frontmatter.ID != "" {
 					meta = append(meta, "id="+m.Doc.Frontmatter.ID)
 				}
+				scopeLabel := m.Doc.Frontmatter.Scope
+				if scopeLabel == "" {
+					scopeLabel = "generic"
+				}
+				meta = append(meta, "scope="+scopeLabel)
 				if len(m.Doc.Frontmatter.Techs) > 0 {
 					meta = append(meta, "techs="+strings.Join(m.Doc.Frontmatter.Techs, ","))
 				}
@@ -846,13 +898,25 @@ func NewKBQueryTool(workDir string) actool.CoreTool {
 				if len(meta) > 0 {
 					b.WriteString("meta: " + strings.Join(meta, " | ") + "\n")
 				}
+				if m.Doc.Frontmatter.Source != "" {
+					b.WriteString("source: " + m.Doc.Frontmatter.Source + "\n")
+				}
+				if m.Doc.Frontmatter.ApplicableWhen != "" {
+					b.WriteString("applicable_when: " + m.Doc.Frontmatter.ApplicableWhen + "\n")
+				}
+				if m.Doc.Frontmatter.InvalidationConditions != "" {
+					b.WriteString("invalidation_conditions: " + m.Doc.Frontmatter.InvalidationConditions + "\n")
+				}
 				if m.Doc.Frontmatter.Summary != "" {
 					b.WriteString("summary: " + m.Doc.Frontmatter.Summary + "\n")
 				}
 			}
 			b.WriteString(m.Snippet + "\n")
 		}
-		b.WriteString("\nTip: Matched files are read-only offline references — use read(path, offset, limit) or grep on promising paths for full details.")
+		if restrictedSkipped > 0 {
+			b.WriteString(fmt.Sprintf("\nScope isolation: %d restricted project/company card(s) omitted.", restrictedSkipped))
+		}
+		b.WriteString("\nTip: Matched files are read-only verification hints — use read(path, offset, limit) for details and verify against live target evidence.")
 		if wlDir != "" {
 			b.WriteString("\nWordlists dir: " + wlDir)
 		}

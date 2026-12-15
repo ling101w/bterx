@@ -2,6 +2,10 @@
 id: param-precedence-content-type
 title: 多层参数优先级与 Content-Type 解析一致性核查
 category: parser-differential
+source: curated:architecture-differential-review
+scope: generic
+applicable_when: 请求同时经过前置规则校验/网关与后端控制器，且后端支持多格式参数绑定或重复参数
+invalidation_conditions: 网关与后端共用同一严格 Schema 校验器并拒绝重复键与非预期媒体类型（415/400）
 summary: 当 WAF/网关校验器与后端框架共同解析请求参数时，系统核对同名参数优先级、编码格式切换（Query/Form/JSON/Multipart）和字段覆盖规则的一致性。
 priority: 2
 skills: [api-recon]

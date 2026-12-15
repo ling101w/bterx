@@ -28,7 +28,7 @@ func TestMatchPitfallCardsBuiltinsAndCustomDir(t *testing.T) {
 		t.Fatalf("expected 3 matched cards, got %d: %+v", len(cards), cards)
 	}
 	rendered := RenderPitfallCardsBlock(cards)
-	if !strings.Contains(rendered, "自动推送核验与避坑卡") {
+	if !strings.Contains(rendered, "核验与避坑提示卡") || !strings.Contains(rendered, "当前实测证据优先") || !strings.Contains(rendered, "来源:") || !strings.Contains(rendered, "失效:") {
 		t.Fatalf("unexpected rendered pitfall block: %s", rendered)
 	}
 	// Verify custom card matches when specifically targeted.
@@ -50,11 +50,34 @@ func TestRenderAssetNotesBlock(t *testing.T) {
 		{ID: 77, Origin: "supervisor", Anchors: []int64{10}, Payload: p1},
 	}
 	out := RenderAssetNotesBlock(nodes)
-	if !strings.Contains(out, "同资产实时共享备注") || !strings.Contains(out, "Cloudflare WAF") {
+	if !strings.Contains(out, "同资产查证备注") || !strings.Contains(out, "当前实测证据为准") || !strings.Contains(out, "Cloudflare WAF") {
 		t.Fatalf("unexpected asset notes block: %s", out)
 	}
 	if RenderAssetNotesBlock(nil) != "" {
 		t.Fatal("expected empty block for nil notes")
+	}
+	// Verify auto-injection is OFF by default (on-demand pull only unless explicitly opted in).
+	t.Setenv("ARTEX_AUTO_INJECT_NOTES", "")
+	t.Setenv("ARTEX_AUTO_INJECT_CARDS", "")
+	if autoInjectAssetNotesEnabled() || autoInjectHintCardsEnabled() {
+		t.Fatal("expected both auto-injection toggles OFF by default")
+	}
+	t.Setenv("ARTEX_AUTO_INJECT_NOTES", "1")
+	t.Setenv("ARTEX_AUTO_INJECT_CARDS", "true")
+	if !autoInjectAssetNotesEnabled() || !autoInjectHintCardsEnabled() {
+		t.Fatal("expected explicit opt-in env vars to enable auto-injection")
+	}
+	// Verify WorkerTools exposes on-demand list_asset_notes.
+	tsx := NewToolSet(nil, "work#1")
+	hasListNotes := false
+	for _, tl := range tsx.WorkerTools() {
+		if tl.Name() == "list_asset_notes" {
+			hasListNotes = true
+			break
+		}
+	}
+	if !hasListNotes {
+		t.Fatal("expected on-demand list_asset_notes in WorkerTools")
 	}
 }
 

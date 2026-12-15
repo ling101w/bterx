@@ -99,6 +99,14 @@ func (d *DB) Assets() *AssetStore {
 // Companies returns the company store associated with this asset store.
 func (s *AssetStore) Companies() *CompanyStore { return s.company }
 
+// TaskCompanyIDs returns the company IDs explicitly bound to taskID.
+func (s *AssetStore) TaskCompanyIDs(taskID int64) ([]int64, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return nil, nil
+	}
+	return s.db.TaskCompanyIDs(taskID)
+}
+
 // withCompanyScopeMutation serializes scope resolution and every asset write
 // that consumes its result in one transaction. Nested asset side effects reuse
 // the same transaction through the scoped store.

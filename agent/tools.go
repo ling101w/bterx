@@ -2164,7 +2164,7 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 		obj(map[string]any{
 			"intent_id":       idp("要同步事实或纠偏的意图 id（= work 句柄）"),
 			"message":         str("给 worker 的客观已验证事实或范围/预算约束变化（禁止下达微观解题步骤指令）"),
-			"also_asset_note": map[string]any{"type": "boolean", "description": "可选：若为 true，同时将本条情报落盘为同资产共享备注，后续同资产新 Worker 自动注入"},
+			"also_asset_note": map[string]any{"type": "boolean", "description": "可选：若为 true，同时将本条情报存为本任务资产备注，供后续 Worker 按需通过 list_asset_notes 查阅（不跨任务串读）"},
 			"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：also_asset_note=true 时锚定的资产 id（省略则继承该意图的 asset_ids）"},
 		}, "intent_id", "message"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {

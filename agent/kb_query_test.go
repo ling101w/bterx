@@ -219,9 +219,140 @@ Inspect token validation middleware boundaries across services.
 		t.Fatalf("expected proxy-path-norm matched deterministically, got %+v", pushed)
 	}
 	rendered := RenderMechanismCardsBlock(pushed)
-	for _, want := range []string{"自动匹配的机理与差分核查卡", "proxy-path-norm", "api-recon", "proxy-path-norm.md"} {
+	for _, want := range []string{"查证提示卡", "当前实测证据优先", "proxy-path-norm", "api-recon", "proxy-path-norm.md"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered mechanism block missing %q:\n%s", want, rendered)
 		}
+	}
+}
+
+func TestKBScopeIsolationAndProvenanceMetadata(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "data")
+	kbDir := filepath.Join(root, "knowledge")
+	mechDir := filepath.Join(kbDir, "mechanisms")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mechDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	genericCard := `---
+id: doc-link-audit
+title: Generic Documentation Link Review
+category: config-review
+source: standard:doc-qa-guide
+scope: generic
+applicable_when: Reviewing static markdown portals with relative links
+invalidation_conditions: Single-page generated docs with no external cross-links
+summary: Check relative link targets and redirect chains against current rendered pages.
+triggers:
+  techs: [nginx, docs]
+  signals: [404, redirect]
+---
+# Generic Documentation Link Review
+Always confirm live response before recording a broken link.
+`
+	projectCard := `---
+id: proj-alpha-secret-note
+title: Project Alpha Internal Portal Note
+category: project-note
+source: task:proj-alpha
+scope: project
+project_id: proj-alpha
+applicable_when: Only within authorized project proj-alpha
+invalidation_conditions: Any other project or after portal migration
+summary: Private note for docs.example.internal inside proj-alpha only.
+triggers:
+  techs: [nginx, docs]
+  signals: [404, redirect]
+---
+# Project Alpha Internal Portal Note
+Confidential project-specific details for docs.example.internal.
+`
+	companyCard := `---
+id: corp-99-gateway-note
+title: Company 99 Gateway Note
+category: company-note
+source: company:corp-99
+scope: company
+company_id: corp-99
+applicable_when: Authorized engagements for company corp-99
+invalidation_conditions: Out-of-scope tenants
+summary: Company-scoped gateway header notes for docs.example.internal.
+triggers:
+  techs: [nginx, docs]
+  signals: [404, redirect]
+---
+# Company 99 Gateway Note
+Company-only configuration note.
+`
+	for name, body := range map[string]string{
+		"doc-link-audit.md":       genericCard,
+		"proj-alpha-secret.md":    projectCard,
+		"corp-99-gateway-note.md": companyCard,
+	} {
+		if err := os.WriteFile(filepath.Join(mechDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("ARTEX_KB_DIR", kbDir)
+
+	// 1. Default (generic-only) tool must NOT leak project or company cards even on identical host/tech keywords.
+	defaultTool := NewKBQueryTool(workDir)
+	listRes, err := defaultTool.Call(context.Background(), json.RawMessage(`{"query":"*"}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("default list failed: %v", err)
+	}
+	listOut := listRes.Flatten()
+	if !strings.Contains(listOut, "doc-link-audit.md") || strings.Contains(listOut, "proj-alpha-secret") || strings.Contains(listOut, "corp-99-gateway") {
+		t.Fatalf("default listing leaked restricted cards:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "2 restricted project/company card(s) omitted") {
+		t.Fatalf("expected scope omission notice in listing:\n%s", listOut)
+	}
+
+	searchRes, err := defaultTool.Call(context.Background(), json.RawMessage(`{"query":"docs.example.internal","tech":"nginx,docs","signal":"404"}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("default search failed: %v", err)
+	}
+	searchOut := searchRes.Flatten()
+	for _, want := range []string{
+		"当前证据优先",
+		"doc-link-audit.md",
+		"source: standard:doc-qa-guide",
+		"applicable_when: Reviewing static markdown portals",
+		"invalidation_conditions: Single-page generated docs",
+	} {
+		if !strings.Contains(searchOut, want) {
+			t.Fatalf("search output missing %q:\n%s", want, searchOut)
+		}
+	}
+	if strings.Contains(searchOut, "proj-alpha-secret") || strings.Contains(searchOut, "corp-99-gateway") {
+		t.Fatalf("search leaked restricted cross-project/company cards by matching same host name:\n%s", searchOut)
+	}
+
+	// 2. Explicit project permission unlocks ONLY proj-alpha, still blocks corp-99.
+	scopedTool := NewKBQueryToolWithScope(workDir, KBScopeAuth{AllowedProjectIDs: []string{"proj-alpha"}})
+	scopedRes, err := scopedTool.Call(context.Background(), json.RawMessage(`{"tech":"nginx,docs","signal":"404","limit":6}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("scoped search failed: %v", err)
+	}
+	scopedOut := scopedRes.Flatten()
+	if !strings.Contains(scopedOut, "proj-alpha-secret.md") || strings.Contains(scopedOut, "corp-99-gateway") {
+		t.Fatalf("expected proj-alpha allowed and corp-99 denied:\n%s", scopedOut)
+	}
+
+	// 3. MatchMechanismCardsWithScope enforces the exact same boundary.
+	assets := []*db.Asset{{ID: 1, URL: "https://docs.example.internal", Technologies: []string{"nginx", "docs"}}}
+	noAuth := MatchMechanismCardsWithScope(assets, "check 404 docs.example.internal", []string{kbDir}, KBScopeAuth{}, 5)
+	if len(noAuth) != 1 || noAuth[0].ID != "doc-link-audit" {
+		t.Fatalf("expected only generic card without scope auth, got %+v", noAuth)
+	}
+	withCorp := MatchMechanismCardsWithScope(assets, "check 404 docs.example.internal", []string{kbDir}, KBScopeAuth{AllowedCompanyIDs: []string{"corp-99"}}, 5)
+	if len(withCorp) != 2 {
+		t.Fatalf("expected generic + corp-99 cards (2), got %+v", withCorp)
 	}
 }

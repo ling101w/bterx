@@ -2,6 +2,10 @@
 id: proxy-app-path-normalization
 title: 边缘网关/反代与后端应用路由规范化差异核查
 category: parser-differential
+source: curated:architecture-differential-review
+scope: generic
+applicable_when: 存在边缘反代/API网关且特定路径前缀由前置层返回 403/401，而同服务其他路径由后端正常响应
+invalidation_conditions: 源站直连无前置代理、或所有路径由同一应用层过滤器在严格规范化后统一鉴权
 summary: 当边缘代理/网关与应用框架共同参与路径访问控制时，先比对两层在路径解码、分段归一化和前缀匹配上的解析差异，再确认访问边界是否一致。
 priority: 2
 skills: [api-recon]

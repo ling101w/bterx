@@ -2,6 +2,10 @@
 id: auth-token-trust-boundaries
 title: 令牌校验链与多租户鉴权边界核查
 category: auth-boundary
+source: curated:architecture-differential-review
+scope: generic
+applicable_when: 系统使用无状态令牌（JWT/OAuth/OIDC）或多租户网关透传身份，且接口携带租户/对象标识
+invalidation_conditions: 单体公开只读站点无认证体系、或所有对象查询均由数据库行级策略强绑定当前会话主体
 summary: 核查网关、认证中心与下游微服务在令牌签发方/受众/密钥来源、上下文透传头以及对象归属校验上的信任边界是否一致。
 priority: 2
 skills: [api-recon]

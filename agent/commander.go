@@ -219,7 +219,7 @@ func (t *ToolSet) retractFactTool() actool.CoreTool {
 
 func (t *ToolSet) recordAssetNoteTool() actool.CoreTool {
 	return t.writeExpTool("record_asset_note",
-		"在探索图中登记一条同资产实时共享备注（如已确认的 WAF 规则、HTTP 200 软报错特征、有效鉴权头/测试会话规范、框架真实版本）。后续任何新 Worker 领取锚定到这些 asset_ids 的意图时，程序会自动将其注入系统提示，零检索开销。",
+		"在本任务探索图中登记一条同资产查证备注（如已确认的 WAF 规则、HTTP 200 软报错特征、有效鉴权头/测试会话规范）。仅限本任务内按 asset_id 隔离存储（不按同名对象跨任务串用），供 Worker 按需调用 list_asset_notes 查阅；备注仅为查证提示，不能替代当前实测证据或证明目标。",
 		obj(map[string]any{
 			"asset_ids":            map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"type": "integer"}, "description": "必填：适用的资产 id 列表"},
 			"summary":              str("一句话资产特征或避坑要点"),
@@ -278,6 +278,71 @@ func (t *ToolSet) recordAssetNoteTool() actool.CoreTool {
 			}
 			t.writes.Facts++
 			return jsonResult(map[string]any{"note_id": id, "asset_ids": aids})
+		})
+}
+
+// listAssetNotesTool provides strict on-demand, task-scoped lookup of asset
+// verification notes (never auto-injected into system prompts by default, and
+// never matched across unrelated tasks/projects by hostname or object name).
+func (t *ToolSet) listAssetNotesTool() actool.CoreTool {
+	return t.readExpTool("list_asset_notes",
+		"按需查阅【本任务内】锚定到指定 asset_ids 的查证备注（严格限于当前任务 exploration_id 与本任务可见资产 ID，绝不按同名对象跨项目串读）。返回内容仅为查证提示，不是当前事实、授权或验收标准，一切以当前实测证据为准。",
+		obj(map[string]any{
+			"asset_ids": map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"type": "integer"}, "description": "必填：本任务可见范围内的资产 id 列表"},
+			"limit":     intp("返回条数上限（默认 6，最多 20）"),
+		}, "asset_ids"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				AssetIDs []json.RawMessage `json:"asset_ids"`
+				Limit    int               `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			aids := dedupInt64(pidList(a.AssetIDs))
+			if len(aids) == 0 {
+				return actool.Errorf("asset_ids 不能为空"), nil
+			}
+			if t.as != nil && t.taskID > 0 {
+				visible, err := t.as.GetByIDsInScope(t.taskID, aids)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("资产范围校验失败: %v", err)), nil
+				}
+				if len(visible) != len(aids) {
+					return actool.Errorf("部分 asset_ids 不属于本任务可见范围，拒绝跨任务读取"), nil
+				}
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 6
+			}
+			if limit > 20 {
+				limit = 20
+			}
+			notes, err := t.ts.AssetNotesForAssets(aids, limit)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			items := make([]map[string]any, 0, len(notes))
+			for _, n := range notes {
+				if n == nil {
+					continue
+				}
+				var p map[string]any
+				_ = json.Unmarshal(n.Payload, &p)
+				items = append(items, map[string]any{
+					"id":                   n.ID,
+					"origin":               n.Origin,
+					"asset_ids":            n.Anchors,
+					"summary":              p["summary"],
+					"detail":               p["detail"],
+					"evidence_activity_id": p["evidence_activity_id"],
+				})
+			}
+			return jsonResult(map[string]any{
+				"advisory_only": true,
+				"scope":         "current_task_only",
+				"notice":        "以下仅为本任务内的资产查证提示，不是当前事实、授权或验收标准；请以当前实测证据为准。",
+				"notes":         items,
+			})
 		})
 }
 
