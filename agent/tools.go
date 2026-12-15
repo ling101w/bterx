@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1291,6 +1292,74 @@ type intentItem struct {
 	CheckInMinutes   json.RawMessage    `json:"check_in_minutes"`
 	AssetValueTier   string             `json:"asset_value_tier"`
 	AssetValueReason string             `json:"asset_value_reason"`
+	IdempotencyKey   string             `json:"idempotency_key"`
+}
+
+// intentDedupSignature computes a stable deduplication signature for active
+// intents so duplicate trigger deliveries or retries do not dispatch duplicate
+// work for the same active direction.
+func intentDedupSignature(summary string, assetIDs []int64, idempotencyKey string) string {
+	if k := strings.ToLower(strings.TrimSpace(idempotencyKey)); k != "" {
+		return "key:" + k
+	}
+	normSum := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(summary))), " ")
+	if normSum == "" {
+		return ""
+	}
+	ids := append([]int64(nil), assetIDs...)
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var b strings.Builder
+	b.WriteString("sum:")
+	b.WriteString(normSum)
+	if len(ids) > 0 {
+		b.WriteString("|assets:")
+		for i, id := range ids {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.FormatInt(id, 10))
+		}
+	}
+	return b.String()
+}
+
+func (t *ToolSet) findDuplicateActiveIntent(summary string, anchors []int64, idempotencyKey string) int64 {
+	if t.ts == nil {
+		return 0
+	}
+	wantSig := intentDedupSignature(summary, anchors, idempotencyKey)
+	if wantSig == "" {
+		return 0
+	}
+	existing, err := t.ts.ListByKind(db.KindIntent, 200)
+	if err != nil {
+		return 0
+	}
+	for _, n := range existing {
+		if n == nil {
+			continue
+		}
+		switch n.State {
+		case "open", "running", "paused":
+		default:
+			continue
+		}
+		var p struct {
+			Summary        string            `json:"summary"`
+			AssetIDs       []json.RawMessage `json:"asset_ids"`
+			IdempotencyKey string            `json:"idempotency_key"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		if idempotencyKey != "" && strings.EqualFold(strings.TrimSpace(p.IdempotencyKey), strings.TrimSpace(idempotencyKey)) {
+			return n.ID
+		}
+		if intentDedupSignature(p.Summary, dedupInt64(pidList(p.AssetIDs)), p.IdempotencyKey) == wantSig {
+			return n.ID
+		}
+	}
+	return 0
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1388,9 +1457,15 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
+	if dupID := t.findDuplicateActiveIntent(it.Summary, anchors, it.IdempotencyKey); dupID > 0 {
+		return dupID, nil
+	}
 	payload := map[string]any{"summary": it.Summary}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
+	}
+	if ik := strings.TrimSpace(it.IdempotencyKey); ik != "" {
+		payload["idempotency_key"] = ik
 	}
 	if pinnedID > 0 {
 		payload["pinned_profile_id"] = pinnedID
@@ -1459,6 +1534,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"check_in_minutes":   intp("可选：自定义无进展复查闹钟间隔（5~60 分钟）；到点且期间无新确认事实时唤醒规划者自主拍板，运行时不替你做策略决定"),
 			"asset_value_tier":   map[string]any{"type": "string", "enum": []string{AssetTierS, AssetTierA, AssetTierB, AssetTierC, AssetTierIgnore}, "description": "可选：顺手给 asset_ids 写入语义 SRC 价值评级（S/A/B/C/ignore）"},
 			"asset_value_reason": str("可选：配合 asset_value_tier 的一句话语义依据"),
+			"idempotency_key":    str("可选：幂等派单键；若本任务已有相同键或完全相同的活跃意图（open/running/paused），直接复用已有意图不重复派单"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if taskClockFrom(ctx).Final {

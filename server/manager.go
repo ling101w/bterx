@@ -80,11 +80,15 @@ type Task struct {
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
 
-	// pendingTriggers accumulates the concrete changes (worker done / finding) that
-	// fired planning rounds since the last one consumed them. The debounce coalesces
-	// a burst into one round, so several may pile up before drainTriggers() clears them.
-	trigMu          sync.Mutex
-	pendingTriggers []agent.TriggerEvent
+	// pendingTriggers accumulates the concrete changes (worker done / finding /
+	// probe alert) that fired planning rounds since the last one consumed them.
+	// pendingTriggerKeys + seenTriggers deduplicate repeated deliveries of the
+	// same anomaly or runtime event so duplicate deliveries never double-wake
+	// or double-dispatch.
+	trigMu             sync.Mutex
+	pendingTriggers    []agent.TriggerEvent
+	pendingTriggerKeys map[string]bool
+	seenTriggers       map[string]time.Time
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -2402,26 +2406,85 @@ func (t *Task) Notify() {
 	}
 }
 
+const defaultTriggerDedupTTL = 3 * time.Minute
+
+// enqueueRuntimeTrigger appends a runtime/probe/worker trigger event with:
+//  1. Terminal-state guard: late runtime events arriving after a task is already
+//     done/failed/timeout are silently dropped and never wake the coordinator.
+//  2. Idempotent deduplication: repeated deliveries with the same dedupKey
+//     within ttl (or already pending in the queue) are absorbed without waking
+//     the coordinator again.
+func (t *Task) enqueueRuntimeTrigger(ev agent.TriggerEvent, dedupKey string, ttl time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return false
+	}
+	now := time.Now()
+	t.trigMu.Lock()
+	if t.pendingTriggerKeys == nil {
+		t.pendingTriggerKeys = map[string]bool{}
+	}
+	if t.seenTriggers == nil {
+		t.seenTriggers = map[string]time.Time{}
+	}
+	// Bound seenTriggers map size lazily by dropping expired entries.
+	if len(t.seenTriggers) > 64 {
+		for k, exp := range t.seenTriggers {
+			if now.After(exp) {
+				delete(t.seenTriggers, k)
+			}
+		}
+	}
+	if dedupKey != "" {
+		if t.pendingTriggerKeys[dedupKey] {
+			t.trigMu.Unlock()
+			return false
+		}
+		if exp, ok := t.seenTriggers[dedupKey]; ok && now.Before(exp) {
+			t.trigMu.Unlock()
+			return false
+		}
+		t.pendingTriggerKeys[dedupKey] = true
+		if ttl > 0 {
+			t.seenTriggers[dedupKey] = now.Add(ttl)
+		}
+	}
+	t.pendingTriggers = append(t.pendingTriggers, ev)
+	t.trigMu.Unlock()
+	t.Notify()
+	return true
+}
+
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is
-// what triggered this wake-up. The planner reads the accumulated triggers next
-// round so it can spell out which intent finished (+ its output). Events pile up
-// (debounce) until the round drains them via drainTriggers.
+// what triggered this wake-up. Late notifications after task terminal state and
+// duplicate deliveries for the same intent within the dedup window are ignored.
 func (t *Task) NotifyDone(intentID int64) {
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return
+	}
 	if intentID > 0 {
-		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID})
-		t.trigMu.Unlock()
+		t.enqueueRuntimeTrigger(
+			agent.TriggerEvent{Kind: "done", IntentID: intentID},
+			fmt.Sprintf("done:%d", intentID),
+			defaultTriggerDedupTTL,
+		)
+		return
 	}
 	t.Notify()
 }
 
 // NotifyFinding records that a worker reported a finding on intentID (summary),
-// then wakes the planner — so the round spells out which intent found what.
+// then wakes the planner — deduplicated within the dedup window and ignored
+// after task terminal state.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
-	t.trigMu.Unlock()
-	t.Notify()
+	norm := strings.ToLower(strings.TrimSpace(summary))
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary},
+		fmt.Sprintf("finding:%d:%s", intentID, norm),
+		defaultTriggerDedupTTL,
+	)
 }
 
 // NotifyGoal records that one OR MORE goals were added in a single set_goals call —
@@ -2499,23 +2562,40 @@ func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 
 // NotifyProbeAlert wakes the task's Planner (Commander) immediately when the
 // zero-cost runtime probe flags an anomaly (consecutive errors, repeated tool
-// loop, or stall) on a running worker intent.
+// loop, or stall) on a running worker intent. Duplicate deliveries for the same
+// (intentID, alert set) within probeAlertWakeCooldown are absorbed idempotently.
 func (t *Task) NotifyProbeAlert(intentID int64, alerts []string, detail string) {
 	if intentID <= 0 || len(alerts) == 0 {
 		return
 	}
-	msg := strings.Join(alerts, ", ")
+	normAlerts := make([]string, 0, len(alerts))
+	seen := map[string]bool{}
+	for _, a := range alerts {
+		k := strings.ToLower(strings.TrimSpace(a))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		normAlerts = append(normAlerts, k)
+	}
+	if len(normAlerts) == 0 {
+		return
+	}
+	sort.Strings(normAlerts)
+	msg := strings.Join(normAlerts, ", ")
 	if d := strings.TrimSpace(detail); d != "" {
 		msg += "（" + d + "）"
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:     "probe_alert",
-		IntentID: intentID,
-		Detail:   msg,
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	dedupKey := fmt.Sprintf("probe_alert:%d:%s", intentID, strings.Join(normAlerts, ","))
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:     "probe_alert",
+			IntentID: intentID,
+			Detail:   msg,
+		},
+		dedupKey,
+		probeAlertWakeCooldown,
+	)
 }
 
 // NotifyFactFanout reports spare capacity after subtracting queued work.
@@ -2524,14 +2604,15 @@ func (t *Task) NotifyFactFanout(intentID int64, idleSlots int) {
 	if intentID <= 0 || idleSlots <= 0 {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:     "fact_fanout",
-		IntentID: intentID,
-		Detail:   fmt.Sprintf("扣除运行中和排队中的工作后，预计还剩 %d 个 Worker 槽位", idleSlots),
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:     "fact_fanout",
+			IntentID: intentID,
+			Detail:   fmt.Sprintf("扣除运行中和排队中的工作后，预计还剩 %d 个 Worker 槽位", idleSlots),
+		},
+		fmt.Sprintf("fact_fanout:%d", intentID),
+		30*time.Second,
+	)
 }
 
 // NotifyPreDeadline wakes the Planner once shortly before a timeout task's
@@ -2541,13 +2622,14 @@ func (t *Task) NotifyPreDeadline(remainingSeconds int) {
 	if remainingSeconds <= 0 {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:   "pre_deadline",
-		Detail: fmt.Sprintf("距离任务截止仅剩约 %d 秒", remainingSeconds),
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "pre_deadline",
+			Detail: fmt.Sprintf("距离任务截止仅剩约 %d 秒", remainingSeconds),
+		},
+		"pre_deadline",
+		2*time.Minute,
+	)
 }
 
 // NotifyEscalation wakes the Planner once per escalation ladder stage when a
@@ -2561,14 +2643,15 @@ func (t *Task) NotifyEscalation(intentID int64, stage, detail string) {
 	if d := strings.TrimSpace(detail); d != "" {
 		msg += "（" + d + "）"
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:     "escalation_ladder",
-		IntentID: intentID,
-		Detail:   msg,
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:     "escalation_ladder",
+			IntentID: intentID,
+			Detail:   msg,
+		},
+		fmt.Sprintf("escalation:%d:%s", intentID, strings.ToLower(strings.TrimSpace(stage))),
+		5*time.Minute,
+	)
 }
 
 // NotifyProgressCheckIn rings the zero-policy progress check-in alarm for a
@@ -2576,17 +2659,19 @@ func (t *Task) NotifyEscalation(intentID int64, stage, detail string) {
 // Planner inspects live telemetry/workpad and decides whether to continue,
 // steer, pivot, adjust model tier, or park.
 func (t *Task) NotifyProgressCheckIn(intentID int64, detail string) {
-	if intentID <= 0 || strings.TrimSpace(detail) == "" {
+	detail = strings.TrimSpace(detail)
+	if intentID <= 0 || detail == "" {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:     "progress_checkin",
-		IntentID: intentID,
-		Detail:   strings.TrimSpace(detail),
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:     "progress_checkin",
+			IntentID: intentID,
+			Detail:   detail,
+		},
+		fmt.Sprintf("progress_checkin:%d:%s", intentID, strings.ToLower(detail)),
+		2*time.Minute,
+	)
 }
 
 // NotifyWAFCooldown informs Planner that a target host tripped repeated
@@ -2600,14 +2685,19 @@ func (t *Task) NotifyWAFCooldown(intentID int64, host string, cooldown time.Dura
 	if d := strings.TrimSpace(detail); d != "" {
 		msg += "（" + d + "）"
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:     "waf_cooldown",
-		IntentID: intentID,
-		Detail:   msg,
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	ttl := cooldown
+	if ttl <= 0 {
+		ttl = defaultTriggerDedupTTL
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:     "waf_cooldown",
+			IntentID: intentID,
+			Detail:   msg,
+		},
+		fmt.Sprintf("waf_cooldown:%s", strings.ToLower(host)),
+		ttl,
+	)
 }
 
 // NotifyRevisitTriggered wakes Planner when a newly confirmed fact satisfies
@@ -2617,13 +2707,14 @@ func (t *Task) NotifyRevisitTriggered(detail string) {
 	if detail == "" {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
-		Kind:   "revisit_triggered",
-		Detail: detail,
-	})
-	t.trigMu.Unlock()
-	t.Notify()
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "revisit_triggered",
+			Detail: detail,
+		},
+		fmt.Sprintf("revisit:%s", strings.ToLower(detail)),
+		2*time.Minute,
+	)
 }
 
 // drainTriggers returns and clears the trigger events accumulated since the last round.
@@ -2632,5 +2723,6 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	defer t.trigMu.Unlock()
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
+	t.pendingTriggerKeys = nil
 	return ev
 }

@@ -290,3 +290,20 @@ func TestPlannerCommanderPolicyAllowlist(t *testing.T) {
 		t.Fatalf("prove_goal authority = %q, want %q", got, AuthorityGoalVerification)
 	}
 }
+
+func TestIntentDedupSignatureNormalization(t *testing.T) {
+	s1 := intentDedupSignature("  校对 README  章节链接 ", []int64{30, 10}, "")
+	s2 := intentDedupSignature("校对 readme 章节链接", []int64{10, 30}, "")
+	if s1 == "" || s1 != s2 {
+		t.Fatalf("expected identical dedup signatures for equivalent active intents: %q vs %q", s1, s2)
+	}
+	s3 := intentDedupSignature("完全不同的摘要", []int64{99}, "DOC-EVENT-42")
+	s4 := intentDedupSignature("另一个措辞", []int64{1}, "doc-event-42")
+	if s3 != s4 {
+		t.Fatalf("expected identical dedup signatures for matching idempotency_key: %q vs %q", s3, s4)
+	}
+	s5 := intentDedupSignature("校对 README 章节链接", []int64{10, 31}, "")
+	if s1 == s5 {
+		t.Fatalf("different asset targets must not collide: %q == %q", s1, s5)
+	}
+}

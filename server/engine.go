@@ -167,9 +167,12 @@ type Engine struct {
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
-	watchdogInterval time.Duration
-	sameFamilyRotate func(pinnedID int64) (int64, string)
-	deadlineExtender func(taskID string, addSeconds int) (int64, int, int, error)
+	watchdogInterval     time.Duration
+	plannerRetryBackoffs []time.Duration // nil = default plannerErrorRetryBackoffs
+	onCoordinatorPaused  func(taskID string, consecutiveErrs int, reason string)
+	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
+	sameFamilyRotate     func(pinnedID int64) (int64, string)
+	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 }
 
 type hostCooldownEntry struct {
@@ -1073,9 +1076,98 @@ func plannerHeartbeatInterval(t *Task) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+func (e *Engine) plannerBackoff(consecutiveErrs int, normalInterval time.Duration) (time.Duration, bool, int) {
+	backoffs := e.plannerRetryBackoffs
+	if backoffs == nil {
+		backoffs = plannerErrorRetryBackoffs
+	}
+	if consecutiveErrs <= 0 || consecutiveErrs > len(backoffs) {
+		return 0, false, len(backoffs)
+	}
+	d := backoffs[consecutiveErrs-1]
+	if normalInterval > 0 && d > normalInterval {
+		d = normalInterval
+	}
+	return d, true, len(backoffs)
+}
+
+// pauseTaskForCoordinatorFailure explicitly pauses a task once the coordinator
+// (Planner) exhausts consecutive retry backoffs instead of silently stalling on
+// a 10-minute heartbeat loop. Terminal tasks are never modified.
+func (e *Engine) pauseTaskForCoordinatorFailure(t *Task, consecutiveErrs int, lastErr error) {
+	if t == nil || e.IsDeleting(t.ID) {
+		return
+	}
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return
+	}
+	if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		return
+	}
+	errText := "未知错误"
+	if lastErr != nil && strings.TrimSpace(lastErr.Error()) != "" {
+		errText = preview(lastErr.Error(), 240)
+	}
+	summary := fmt.Sprintf("协调者连续失败 %d 次（已耗尽自动退避重试），任务已明确暂停而非无声卡住；最后错误：%s", consecutiveErrs, errText)
+
+	if e.m != nil && e.m.pg != nil {
+		if err := e.m.ApplyTaskPauseOriginReason(t.ID, "paused_by_coordinator_failure", false); err != nil {
+			// Task may have concurrently reached a terminal state or already paused;
+			// re-check terminal before touching runtime state.
+			if isTerminalStatus(e.m.TaskStatus(t.ID)) || isTerminalStatus(t.lifecycleSnapshot().Status) {
+				return
+			}
+			log.Printf("[planner] task %s 协调者连续失败持久化暂停失败（仍安装引擎暂停栅栏）: %v", t.ID, err)
+			t.updateLifecycle(func(state *taskLifecycleState) {
+				if !isTerminalStatus(state.Status) {
+					state.Paused = true
+					state.PauseReason = "paused_by_coordinator_failure"
+				}
+			})
+		}
+	} else {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			if !isTerminalStatus(state.Status) {
+				state.Paused = true
+				state.PauseReason = "paused_by_coordinator_failure"
+			}
+		})
+	}
+	e.Pause(t.ID, agent.AbortPausedByCoordinatorFailure)
+	log.Printf("[planner] task %s %s", t.ID, summary)
+	if t.Store != nil {
+		e.emitActivity(t, db.Activity{
+			Worker:  "system",
+			Kind:    "text",
+			IsError: true,
+			Summary: summary,
+			Detail:  summary,
+		})
+	} else if e.bc != nil {
+		e.bc.Publish(t.ID, db.Activity{
+			Worker:    "system",
+			Kind:      "text",
+			IsError:   true,
+			Summary:   summary,
+			Detail:    summary,
+			CreatedAt: time.Now(),
+		})
+	}
+	if e.onCoordinatorPaused != nil {
+		e.onCoordinatorPaused(t.ID, consecutiveErrs, summary)
+	}
+}
+
 // Cancel only after this writer commits done. A post-commit refresh can
 // return both won=true and an error. The committed state still wins.
 func (e *Engine) completePlannerTask(id, reason string) {
+	if e.m == nil {
+		return
+	}
+	if isTerminalStatus(e.m.TaskStatus(id)) {
+		log.Printf("[planner] task %s 已处于终态(%s)，忽略迟到的完成判定", id, e.m.TaskStatus(id))
+		return
+	}
 	won, err := e.m.SetTaskStatusGuarded(id, "done")
 	switch {
 	case won:
@@ -1110,9 +1202,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
-	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)。返回值表示本轮是否发生瞬时规划异常
-	// (用于零策略 Watchdog 短退避自愈，避免一次 API 抖动让整个任务干等 10 分钟心跳)。
-	runRound := func(src string) (planFailed bool) {
+	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)。返回本轮是否发生规划异常及其错误，
+	// 供外层执行有限退避重试；连续失败耗尽后明确暂停任务，避免无声卡住。
+	runRound := func(src string) (planFailed bool, planErr error) {
 		// debounce: coalesce a burst of changes into one planning round
 		timer := time.NewTimer(e.debounce)
 	drain:
@@ -1124,81 +1216,103 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 		}
 		planner, _ := e.snapshotFor(t)
-		if planner == nil {
-			return false // idle until LLM configured
+		if planner == nil && e.planRunner == nil {
+			return false, nil // idle until LLM configured
 		}
 		if e.IsPaused(t.ID) {
-			return false // user-paused: don't plan
+			return false, nil // user-paused: don't plan
 		}
 		if e.IsDeleting(t.ID) {
-			return false
+			return false, nil
 		}
 		// terminal task (goals all met → done, or failed): the run is over. A
 		// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
 		// re-plan (it would burn an LLM round and re-confirm a settled result).
 		if isTerminalStatus(t.lifecycleSnapshot().Status) {
-			return false
+			return false, nil
 		}
 		// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
 		// 触发常规规划轮;终局那一轮由协调器(settleTask)直接驱动,不走这里。
 		if e.isSettling(t.ID) {
-			return false
+			return false, nil
 		}
-		e.reconcileZombieIntentsThrottled(t)
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
-		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
-		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
-			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
-			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
-				// pause/delete/超时收尾的状态转换。
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
-				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "没有待处理目标或活动意图，任务结束"})
+		if t.Store != nil {
+			e.reconcileZombieIntentsThrottled(t)
+			// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
+			// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
+			// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
+			// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
+			if open, err := t.Store.HasOpenGoal(); err == nil && !open {
+				t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
+				if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+					// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
+					// pause/delete/超时收尾的状态转换。
+					if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+						log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
+					} else if won {
+						e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+							Summary: "没有待处理目标或活动意图，任务结束"})
+					}
 				}
+				return false, nil // goalless 分支永不进入 planner.Plan
 			}
-			return false // goalless 分支永不进入 planner.Plan
 		}
 		// Go-layer Quiet Gate: drain accumulated triggers after lifecycle guards;
 		// if active work is running cleanly and no hard state-transition event or
 		// alarm fired, skip this wake-up completely (0 LLM calls, 0 activity noise).
 		triggers := t.drainTriggers()
-		if hasActive, err := t.Store.HasActiveIntent(); err == nil && shouldSkipPlannerRound(src, triggers, hasActive) {
-			log.Printf("[planner] task %s quiet gate: active work healthy, skipping %s round", t.ID, src)
-			return false
+		if t.Store != nil {
+			if hasActive, err := t.Store.HasActiveIntent(); err == nil && shouldSkipPlannerRound(src, triggers, hasActive) {
+				log.Printf("[planner] task %s quiet gate: active work healthy, skipping %s round", t.ID, src)
+				return false, nil
+			}
 		}
 		if !e.beginTaskOperation(t.ID) {
-			return false
+			return false, nil
 		}
 		defer e.decInflight(t.ID)
-		if err := e.m.StartTaskRunSegment(t.ID); err != nil {
-			log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+		if e.m != nil && e.m.pg != nil {
+			if err := e.m.StartTaskRunSegment(t.ID); err != nil {
+				log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+			}
+			e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 		}
-		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 		e.touch(t.ID)
 		emit := func(r db.Activity) {
 			if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 				e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
 			}
-			e.emitActivity(t, r)
+			if t.Store != nil {
+				e.emitActivity(t, r)
+			}
 		}
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
-		if ectx.Err() != nil || e.IsDeleting(t.ID) {
-			return false
+		if ectx.Err() != nil || e.IsDeleting(t.ID) || isTerminalStatus(t.lifecycleSnapshot().Status) {
+			return false, nil
 		}
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
-		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
+		if t.Store != nil {
+			e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
+				Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
+		}
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		var met bool
+		var reason string
+		var err error
+		if e.planRunner != nil {
+			met, reason, err = e.planRunner(ectx, t, planner, triggers, emit)
+		} else {
+			met, reason, err = planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		}
 		e.EndLLMCall(t.ID)
+		// Late completion guard: never mutate an already terminal task.
+		if isTerminalStatus(t.lifecycleSnapshot().Status) {
+			e.touch(t.ID)
+			return false, nil
+		}
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
@@ -1206,38 +1320,45 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				e.proxyFailure(t.ID, err)
 			}
 			planFailed = !e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status)
+			planErr = err
 		case met && err == nil && ectx.Err() == nil:
 			e.completePlannerTask(t.ID, reason)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
 		e.touch(t.ID)
-		return planFailed
+		return planFailed, planErr
 	}
 
 	consecutivePlanErrs := 0
 	for {
 		var failed bool
+		var planErr error
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
-			failed = runRound("edge") // worker 结束 / finding / kill / resume / seed 首轮
+			failed, planErr = runRound("edge") // worker 结束 / finding / kill / resume / seed 首轮
 		case <-heartbeat.C:
 			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
 			src := "heartbeat"
 			if consecutivePlanErrs > 0 {
 				src = "watchdog_retry"
 			}
-			failed = runRound(src)
+			failed, planErr = runRound(src)
 		}
 		nextWait := interval
 		if failed {
 			consecutivePlanErrs++
-			if backoff, ok := watchdogPlannerBackoff(consecutivePlanErrs, interval); ok {
+			if backoff, ok, total := e.plannerBackoff(consecutivePlanErrs, interval); ok {
 				nextWait = backoff
 				log.Printf("[watchdog] task %s planner 瞬时出错，%v 后自动重试 (%d/%d)",
-					t.ID, nextWait, consecutivePlanErrs, len(plannerErrorRetryBackoffs))
+					t.ID, nextWait, consecutivePlanErrs, total)
+			} else {
+				// Retries exhausted: explicitly pause the task with a clear reason
+				// instead of silently stalling on a long heartbeat loop.
+				e.pauseTaskForCoordinatorFailure(t, consecutivePlanErrs, planErr)
+				consecutivePlanErrs = 0
 			}
 		} else {
 			consecutivePlanErrs = 0
@@ -1538,13 +1659,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.touch(t.ID)
 		return true
 	}
-	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
-	// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
-	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+	// 任务已进入终态（done/failed/timeout，无论本次是否先收到 cancel 信号）：
+	// 迟到结果绝不改变任务终态、不续租、不再唤醒规划者；把迟到意图归为 stopped 即可。
+	if isTerminalStatus(t.lifecycleSnapshot().Status) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
+		e.watchdogRestarts.Delete(intent.ID)
+		e.leaseRenewals.Delete(intent.ID)
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
 		}
-		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
+		log.Printf("[worker %s] task %s 意图 #%d 迟到结果忽略（任务已终态），意图标记 stopped", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
 	}
@@ -1759,7 +1882,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_on_reload", "paused_race_guard",
+	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_by_coordinator_failure", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
 		return true
 	default:
