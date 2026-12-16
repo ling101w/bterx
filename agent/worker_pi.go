@@ -1607,7 +1607,7 @@ func (w *Worker) executeWithPi(
 						Tool:      ev.ToolName,
 						ToolUseID: ev.ToolCallID,
 						IsError:   ev.IsError,
-						Summary:   firstLine(resText, 240),
+						Summary:   smartToolSummary(resText, ev.IsError, 240),
 						Detail:    resText,
 					})
 				case "message_end":

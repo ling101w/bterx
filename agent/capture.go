@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -109,7 +110,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+				IsError: ev.ToolResult.IsError, Summary: smartToolSummary(out, ev.ToolResult.IsError, 200), Detail: out})
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -195,6 +196,178 @@ func firstLine(s string, max int) string {
 		s = string([]rune(s)[:max]) + "…"
 	}
 	return s
+}
+
+func truncateSummaryRunes(s string, max int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max <= 1 {
+		return string(r[:max])
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func isNoisyBannerOrWarningLine(line string) bool {
+	if line == "" {
+		return true
+	}
+	// Pure ASCII decorative separators (===, ---, ***, ###, ___).
+	trimmed := strings.Trim(line, "=-*_#~+|/\\ \t")
+	if trimmed == "" {
+		return true
+	}
+	low := strings.ToLower(line)
+	for _, noise := range []string{
+		"insecurerequestwarning",
+		"notopensslwarning",
+		"deprecationwarning",
+		"urllib3/connectionpool.py",
+		"urllib3/__init__.py",
+		"warnings.warn(",
+		"unverified https request is being made",
+		"adding certificate verification is strongly advised",
+	} {
+		if strings.Contains(low, noise) {
+			return true
+		}
+	}
+	return false
+}
+
+func isErrorSignalLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, kw := range []string{
+		"error", "exception", "traceback", "panic:", "fatal", "failed",
+		"denied", "forbidden", "unauthorized", "connection refused", "timed out",
+		"timeout", "not found", "invalid", "exit status", "errno",
+		"401 ", "403 ", "404 ", "500 ", "502 ", "503 ",
+		"报错", "错误", "失败", "拒绝", "超时",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHighSignalOutputLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, kw := range []string{
+		"http/1.", "http/2", "[+]", "[!]", "vuln", "flag{",
+		"bearer ", "jwt", "token", "cookie", "set-cookie", "session",
+		"secret", "password", "passwd", "api_key", "apikey",
+		"uid=", "root:", "admin", "bypass", "200 ok", " 200 ", " 302 ", " 401 ", " 403 ", " 500 ",
+		"error", "exception", "traceback", "failed", "found",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// smartToolSummary builds a single-line, high-signal summary for activity.summary
+// (used by both WebUI streams and Planner/Reporter get_worker_trace index).
+// Unlike naive firstLine(), it skips noisy banners/urllib3 warnings, prioritizes
+// actual exception/error lines when isError is true, and surfaces high-signal
+// middle/tail lines (HTTP status, tokens, findings, errors) alongside line count.
+func smartToolSummary(out string, isError bool, max int) string {
+	if max <= 0 {
+		max = 200
+	}
+	normalized := strings.ReplaceAll(out, "\r\n", "\n")
+	rawLines := strings.Split(normalized, "\n")
+	var nonEmpty []string
+	var clean []string
+	for _, l := range rawLines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		nonEmpty = append(nonEmpty, t)
+		if !isNoisyBannerOrWarningLine(t) {
+			clean = append(clean, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return ""
+	}
+	if len(clean) == 0 {
+		clean = nonEmpty
+	}
+	if len(nonEmpty) == 1 {
+		return truncateSummaryRunes(clean[0], max)
+	}
+	prefix := ""
+	if len(nonEmpty) >= 3 {
+		prefix = fmt.Sprintf("[%d行] ", len(nonEmpty))
+	}
+	avail := max - utf8.RuneCountInString(prefix)
+	if avail < 24 {
+		return truncateSummaryRunes(clean[0], max)
+	}
+
+	if isError {
+		// Scan bottom-up for the concrete exception / error message (e.g. final
+		// line of a Python traceback) rather than printing "Traceback (most recent call last):".
+		errIdx := -1
+		for i := len(clean) - 1; i >= 0; i-- {
+			if isErrorSignalLine(clean[i]) {
+				errIdx = i
+				break
+			}
+		}
+		last := clean[len(clean)-1]
+		if errIdx >= 0 {
+			picked := clean[errIdx]
+			if errIdx != len(clean)-1 && last != picked && avail > 80 {
+				half := (avail - 3) / 2
+				return prefix + truncateSummaryRunes(picked, half) + " | " + truncateSummaryRunes(last, avail-half-3)
+			}
+			return prefix + truncateSummaryRunes(picked, avail)
+		}
+		return prefix + truncateSummaryRunes(last, avail)
+	}
+
+	head := clean[0]
+	if len(clean) == 1 {
+		return prefix + truncateSummaryRunes(head, avail)
+	}
+	// Search remaining clean lines for a high-signal line (HTTP status, auth, finding, error).
+	sig := ""
+	for i := 1; i < len(clean); i++ {
+		if isHighSignalOutputLine(clean[i]) && clean[i] != head {
+			sig = clean[i]
+			break
+		}
+	}
+	tail := clean[len(clean)-1]
+	if sig != "" && avail > 60 {
+		headCap := avail / 3
+		if headCap < 24 {
+			headCap = 24
+		}
+		sep := " | 关键: "
+		sigCap := avail - headCap - utf8.RuneCountInString(sep)
+		if sigCap >= 24 {
+			return prefix + truncateSummaryRunes(head, headCap) + sep + truncateSummaryRunes(sig, sigCap)
+		}
+	}
+	if tail != head && avail > 60 {
+		headCap := avail / 2
+		sep := " | 尾: "
+		tailCap := avail - headCap - utf8.RuneCountInString(sep)
+		if tailCap >= 20 {
+			return prefix + truncateSummaryRunes(head, headCap) + sep + truncateSummaryRunes(tail, tailCap)
+		}
+	}
+	return prefix + truncateSummaryRunes(head, avail)
 }
 
 // Preserve the recorded session's visible messages, excluding thinking blocks.

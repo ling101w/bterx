@@ -2438,7 +2438,7 @@ func traceSteps(acts []db.Activity) []map[string]any {
 	for i := range acts {
 		step := map[string]any{
 			"step_id": acts[i].ID, "kind": acts[i].Kind, "tool": acts[i].Tool,
-			"is_error": acts[i].IsError, "summary": firstLine(acts[i].Summary, 100),
+			"is_error": acts[i].IsError, "summary": firstLine(acts[i].Summary, 160),
 		}
 		if acts[i].Inherited {
 			inheritedMap(step, acts[i].SourceTaskID)
@@ -2454,7 +2454,7 @@ func traceSteps(acts []db.Activity) []map[string]any {
 func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
 		"查看某条意图(work)的执行过程与输出。三种用法：\n"+
-			"① 只传 intent_id → 返回该 work 每一步的摘要流（summary≤100字，含 step_id；只是动作轮廓，不含完整输出）；\n"+
+			"① 只传 intent_id → 返回该 work 每一步的摘要流（summary≤160字，含 step_id；只是动作轮廓，不含完整输出）；\n"+
 			"② intent_id + q → 只返回命中关键字的步骤摘要（在摘要和完整输出里都搜；仍只给 summary，要看内容用③）；\n"+
 			"③ intent_id + step_ids → 返回这些步骤的完整内容(detail)；一次最多取 5 个，超出只返回前 5 个并在 notice/omitted_step_ids 里告知未取的。\n"+
 			"典型流程：先①/②定位可疑步骤的 step_id，再用③取其完整输出。不含思考(thinking)步骤。支持直接关联任务的历史 trace；其结果带 source_task_id/inherited=true 且只读。",
@@ -2592,7 +2592,7 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 				hit := map[string]any{
 					"intent_id": intent, "step_id": acts[i].ID, "worker": acts[i].Worker,
 					"kind": acts[i].Kind, "tool": acts[i].Tool, "is_error": acts[i].IsError,
-					"summary": firstLine(acts[i].Summary, 100),
+					"summary": firstLine(acts[i].Summary, 160),
 				}
 				if acts[i].Inherited {
 					inheritedMap(hit, acts[i].SourceTaskID)
