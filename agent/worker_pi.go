@@ -1387,6 +1387,7 @@ func (w *Worker) executeWithPi(
 				Result       json.RawMessage `json:"result"`
 				IsError      bool            `json:"isError"`
 				ErrorMessage string          `json:"errorMessage"`
+				FinalError   string          `json:"finalError"`
 				Message      *struct {
 					Role         string          `json:"role"`
 					Content      json.RawMessage `json:"content"`
@@ -1459,6 +1460,11 @@ func (w *Worker) executeWithPi(
 							if ev.Message.ErrorMessage != "" {
 								lastErrMsg = ev.Message.ErrorMessage
 							}
+						} else {
+							// A subsequent successful assistant turn (e.g. after pi's
+							// set_auto_retry recovers from a transient 429/4055 rate
+							// limit) clears any earlier error so the run completes cleanly.
+							lastErrMsg = ""
 						}
 						var inT, outT, crT, cwT int
 						if ev.Message.Usage != nil {
@@ -1475,6 +1481,12 @@ func (w *Worker) executeWithPi(
 							w.usageRecorder(taskID, explorationID(ts), "worker", cfg.Model, profileName, latMs, inT, outT, crT, cwT, status)
 						}
 						turnStartAt = time.Now()
+					}
+				case "auto_retry_end":
+					if ev.Success {
+						lastErrMsg = ""
+					} else if ev.FinalError != "" {
+						lastErrMsg = ev.FinalError
 					}
 				case "extension_error":
 					log.Printf("[pi-worker %s] extension_error: %s", name, ev.Error)

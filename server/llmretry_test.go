@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -93,5 +94,45 @@ func TestRetryRuleClamp(t *testing.T) {
 	}
 	if got.StreamAttempts != 20 || got.StreamInterval != time.Hour {
 		t.Fatalf("stream=%d/%v, want the 20-attempt / 1h caps", got.StreamAttempts, got.StreamInterval)
+	}
+}
+
+func TestWorkerRateLimitErrorDetectionAndBackoff(t *testing.T) {
+	if !isLLMRateLimitError(errors.New(`429: {"code":4055,"error":"Code 4055: Too many requests were sent in a short period."}`)) {
+		t.Fatal("expected 429 Code 4055 to be classified as LLM rate limit")
+	}
+	if !isLLMRateLimitError(errors.New("openai: status 429: rate_limit exceeded")) {
+		t.Fatal("expected status 429 rate_limit to be classified as LLM rate limit")
+	}
+	if isLLMRateLimitError(errors.New("429: insufficient_quota: exceeded your current quota, please check billing")) {
+		t.Fatal("real quota exhaustion must NOT be misclassified as transient rate limit")
+	}
+	if isLLMRateLimitError(errors.New("connection reset by peer")) {
+		t.Fatal("generic network error should not be classified as rate limit")
+	}
+
+	// Explicit disable (0 retries) is preserved even for rate limits.
+	if got := workerModelRetryAttempts(0, true); got != 0 {
+		t.Fatalf("attempts(0, true)=%d, want 0", got)
+	}
+	if got := workerModelRetryAttempts(2, false); got != 2 {
+		t.Fatalf("attempts(2, false)=%d, want 2", got)
+	}
+	if got := workerModelRetryAttempts(2, true); got != rateLimitModelErrorRetries {
+		t.Fatalf("attempts(2, true)=%d, want %d", got, rateLimitModelErrorRetries)
+	}
+
+	// Non-rate-limit keeps flat backoff; rate-limit uses exponential backoff + jitter capped at 45s.
+	if d := workerModelRetryDelay(3*time.Second, 2, false, time.Second); d != 3*time.Second {
+		t.Fatalf("non-rl delay=%v, want 3s", d)
+	}
+	wantRL := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 45 * time.Second}
+	for i, want := range wantRL {
+		if got := workerModelRetryDelay(3*time.Second, i+1, true, 0); got != want {
+			t.Fatalf("rl delay(attempt=%d)=%v, want %v", i+1, got, want)
+		}
+	}
+	if got := workerModelRetryDelay(3*time.Second, 1, true, 1500*time.Millisecond); got != 6500*time.Millisecond {
+		t.Fatalf("rl delay with jitter=%v, want 6.5s", got)
 	}
 }

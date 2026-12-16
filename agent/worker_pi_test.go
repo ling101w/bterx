@@ -617,3 +617,116 @@ func TestPiWorkerEnabledDefaultTrueAndNormaFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestPiWorkerTransientRateLimitRecoveryClearsLastErrMsg(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(workDir, "runs", "t1", "i9")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate pi hitting a transient 429 Code 4055 on turn 1, then recovering via
+	// auto_retry_end + a clean assistant turn before agent_end.
+	fakePi := filepath.Join(tmp, "fake-pi-recover")
+	script := `#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id", "")
+    print(json.dumps({"id": cid, "type": "response", "command": ctype, "success": True}), flush=True)
+    if ctype == "prompt":
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        print(json.dumps({"type": "turn_start"}), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429: {\"code\":4055,\"message\":\"Too many requests\"}",
+                "content": []
+            }
+        }), flush=True)
+        print(json.dumps({"type": "auto_retry_start", "attempt": 1}), flush=True)
+        print(json.dumps({"type": "auto_retry_end", "success": True}), flush=True)
+        print(json.dumps({"type": "turn_start"}), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Recovered cleanly after 4055"}],
+                "usage": {"input": 500, "output": 80, "cacheRead": 0, "cacheWrite": 0}
+            }
+        }), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	w := NewWorker(nil, "deepseek-v4.1-flash", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "http://127.0.0.1:8789/v1",
+			APIKey:  "sk-ephemeral",
+			Model:   "deepseek-v4.1-flash",
+		}, "DeepSeek-V4.1-Flash", true
+	})
+
+	var statuses []string
+	w.SetUsageRecorder(func(_, _ int64, _, _, _ string, _, _, _, _, _ int, status string) {
+		statuses = append(statuses, status)
+	})
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 9, Payload: json.RawMessage(`{"summary":"recover after 4055"}`)}
+	reason, _, err := w.executeWithPi(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		nil, nil, func(db.Activity) {},
+		runDir, "exp1-worker-i9", "", "", "", "", "sys", "go", 15*time.Second, settleWrapUpPrompt,
+	)
+	if err != nil {
+		t.Fatalf("expected clean completion after auto_retry recovery, got err=%v (reason=%q)", err, reason)
+	}
+	if reason != harness.ReasonCompleted {
+		t.Fatalf("expected ReasonCompleted, got %q", reason)
+	}
+	if len(statuses) != 2 || statuses[0] != "error" || statuses[1] != "ok" {
+		t.Fatalf("expected usage statuses [error ok], got %v", statuses)
+	}
+
+	// Verify unrecovered auto_retry_end failure still propagates as ReasonModelError.
+	fakePiFail := filepath.Join(tmp, "fake-pi-fail")
+	failScript := `#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id", "")
+    print(json.dumps({"id": cid, "type": "response", "command": ctype, "success": True}), flush=True)
+    if ctype == "prompt":
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        print(json.dumps({"type": "auto_retry_end", "success": False, "finalError": "429: {\"code\":4055,\"message\":\"Too many requests\"}"}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePiFail, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePiFail)
+	reason2, _, err2 := w.executeWithPi(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		nil, nil, func(db.Activity) {},
+		runDir, "exp1-worker-i9-fail", "", "", "", "", "sys", "go", 15*time.Second, settleWrapUpPrompt,
+	)
+	if reason2 != harness.ReasonModelError || err2 == nil || !strings.Contains(err2.Error(), "4055") {
+		t.Fatalf("expected ReasonModelError with 4055, got reason=%q err=%v", reason2, err2)
+	}
+}

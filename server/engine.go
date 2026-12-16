@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -71,8 +72,14 @@ func preview(s string, n int) string {
 // blocked 会白丢一条意图，所以这里对该终态额外重跑几次，每次之间退避一下，给
 // provider 恢复的时间；重试期间若被暂停/终止/取消则立即让位给对应分支处理。
 const (
-	modelErrorRetries             = 2               // model_error 收场后额外重试的次数
-	modelErrorRetryBackoff        = 3 * time.Second // 每次重试前的退避
+	modelErrorRetries             = 2                // model_error 收场后额外重试的次数
+	modelErrorRetryBackoff        = 3 * time.Second  // 每次重试前的退避
+	rateLimitModelErrorRetries    = 4                // 429/4055 上游模型并发限流时的最少原地重试次数
+	rateLimitBaseBackoff          = 5 * time.Second  // 429/4055 指数退避基数（5s → 10s → 20s → 40s）
+	rateLimitMaxBackoff           = 45 * time.Second // 429/4055 单次退避上限
+	rateLimitJitterMax            = 3 * time.Second  // 抖动上限，打散多 Worker 同秒重试惊群
+	rateLimitMaxRequeuesPerIntent = 2                // 429/4055 原地重试耗尽后自动回队错峰的最大次数
+	rateLimitRequeueCooldown      = 5 * time.Second  // 回队前本 Worker 主动冷却，降低并发压力
 	workControlWaitTimeout        = 30 * time.Second
 	intentStateTransitionAttempts = 4
 	zombieIntentGrace             = 60 * time.Second
@@ -86,6 +93,76 @@ var errWorkControlConflict = errors.New("work control conflict")
 // for the next LLM call but must not replay this whole intent on the backup.
 func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
 	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err)
+}
+
+// isLLMRateLimitError detects transient upstream LLM concurrency / rate-limit
+// throttling (e.g. HTTP 429 / Code 4055 "Too many requests"), while strictly
+// excluding real quota/billing exhaustion handled by task-llm failover.
+func isLLMRateLimitError(err error) bool {
+	if err == nil || isQuotaExhaustedError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"\"code\":4055",
+		"code 4055",
+		"too many requests",
+		"rate limit",
+		"rate_limit",
+		"status 429",
+		"429:",
+		"overloaded",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// workerModelRetryAttempts returns how many outer replay attempts apply for the
+// current model error. Respects explicit disable (maxRetries <= 0), and expands
+// retries for transient 429/4055 rate-limit storms so concurrent workers can
+// ride out short gateway concurrency windows.
+func workerModelRetryAttempts(maxRetries int, rateLimited bool) int {
+	if maxRetries <= 0 {
+		return 0
+	}
+	if rateLimited && maxRetries < rateLimitModelErrorRetries {
+		return rateLimitModelErrorRetries
+	}
+	return maxRetries
+}
+
+// workerModelRetryDelay computes the backoff before outer replay `attempt` (1-based).
+// Non-rate-limit errors keep the configured flat backoff; 429/4055 rate limits
+// apply exponential backoff (base * 2^(attempt-1), capped at 45s) plus jitter to
+// desynchronize concurrent workers.
+func workerModelRetryDelay(base time.Duration, attempt int, rateLimited bool, jitter time.Duration) time.Duration {
+	if !rateLimited {
+		return base
+	}
+	if base < rateLimitBaseBackoff {
+		base = rateLimitBaseBackoff
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := base
+	for i := 1; i < attempt; i++ {
+		if d >= rateLimitMaxBackoff/2 {
+			d = rateLimitMaxBackoff
+			break
+		}
+		d *= 2
+	}
+	if d > rateLimitMaxBackoff {
+		d = rateLimitMaxBackoff
+	}
+	if jitter > 0 {
+		d += jitter
+	}
+	return d
 }
 
 // Engine drives the event-driven exploration loop with real LLM agents
@@ -1675,12 +1752,24 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
 	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
-		retryableWorkerModelError(reason, err) &&
+	for attempt := 1; retryableWorkerModelError(reason, err) &&
+		attempt <= workerModelRetryAttempts(maxRetries, isLLMRateLimitError(err)) &&
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
-			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
-		if sleepCtx(workCtx, retryBackoff) {
+		rateLimited := isLLMRateLimitError(err)
+		totalAttempts := workerModelRetryAttempts(maxRetries, rateLimited)
+		var jitter time.Duration
+		if rateLimited {
+			jitter = time.Duration(rand.Int63n(int64(rateLimitJitterMax)))
+		}
+		delay := workerModelRetryDelay(retryBackoff, attempt, rateLimited, jitter)
+		if rateLimited {
+			log.Printf("[worker %s] task %s 意图 #%d 命中上游模型限流(429/4055)，退避 %v 后重试 (%d/%d)",
+				name, t.ID, intent.ID, delay.Round(100*time.Millisecond), attempt, totalAttempts)
+		} else {
+			log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
+				name, t.ID, intent.ID, delay, attempt, totalAttempts)
+		}
+		if sleepCtx(workCtx, delay) {
 			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
 		}
 		e.BeginLLMCall(t.ID)
@@ -1861,6 +1950,28 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
 			e.touch(t.ID)
 			return true
+		}
+	}
+	// Upstream LLM concurrency throttling (429/4055) is an infrastructure
+	// capacity spike, NOT a target-site WAF block. After in-place exponential
+	// retries are exhausted, requeue to open up to rateLimitMaxRequeuesPerIntent
+	// times with a worker cooldown before ever marking the intent blocked.
+	if err != nil && retryableWorkerModelError(reason, err) && isLLMRateLimitError(err) && !e.isSettling(t.ID) {
+		priorRL := db.IntentRuntimeInt(intent, "llm_rl_requeues")
+		if priorRL < rateLimitMaxRequeuesPerIntent {
+			nextRL := priorRL + 1
+			_ = t.Store.MergeIntentRuntimeMeta(intent.ID, map[string]any{"llm_rl_requeues": nextRL})
+			if stateErr := transitionIntentState(t.Store, intent.ID, "running", "open"); stateErr == nil {
+				iid := intent.ID
+				msg := fmt.Sprintf("[LLM限流] 意图 #%d 命中上游模型 API 并发限流(429/4055，非目标站点 WAF)，已退回队列错峰续跑 (%d/%d)", intent.ID, nextRL, rateLimitMaxRequeuesPerIntent)
+				log.Printf("[worker %s] task %s %s", name, t.ID, msg)
+				e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: err.Error()})
+				e.touch(t.ID)
+				sleepCtx(ectx, rateLimitRequeueCooldown)
+				return true
+			}
+		} else {
+			_ = t.Store.SetIntentStopReason(intent.ID, "上游模型 API 并发限流(429/4055，非目标站点 WAF)，多次退避与回队重试均耗尽")
 		}
 	}
 	// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
