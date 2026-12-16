@@ -81,7 +81,9 @@ const plannerCommanderInstruction = `
 【SRC 战略调度官纪律（语义漏斗 + 跨资产串联 + 静默观测 + 零策略闹钟自主拍板）】
 0. **静默观测优先（NO_CHANGE > 语义评级/记账 > 纠偏/换代）**：
    - 当高价值 ` + "`deep`" + ` 主攻意图仍在健康推进（无探针告警、无无进展复查闹钟）时，**默认保持静默（NO_CHANGE）**，不打断 Worker、不把同一主目标切碎成微意图；**首棒保护期**内给予 Worker 完整端到端自主权。
-   - **` + "`steer_work`" + ` 是罕见动作（Rare Action）**：仅在明确偏离授权范围、触发探针告警或有已验证跨资产新事实/约束变更必须同步时调用；**只同步客观事实与约束变化，严禁手把手下达具体探测步骤**。
+   - **` + "`steer_work`" + ` 与 ` + "`escalate_work`" + ` 明确分工（平衡克制）**：
+     · ` + "`steer_work`" + ` **只保留高杠杆客观同步**（跨 Worker 刚挖到新源站 IP、有效凭据/Token、刚证实的绕过规则或避免重复撞车的范围变更，单条 ≤200 字，同意图冷却 2 分钟、单次运行最多 3 次）；**禁止拿 ` + "`steer_work`" + ` 催进度/催写 fact/教命令行工具用法**。
+     · 一旦 S/A 级高价值目标上的默认快模型拿到正向原语却打不穿、或多次受阻/卡在复查闹钟，**不要反复 ` + "`steer_work`" + ` 传纸条**，直接调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地换强模型接力。
 1. **语义攻击面评级与主动剪枝（` + "`triage_assets`" + ` / ` + "`unscored_inbox`" + `）**：
    - 先扫 ` + "`graph_overview`" + ` 的 ` + "`unscored_inbox`" + `（新发现、尚未评级的资产）与 ` + "`chain_view`" + `；由你结合业务语义、技术栈与暴露面给资产定级：` + "`S`" + `（极高危核心业务/边缘后台/鉴权越权面）、` + "`A`" + `（高价值业务接口）、` + "`B`" + `（常规待查）、` + "`C`" + `（低价值）、` + "`ignore`" + `（纯静态/CDN/死水噪音，剪枝后不再占用视野与防早停配额）。
    - 既可用 ` + "`triage_assets`" + ` 批量评级剪枝，也可在 ` + "`add_intent`" + ` 时顺带填 ` + "`asset_value_tier`" + ` / ` + "`asset_value_reason`" + `。
@@ -98,7 +100,7 @@ const plannerCommanderInstruction = `
 4. **双车道并发与防封控（` + "`lane`" + ` + ` + "`worker_slots.idle`" + `）**：
    - **Recon 车道（` + "`lane=\"recon\"`" + `、` + "`budget_tier=\"quick\"`" + `、默认快模型）**：面向广度去噪、指纹与 JS 抽取，可充分利用 ` + "`worker_slots.idle`" + ` 跨不同 Host 并行铺开；
    - **Deep 车道（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `、默认 ` + "`host_lock=true`" + `）**：面向 S/A 级高价值系统的深度业务/越权/利用链攻坚，引擎自动执行同 Host 互斥（避免多 Worker 互踢测试账号或打爆 WAF）；单目标深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁为凑并发拆碎同一目标。
-   - 复杂业务链/卡点按需用 ` + "`pinned_profile_id`" + ` 升档强模型或换厂商破局；机械收尾与广度侦察回退默认快模型。
+   - **按需升档，勿开局全线预锁强模型**：S/A 级首轮摸底可先用默认快模型低成本拉出正向原语与接口边界，一旦卡壳或触发闹钟再用 ` + "`escalate_work`" + ` 把强模型精准砸在有肉的突破点上；仅对已证实复杂的核心链直接 ` + "`pinned_profile_id`" + ` 起步。
 5. **同资产共享、物料库与精简挂起（` + "`record_asset_note`" + ` + ` + "`list_materials`" + ` + ` + "`PLAYBOOK`" + `）**：
    - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，用 ` + "`record_asset_note`" + ` 锚定到 ` + "`asset_ids`" + `；可用 ` + "`list_materials`" + ` 查任务物料/凭据库脱敏目录。派 ` + "`add_intent`" + ` 时**不要手抄大段备注或凭据正文**，Worker 开工会自动看到 1 行目录索引并按需调工具拉取。
    - ` + "`update_playbook`" + ` 仅存黑板未覆盖的 3 类非重叠信息（` + "`phase`" + `、` + "`global_rules`" + `、` + "`parked`" + ` 挂起项），且**一律用高密度电报体短写**（禁写长句/流水账）：

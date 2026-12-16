@@ -285,3 +285,49 @@ func TestMultiHostLockFromSummaryAndOriginIP(t *testing.T) {
 		t.Fatalf("expected #%d claimed once accounts.tokopedia.com lock released, got %+v", idOriginOverlap, claimed2)
 	}
 }
+
+func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {
+	e := NewEngine(nil)
+	const iid int64 = 4242
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	e.registerWork(iid, cancel)
+	defer e.detachWork(iid)
+
+	tm := e.beginIntentTelemetryWithMeta("1", iid, "work#1", 0, agent.LaneDeep, true, "api.corp.test", 0, 0)
+	defer e.endIntentTelemetry(iid)
+
+	// 1st planner steer succeeds.
+	if err := e.SteerWorkByPlanner(iid, "新源站 IP 10.0.0.1 可直连"); err != nil {
+		t.Fatalf("1st SteerWorkByPlanner failed: %v", err)
+	}
+
+	// Immediate 2nd steer hits 2m cooldown.
+	if err := e.SteerWorkByPlanner(iid, "顺便记得写 fact"); err == nil || !strings.Contains(err.Error(), "冷却") {
+		t.Fatalf("expected cooldown rejection on immediate 2nd steer, got: %v", err)
+	}
+
+	// Human SteerWork stays completely unrestricted even during planner cooldown.
+	if err := e.SteerWork(iid, "人工直接纠偏"); err != nil {
+		t.Fatalf("human SteerWork should remain unrestricted, got: %v", err)
+	}
+
+	// Advance cooldown twice -> 2nd and 3rd planner steers succeed.
+	for i := 2; i <= plannerMaxSteersPerIntent; i++ {
+		tm.mu.Lock()
+		tm.lastSteerAt = time.Now().Add(-plannerSteerCooldown - time.Second)
+		tm.mu.Unlock()
+		if err := e.SteerWorkByPlanner(iid, "跨资产同步"); err != nil {
+			t.Fatalf("planner steer #%d failed: %v", i, err)
+		}
+	}
+
+	// 4th planner steer hits per-run cap and redirects fast-model intent to escalate_work.
+	tm.mu.Lock()
+	tm.lastSteerAt = time.Now().Add(-plannerSteerCooldown - time.Second)
+	tm.mu.Unlock()
+	err := e.SteerWorkByPlanner(iid, "再催一次")
+	if err == nil || !strings.Contains(err.Error(), "escalate_work") {
+		t.Fatalf("expected cap rejection redirecting to escalate_work, got: %v", err)
+	}
+}

@@ -29,6 +29,8 @@ const (
 	defaultPinnedCheckIn        = 25 * time.Minute // default zero-policy check-in alarm for pinned strong-tier workers
 	wafSignalHitThreshold       = 3                // consecutive WAF/429 signals on a host before cooldown
 	wafDefaultCooldown          = 5 * time.Minute
+	plannerSteerCooldown        = 2 * time.Minute // prevent rapid-fire nagging on the same running intent
+	plannerMaxSteersPerIntent   = 3               // after 3 steers on one run, redirect Planner to escalate_work / kill_work / NO_CHANGE
 	escalationStage1Window      = 10 * time.Minute // legacy stage helper kept for compatibility
 	escalationStage2Window      = 15 * time.Minute
 	escalationStage3Window      = 20 * time.Minute
@@ -89,6 +91,8 @@ type intentTelemetry struct {
 	findingsWritten        int
 	wafSignalStreak        int
 	lastWAFCooldownAt      time.Time
+	steerCount             int
+	lastSteerAt            time.Time
 	watchdogWarnedAt       time.Time
 	escalatedStage         string
 }

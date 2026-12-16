@@ -198,7 +198,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "probe_alert":
-			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再决定 steer_work 纠偏、kill_work 止损（写清 reason）或换更强模型（pinned_profile_id）重派。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再自主拍板：若是 S/A 级高价值资产上的默认快模型卡壳且已有正向原语，优先调用 escalate_work 原地换强模型接力（保留工作目录文件与客观终端输出，旧 WORKPAD 置入低可信围栏）；仅在需同步跨资产新事实/范围约束时少量用 steer_work（禁碎嘴催活），死路则 kill_work 止损。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "fact_fanout":
 			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）的资产写入操作已返回，是否新增资产尚未核实。%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
@@ -227,7 +227,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展，由你决定继续放行（NO_CHANGE）、补派正交视角、调整模型档位（pinned_profile_id）或挂起止损。换代交接包控制在 ≤900 字：只写已验证正向原语 + 已试窄失败边界 + 与上一棒明确不同的切入角度。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展，由你决定继续放行（NO_CHANGE）、优先调 escalate_work 原地换强模型接力（保留磁盘文件与客观终端返回，旧 WORKPAD 置入低可信围栏）、补派正交视角或挂起止损，避免反复 steer_work 传纸条催活。", ev.IntentID, sm, ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -359,7 +359,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 2. **跨资产/跨身份串联合成**：
    - 优先审阅 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（可用 ` + "`list_materials`" + ` 查看脱敏物料/测试账号清单）与 ` + "`dreamer_leads`" + `（后台拼图线索），把分散线索合成高危攻击链并派发验证。
    - **派单保持精炼，勿手抄大段备注/凭据**：Worker 启动时会自动拿到 1 行物料与资产备注索引，并按需通过 ` + "`list_asset_notes`" + ` / ` + "`list_materials`" + ` / ` + "`get_material`" + ` 拉取正文；你在 ` + "`add_intent`" + ` 里只需点明目标方向和需用到的角色/思路即可，严禁把长篇 WAF 规则或明文凭据抄进意图。
-   - **S 级卡点优先原地强模型接力**：当 S 级核心资产已有正向原语、但默认快模型 15 分钟闹钟响起仍未打穿时，优先调用 ` + "`escalate_work(intent_id, target_profile_id, reason)`" + ` 直接原地切强模型接力（高可信区交接客观终端结果与工作目录文件，旧 ` + "`WORKPAD.json`" + ` 会显式标为低可信 Nonce 围栏仅作路径参考、防主观误导），无需删意图重写长交接包。
+   - **` + "`steer_work`" + ` 克制同步 & 卡点优先 ` + "`escalate_work`" + ` 原地强模型接力**：` + "`steer_work`" + ` 仅用于同步跨资产刚证实的高杠杆新事实/凭据/源站 IP 或约束防撞（单意图冷却 2 分钟、最多 3 次，禁止催进度/催写 fact）；S/A 级资产可先让默认快模型首探拉出正向原语，一旦闹钟到点或多次受阻打不穿，优先调 ` + "`escalate_work(intent_id, target_profile_id, reason)`" + ` 原地切强模型接力（高可信区交接客观终端结果与工作目录文件，旧 ` + "`WORKPAD.json`" + ` 显式标为低可信 Nonce 围栏仅作路径参考），无需反复传纸条或删意图重来。
    - **范围**：探索节点只含本任务；资产默认按任务隔离，出现非本任务资产时忽略。
    - **反假阴性**：` + "`recent_facts`" + ` 的未命中只代表窄范围失败边界（已试 X / 观察 Y / 未达成 Z），除非有确定性源码/配置反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁止永久封死高价值面。
 3. **双车道派发与健康静默**：

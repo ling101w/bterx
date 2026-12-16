@@ -712,6 +712,55 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 	return nil
 }
 
+// SteerWorkByPlanner enforces a balanced guardrail on Planner's steer_work calls
+// (human mainagent steering via SteerWork remains unrestricted):
+//   - Allows concise cross-asset intel/constraint syncs up to plannerMaxSteersPerIntent (3)
+//     per run, spaced at least plannerSteerCooldown (2m) apart.
+//   - Blocks rapid-fire nagging and repeated micromanagement, redirecting Planner
+//     to escalate_work (for unpinned fast models stuck on high-value leads) or
+//     kill_work / NO_CHANGE.
+func (e *Engine) SteerWorkByPlanner(intentID int64, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return fmt.Errorf("纠偏消息不能为空")
+	}
+	e.workMu.Lock()
+	running := e.work[intentID] != nil
+	e.workMu.Unlock()
+	if !running {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+	}
+	now := time.Now()
+	if v, ok := e.telemetry.Load(intentID); ok {
+		if tm, ok := v.(*intentTelemetry); ok && tm != nil {
+			tm.mu.Lock()
+			if tm.steerCount >= plannerMaxSteersPerIntent {
+				pinned := tm.pinnedProfileID
+				cnt := tm.steerCount
+				tm.mu.Unlock()
+				if pinned == 0 {
+					return fmt.Errorf("意图 #%d 本次运行已通过 steer_work 纠偏 %d 次（已达上限）：请勿继续传纸条微操。若目标具高价值且已有正向原语但快模型打不穿，请直接调用 escalate_work(intent_id=%d, target_profile_id, reason) 原地换强模型接力；否则请 NO_CHANGE 放行或 kill_work 止损", intentID, cnt, intentID)
+				}
+				return fmt.Errorf("意图 #%d（已升档强模型）本次运行已通过 steer_work 纠偏 %d 次（已达上限）：请勿继续微操，直接 NO_CHANGE 放行、kill_work 止损或用 update_playbook 标 parked 释放算力", intentID, cnt)
+			}
+			if !tm.lastSteerAt.IsZero() && now.Sub(tm.lastSteerAt) < plannerSteerCooldown {
+				rem := int((plannerSteerCooldown - now.Sub(tm.lastSteerAt)).Seconds())
+				if rem < 1 {
+					rem = 1
+				}
+				tm.mu.Unlock()
+				return fmt.Errorf("意图 #%d 刚刚才收过 steer_work（冷却剩余约 %d 秒）：请合并要点、避免连续发纸条打断 Worker；若快模型持续打不穿请改用 escalate_work 原地升档", intentID, rem)
+			}
+			tm.steerCount++
+			tm.lastSteerAt = now
+			tm.mu.Unlock()
+		}
+	}
+	e.steerMu.Lock()
+	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
+	e.steerMu.Unlock()
+	return nil
+}
+
 // drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
 func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	e.steerMu.Lock()
