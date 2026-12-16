@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -131,15 +135,34 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints 始终可用(不依赖 asset store):正文已含「先抽操作约束再拆目标」这步
 	// (可在 agent 编辑页改措辞),这里只需接上工具。
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
-	// Wire add_task_scope only when we have a real asset store + task to write to.
-	// The scope-extraction tail is appended in lockstep so the prompt never asks for
-	// a tool that isn't present.
-	if as != nil && taskID > 0 {
+	// Large target lists (e.g. hundreds of SRC hostnames) are parsed and
+	// batch-registered deterministically in Go to eliminate multi-turn LLM
+	// scope-copying overhead while preserving all non-host prose/constraints.
+	autoScope, autoScoped := autoRegisterLargeHostScope(as, taskID, desc, autoScopeLargeListMinHosts)
+	if as != nil && taskID > 0 && !autoScoped {
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
 	}
 	userMsg := "任务目标：\n" + goalText
-	if d := strings.TrimSpace(desc); d != "" {
+	if autoScoped {
+		if emit != nil {
+			emit(db.Activity{
+				Worker:  "planner",
+				Kind:    "text",
+				Summary: fmt.Sprintf("大批量目标清单自动范围登记：%s", autoScope.Summary),
+				Detail:  autoScope.Summary,
+			})
+		}
+		var descBuf strings.Builder
+		if strings.TrimSpace(autoScope.NonHostProse) != "" {
+			descBuf.WriteString(autoScope.NonHostProse)
+			descBuf.WriteString("\n\n")
+		}
+		descBuf.WriteString("[系统已自动将任务描述中的大批量目标清单登记到任务范围：")
+		descBuf.WriteString(autoScope.Summary)
+		descBuf.WriteString("。无需再调用 add_task_scope，请直接抽取操作约束（如有）并调用 set_goals 拆分最终目标。]")
+		userMsg += "\n\n任务描述（背景信息，已自动折叠纯主机清单）：\n" + descBuf.String()
+	} else if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\n任务描述（背景信息，可能含靶标范围/数量要求/交战说明；仅供参考，不要臆造其中未提及的内容）：\n" + d
 	}
 	// Use captureRun so every LLM step is emitted as an activity record (visible in
@@ -179,4 +202,210 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		}
 	}
 	return out
+}
+
+const (
+	// autoScopeLargeListMinHosts is the minimum count of unique targets parsed
+	// from pure host-list lines in the task description required to activate
+	// deterministic Go batch registration instead of multi-turn LLM scope calls.
+	autoScopeLargeListMinHosts = 15
+	autoScopeMaxProseRunes     = 4000
+	autoScopeSummaryMaxBuckets = 20
+)
+
+type autoScopeEntry struct {
+	Kind  string // root_domain | subdomain | ip | cidr
+	Value string
+	Root  string // grouping key for summary (root_domain or "ip/cidr")
+}
+
+type autoScopeResult struct {
+	Entries      []autoScopeEntry
+	Registered   int
+	NonHostProse string
+	Summary      string
+}
+
+var hostListMarkerRe = regexp.MustCompile(`^\s*(?:[-*•·]+|\d+[.)、]|\[\d+\])\s+`)
+
+func parseHostListToken(raw string) (autoScopeEntry, bool) {
+	tok := strings.TrimSpace(raw)
+	tok = strings.Trim(tok, `"'()[]<>`)
+	if tok == "" {
+		return autoScopeEntry{}, false
+	}
+	// 1. Explicit CIDR (e.g. 10.0.0.0/24).
+	if strings.Contains(tok, "/") && !strings.Contains(tok, "://") {
+		if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet != nil {
+			return autoScopeEntry{Kind: "cidr", Value: ipNet.String(), Root: "ip/cidr"}, true
+		}
+		return autoScopeEntry{}, false
+	}
+	// 2. Explicit wildcard domain (*.example.com) → root_domain scope.
+	wildcard := false
+	if strings.HasPrefix(tok, "*.") {
+		wildcard = true
+	}
+	// 3. Explicit URL (http(s)://host[:port]/...).
+	candidate := tok
+	if strings.HasPrefix(strings.ToLower(tok), "http://") || strings.HasPrefix(strings.ToLower(tok), "https://") {
+		u, err := url.Parse(tok)
+		if err != nil || u.Hostname() == "" {
+			return autoScopeEntry{}, false
+		}
+		candidate = u.Hostname()
+	} else if h, _, err := net.SplitHostPort(tok); err == nil && h != "" {
+		candidate = h
+	}
+	host, ok := isPlausibleTargetHost(candidate)
+	if !ok {
+		return autoScopeEntry{}, false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return autoScopeEntry{Kind: "ip", Value: host, Root: "ip/cidr"}, true
+	}
+	root, isApex := db.RootDomain(host)
+	if root == "" {
+		root = host
+	}
+	if wildcard || isApex {
+		return autoScopeEntry{Kind: "root_domain", Value: root, Root: root}, true
+	}
+	return autoScopeEntry{Kind: "subdomain", Value: host, Root: root}, true
+}
+
+func splitHostListTokens(line string) []string {
+	s := hostListMarkerRe.ReplaceAllString(strings.TrimSpace(line), "")
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\r', '\n', ',', '，', ';', '；', '|':
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+// parseLargeHostList inspects desc line by line, extracting targets ONLY from
+// pure host/URL/IP/CIDR lines while preserving every prose/constraint line
+// verbatim so negative instructions (e.g. "禁止测试 prod.example.com") are never
+// misclassified as authorized scope.
+func parseLargeHostList(desc string) (entries []autoScopeEntry, nonHostProse string, summary string) {
+	if strings.TrimSpace(desc) == "" {
+		return nil, "", ""
+	}
+	seen := make(map[string]bool)
+	var proseLines []string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(desc, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		toks := splitHostListTokens(trimmed)
+		if len(toks) == 0 {
+			proseLines = append(proseLines, trimmed)
+			continue
+		}
+		lineEntries := make([]autoScopeEntry, 0, len(toks))
+		allValid := true
+		for _, tok := range toks {
+			e, ok := parseHostListToken(tok)
+			if !ok {
+				allValid = false
+				break
+			}
+			lineEntries = append(lineEntries, e)
+		}
+		if !allValid {
+			proseLines = append(proseLines, trimmed)
+			continue
+		}
+		for _, e := range lineEntries {
+			key := e.Kind + "|" + e.Value
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			entries = append(entries, e)
+		}
+	}
+	prose := strings.Join(proseLines, "\n")
+	if r := []rune(prose); len(r) > autoScopeMaxProseRunes {
+		prose = string(r[:autoScopeMaxProseRunes]) + "…(已截断)"
+	}
+	return entries, prose, formatAutoScopeSummary(entries)
+}
+
+func formatAutoScopeSummary(entries []autoScopeEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	type bucket struct {
+		root  string
+		count int
+	}
+	counts := make(map[string]int)
+	for _, e := range entries {
+		k := e.Root
+		if k == "" {
+			k = e.Value
+		}
+		counts[k]++
+	}
+	buckets := make([]bucket, 0, len(counts))
+	for r, c := range counts {
+		buckets = append(buckets, bucket{root: r, count: c})
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].count != buckets[j].count {
+			return buckets[i].count > buckets[j].count
+		}
+		return buckets[i].root < buckets[j].root
+	})
+	shown := buckets
+	more := 0
+	if len(shown) > autoScopeSummaryMaxBuckets {
+		more = len(shown) - autoScopeSummaryMaxBuckets
+		shown = shown[:autoScopeSummaryMaxBuckets]
+	}
+	parts := make([]string, 0, len(shown))
+	for _, b := range shown {
+		parts = append(parts, fmt.Sprintf("%s×%d", b.root, b.count))
+	}
+	tail := ""
+	if more > 0 {
+		tail = fmt.Sprintf(" 等共 %d 个根域/分组", len(buckets))
+	}
+	return fmt.Sprintf("共 %d 个目标（覆盖 %d 个根域/分组：%s%s）", len(entries), len(buckets), strings.Join(parts, ", "), tail)
+}
+
+// autoRegisterLargeHostScope deterministically registers large host lists from
+// desc straight into task_scope when count >= minHosts. Returns (res, true)
+// when activated, or (zero, false) to keep the standard LLM add_task_scope flow.
+func autoRegisterLargeHostScope(as *db.AssetStore, taskID int64, desc string, minHosts int) (autoScopeResult, bool) {
+	if as == nil || taskID <= 0 {
+		return autoScopeResult{}, false
+	}
+	if minHosts <= 0 {
+		minHosts = autoScopeLargeListMinHosts
+	}
+	entries, prose, summary := parseLargeHostList(desc)
+	if len(entries) < minHosts {
+		return autoScopeResult{}, false
+	}
+	registered := 0
+	for _, e := range entries {
+		if _, err := as.AddAgentScope(taskID, e.Kind, e.Value, "auto_scope: large target list in task description", "auto"); err == nil {
+			registered++
+		}
+	}
+	if registered == 0 {
+		return autoScopeResult{}, false
+	}
+	return autoScopeResult{
+		Entries:      entries,
+		Registered:   registered,
+		NonHostProse: prose,
+		Summary:      summary,
+	}, true
 }
