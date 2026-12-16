@@ -70,6 +70,7 @@ type intentTelemetry struct {
 	lane                   string
 	hostLock               bool
 	targetHost             string
+	lockedHosts            []string
 	pinnedProfileID        int64
 	startedAt              time.Time
 	lastActAt              time.Time
@@ -228,6 +229,28 @@ func (e *Engine) beginIntentTelemetryWithMeta(taskID string, intentID int64, wor
 	}
 	e.telemetry.Store(intentID, tm)
 	return tm
+}
+
+func (tm *intentTelemetry) setLockedHosts(hosts []string) {
+	if tm == nil {
+		return
+	}
+	seen := map[string]bool{}
+	norm := make([]string, 0, len(hosts))
+	for _, raw := range hosts {
+		h := normalizeHostString(raw)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		norm = append(norm, h)
+	}
+	tm.mu.Lock()
+	tm.lockedHosts = norm
+	if tm.targetHost == "" && len(norm) > 0 {
+		tm.targetHost = norm[0]
+	}
+	tm.mu.Unlock()
 }
 
 func (e *Engine) endIntentTelemetry(intentID int64) {

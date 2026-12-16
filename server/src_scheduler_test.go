@@ -210,3 +210,78 @@ func TestDualLaneClaimNextHostLockAndWAFCooldownPG(t *testing.T) {
 		t.Fatalf("original intent payload corrupted after MergeIntentRuntimeMeta: %+v", p)
 	}
 }
+
+func TestResolveSeedFirstIntentForTaskAutoMultiAsset(t *testing.T) {
+	if !resolveSeedFirstIntentForTask(nil, "测试 https://app.example.com/login 鉴权漏洞", "拿到后台权限") {
+		t.Fatal("single-host task with nil seed_first_intent should default to true")
+	}
+	if resolveSeedFirstIntentForTask(nil, "挖掘以下资产：\naccounts.tokopedia.com\ngql.tokopedia.com\npay.tokopedia.com", "挖高危") {
+		t.Fatal("multi-asset task (>=2 hosts) with nil seed_first_intent must auto-disable seed intent")
+	}
+	yes, no := true, false
+	if !resolveSeedFirstIntentForTask(&yes, "a.example.com\nb.example.com", "goal") {
+		t.Fatal("explicit true must override multi-asset auto-disable")
+	}
+	if resolveSeedFirstIntentForTask(&no, "https://single.example.com", "goal") {
+		t.Fatal("explicit false must override single-host default")
+	}
+}
+
+func TestMultiHostLockFromSummaryAndOriginIP(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("host-lock-summary", "多主机 host_lock 兜底测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+
+	e := NewEngine(m)
+
+	// Running deep intent omitted target_host & asset_ids, mentioning accounts.tokopedia.com only in summary.
+	runningNode := &db.Node{
+		ID:      8888,
+		Payload: json.RawMessage(`{"summary":"深挖 accounts.tokopedia.com 生产鉴权核心","lane":"deep","host_lock":true}`),
+	}
+	runHosts := e.resolveIntentHosts(task, runningNode)
+	tm := e.beginIntentTelemetryWithMeta(task.ID, runningNode.ID, "work#0", 0, agent.LaneDeep, true, "", 0, 0)
+	tm.setLockedHosts(runHosts)
+	defer e.endIntentTelemetry(runningNode.ID)
+
+	// Open intent #1 (prio 9): deep + target_host=origin IP, summary also references Host: accounts.tokopedia.com.
+	idOriginOverlap, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary":     "经源站 101.45.248.7 + Host: accounts.tokopedia.com 深挖 intools",
+		"lane":        agent.LaneDeep,
+		"host_lock":   true,
+		"target_host": "101.45.248.7",
+	}, 9, nil, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Open intent #2 (prio 7): unrelated host pay.tokopedia.com.
+	idOtherHost, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary":   "深挖 pay.tokopedia.com 退款接口",
+		"lane":      agent.LaneDeep,
+		"host_lock": true,
+	}, 7, nil, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// claimNext must skip idOriginOverlap (shares accounts.tokopedia.com in summary!) and claim idOtherHost.
+	claimed := e.claimNext(task, "work#1")
+	if claimed == nil || claimed.ID != idOtherHost {
+		t.Fatalf("expected unrelated host intent #%d claimed while origin+Host overlap #%d skipped, got %+v", idOtherHost, idOriginOverlap, claimed)
+	}
+
+	// After releasing the running lock on accounts.tokopedia.com, idOriginOverlap becomes claimable.
+	e.endIntentTelemetry(runningNode.ID)
+	claimed2 := e.claimNext(task, "work#2")
+	if claimed2 == nil || claimed2.ID != idOriginOverlap {
+		t.Fatalf("expected #%d claimed once accounts.tokopedia.com lock released, got %+v", idOriginOverlap, claimed2)
+	}
+}

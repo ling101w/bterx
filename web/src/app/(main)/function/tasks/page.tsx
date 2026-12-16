@@ -4080,7 +4080,9 @@ function CreateTaskSheet({
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
-  const [seedFirstIntent, setSeedFirstIntent] = React.useState(true); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认开启,关闭则走先规划再执行
+  const [seedFirstIntent, setSeedFirstIntent] = React.useState(true); // 单目标默认开启；检测到多资产清单(>=2独立主机)自动关闭交由 Planner 并行拆单
+  const [seedFirstIntentTouched, setSeedFirstIntentTouched] =
+    React.useState(false);
   const [shareGlobalAssets, setShareGlobalAssets] = React.useState(false);
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [workerCount, setWorkerCount] = React.useState(""); // 本任务 Worker 数;空/0=用全局默认
@@ -4105,6 +4107,50 @@ function CreateTaskSheet({
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+
+  // Auto-toggle seed_first_intent based on target host count unless user manually overrides it.
+  React.useEffect(() => {
+    if (seedFirstIntentTouched) return;
+    const text = `${description}\n${goal}`;
+    const hosts = new Set<string>();
+    const nonHostExt = new Set([
+      "json", "js", "ts", "tsx", "jsx", "py", "go", "sh", "md", "txt",
+      "html", "htm", "css", "xml", "yaml", "yml", "log", "csv", "sql",
+      "png", "jpg", "jpeg", "gif", "svg", "pdf", "zip", "tar", "gz",
+      "php", "jsp", "asp", "aspx", "map", "pem", "crt", "key", "env",
+    ]);
+    for (const m of text.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)) {
+      const h = (m[1] || "").toLowerCase().replace(/^\*\./, "");
+      if (h) hosts.add(h);
+      if (hosts.size >= 2) break;
+    }
+    if (hosts.size < 2) {
+      for (const rawTok of text.split(/[\s,;|"'<>()\[\]{}，。；、]+/)) {
+        const tok = rawTok
+          .replace(/^https?:\/\//i, "")
+          .split("/")[0]
+          .replace(/:\d{1,5}$/, "")
+          .replace(/^\*\./, "")
+          .toLowerCase();
+        if (!tok || !tok.includes(".")) continue;
+        const parts = tok.split(".");
+        const last = parts[parts.length - 1] || "";
+        const isIPv4 =
+          parts.length === 4 &&
+          parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255) &&
+          Number(parts[0]) > 0;
+        const isDomain =
+          parts.every((p) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p)) &&
+          /^[a-z]{2,16}$/.test(last) &&
+          !nonHostExt.has(last);
+        if (isIPv4 || isDomain) {
+          hosts.add(tok);
+          if (hosts.size >= 2) break;
+        }
+      }
+    }
+    setSeedFirstIntent(hosts.size < 2);
+  }, [description, goal, seedFirstIntentTouched]);
 
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
@@ -4174,7 +4220,7 @@ function CreateTaskSheet({
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
         timeoutSeconds: timeoutSec,
-        seedFirstIntent,
+        seedFirstIntent: seedFirstIntentTouched ? seedFirstIntent : undefined,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         shareGlobalAssets,
@@ -4197,6 +4243,7 @@ function CreateTaskSheet({
       setTimeoutMin("");
       setHeartbeatMin("10");
       setSeedFirstIntent(true);
+      setSeedFirstIntentTouched(false);
       setCoverageEnabled(true);
       setShareGlobalAssets(false);
       setWorkerCount("");
@@ -4626,14 +4673,16 @@ function CreateTaskSheet({
                     <Checkbox
                       id="seed-first-intent"
                       checked={seedFirstIntent}
-                      onCheckedChange={(v) => setSeedFirstIntent(!!v)}
+                      onCheckedChange={(v) => {
+                        setSeedFirstIntentTouched(true);
+                        setSeedFirstIntent(!!v);
+                      }}
                     />
                     直接下发首个意图（描述+目标）
                   </label>
                   <p className="text-muted-foreground text-xs">
-                    默认开启：创建即把「描述+目标」作为一条种子意图下发，worker
-                    免等首轮规划直接开跑，跑完或触发事件后再由 planner
-                    接手判定/补充；关闭则走先规划再执行。
+                    单目标默认开启（worker 免等首轮规划直接开跑）；检测到 ≥2 个不同域名/IP
+                    的多资产清单时自动关闭，交由 planner 首轮直接并行拆单。手动勾选/取消后以你的选择为准。
                   </p>
                 </div>
                 <div className="grid gap-2">

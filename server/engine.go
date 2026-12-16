@@ -1506,11 +1506,13 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	lane, hostLock, targetHost, checkInMin := intentSchedulingMeta(intent)
-	if targetHost == "" {
-		targetHost = e.resolveIntentHost(t, intent)
+	intentHosts := e.resolveIntentHosts(t, intent)
+	if targetHost == "" && len(intentHosts) > 0 {
+		targetHost = intentHosts[0]
 	}
 	priorCheckIns := db.IntentRuntimeInt(intent, "check_in_count")
 	tm := e.beginIntentTelemetryWithMeta(t.ID, intent.ID, name, intentPinnedProfileID(intent), lane, hostLock, targetHost, checkInMin, priorCheckIns)
+	tm.setLockedHosts(intentHosts)
 	defer e.endIntentTelemetry(intent.ID)
 	defer func() {
 		if err := t.Store.SealIntentExperiences(intent.ID); err != nil {
@@ -1966,8 +1968,15 @@ func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
 			return true
 		}
 		tm.mu.Lock()
-		if tm.hostLock && tm.targetHost != "" {
-			locked[tm.targetHost] = true
+		if tm.hostLock {
+			if tm.targetHost != "" {
+				locked[tm.targetHost] = true
+			}
+			for _, h := range tm.lockedHosts {
+				if h != "" {
+					locked[h] = true
+				}
+			}
 		}
 		tm.mu.Unlock()
 		return true
@@ -1975,32 +1984,59 @@ func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
 	return locked
 }
 
-func (e *Engine) resolveIntentHost(t *Task, intent *db.Node) string {
+// resolveIntentHosts collects all normalized hosts that an intent targets so
+// host_lock and WAF cooldown protect against both omitted target_host fields
+// and origin-IP + Host-header overlaps (e.g. one deep intent targeting
+// accounts.tokopedia.com while another hits 101.45.248.7 + Host: accounts.tokopedia.com).
+func (e *Engine) resolveIntentHosts(t *Task, intent *db.Node) []string {
 	if intent == nil {
-		return ""
+		return nil
 	}
-	_, _, host, _ := intentSchedulingMeta(intent)
-	if host != "" {
-		return host
+	seen := map[string]bool{}
+	var hosts []string
+	addHost := func(raw string) {
+		h := normalizeHostString(raw)
+		if h == "" || seen[h] {
+			return
+		}
+		seen[h] = true
+		hosts = append(hosts, h)
 	}
-	if e.m == nil || e.m.assets == nil || t == nil {
-		return ""
-	}
+	_, _, explicitHost, _ := intentSchedulingMeta(intent)
+	addHost(explicitHost)
+
 	var p struct {
 		AssetIDs []int64 `json:"asset_ids"`
+		Summary  string  `json:"summary"`
 	}
-	if json.Unmarshal(intent.Payload, &p) != nil || len(p.AssetIDs) == 0 {
-		return ""
+	_ = json.Unmarshal(intent.Payload, &p)
+	if e.m != nil && e.m.assets != nil && t != nil && len(p.AssetIDs) > 0 {
+		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		if taskIDInt > 0 {
+			ids := p.AssetIDs
+			if len(ids) > 8 {
+				ids = ids[:8]
+			}
+			if assets, err := e.m.assets.GetByIDsInScope(taskIDInt, ids); err == nil {
+				for _, a := range assets {
+					addHost(normalizeHostFromAsset(a))
+				}
+			}
+		}
 	}
-	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
-	if taskIDInt <= 0 {
-		return ""
+	if p.Summary != "" {
+		for _, h := range agent.ExtractTargetHosts(p.Summary, 6) {
+			addHost(h)
+		}
 	}
-	assets, err := e.m.assets.GetByIDsInScope(taskIDInt, p.AssetIDs[:1])
-	if err != nil || len(assets) == 0 {
-		return ""
+	return hosts
+}
+
+func (e *Engine) resolveIntentHost(t *Task, intent *db.Node) string {
+	if hosts := e.resolveIntentHosts(t, intent); len(hosts) > 0 {
+		return hosts[0]
 	}
-	return normalizeHostFromAsset(assets[0])
+	return ""
 }
 
 func (e *Engine) distinctInsertedHost(t *Task, detail, summary, currentHost string, already map[string]bool) string {
@@ -2058,17 +2094,21 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	now := time.Now()
 	lockedHosts := e.activeLockedHosts(t.ID)
 	for _, in := range fr {
-		_, hostLock, host, _ := intentSchedulingMeta(in)
-		if host == "" {
-			host = e.resolveIntentHost(t, in)
+		_, hostLock, _, _ := intentSchedulingMeta(in)
+		hosts := e.resolveIntentHosts(t, in)
+		blocked := false
+		for _, h := range hosts {
+			if cooled, _ := e.isHostInWAFCooldown(t.ID, h, now); cooled {
+				blocked = true
+				break
+			}
+			if hostLock && lockedHosts[h] {
+				blocked = true
+				break
+			}
 		}
-		if host != "" {
-			if cooled, _ := e.isHostInWAFCooldown(t.ID, host, now); cooled {
-				continue
-			}
-			if hostLock && lockedHosts[host] {
-				continue
-			}
+		if blocked {
+			continue
 		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
 			return in

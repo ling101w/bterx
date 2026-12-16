@@ -1827,7 +1827,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	if schedule == nil || schedule.StartImmediately {
-		s.launchTask(t, req.Description+" "+req.Goal, resolveSeedFirstIntent(req.SeedFirstIntent))
+		seedIntent := resolveSeedFirstIntentForTask(req.SeedFirstIntent, req.Description, req.Goal)
+		if req.SeedFirstIntent == nil && !seedIntent {
+			log.Printf("[seed] task %s: 检测到多个独立目标主机，自动关闭种子意图交由 Planner 首轮直接并行拆单", t.ID)
+		}
+		s.launchTask(t, req.Description+" "+req.Goal, seedIntent)
 	} else {
 		s.engine.Pause(t.ID, agent.AbortPausedBySchedule)
 	}
@@ -1835,10 +1839,23 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveSeedFirstIntent resolves the seed_first_intent creation option.
-// Omitted/nil defaults to true so new tasks seed an initial intent for a Worker
-// to start immediately; explicit false falls back to Planner-first dispatch.
+// Omitted/nil defaults to true so single-target tasks seed an initial intent
+// for a Worker to start immediately; explicit false falls back to Planner-first
+// dispatch. Multi-asset tasks should use resolveSeedFirstIntentForTask.
 func resolveSeedFirstIntent(v *bool) bool {
 	return v == nil || *v
+}
+
+// resolveSeedFirstIntentForTask intelligently defaults seed_first_intent when
+// the caller omitted it (nil): single-host/short tasks keep true for instant
+// Worker startup, whereas multi-asset lists (>=2 distinct target hosts/IPs in
+// description+goal) automatically disable the single-worker seed intent so
+// Planner Round 1 splits parallel multi-lane intents right away.
+func resolveSeedFirstIntentForTask(v *bool, description, goal string) bool {
+	if v != nil {
+		return *v
+	}
+	return len(agent.ExtractTargetHosts(description+"\n"+goal, 2)) < 2
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
