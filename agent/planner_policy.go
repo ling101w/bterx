@@ -23,8 +23,8 @@ var plannerToolNames = map[string]bool{
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
 	"steer_work": true, "list_assets": true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, L0 playbook, bounded deadline extension).
-	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, bounded deadline extension).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
@@ -80,7 +80,7 @@ const plannerCommanderInstruction = `
 
 【运行时硬性纪律（代码层强制）】
 - 先派发再深挖，绝不自执行或创建“禁止 worker 领取”的意图；空队列时宽泛历史检索最多 6 次（定点 ` + "`node_detail`" + ` 不限），未变动的重复查询只返回前次引用。
-- 探索节点与资产按任务隔离（忽略非本任务资产）；仅在有实际状态变更时调 ` + "`update_playbook`" + `，健康在跑无告警默认 ` + "`NO_CHANGE`" + `，空队列且缺前提时调 ` + "`planner_decision`" + ` 说明，禁止凑数。`
+- 探索节点与资产按任务隔离（忽略非本任务资产）；健康在跑无告警默认 ` + "`NO_CHANGE`" + `，空队列且缺前提时调 ` + "`planner_decision`" + ` 说明，禁止凑数。`
 
 type plannerRoundPolicy struct {
 	mu             sync.Mutex

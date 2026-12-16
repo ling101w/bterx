@@ -2740,11 +2740,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 		// Unified Task Commander tools: retract hallucinated facts (with cascade stop),
-		// persist asset-scoped shared notes, maintain L0 PLAYBOOK.json, and extend
-		// active breakthrough deadlines within bounded caps.
+		// persist asset-scoped shared notes, and extend active breakthrough deadlines
+		// within bounded caps. (Strategic handoff memo uses zero-tool <planner_memo>.)
 		t.retractFactTool(),
 		t.recordAssetNoteTool(),
-		t.updatePlaybookTool(),
 		t.extendTaskDeadlineTool(),
 	}
 }

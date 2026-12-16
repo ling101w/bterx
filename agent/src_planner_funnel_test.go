@@ -19,13 +19,13 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
 		t.Fatal("triage_assets must not be exposed to planner")
 	}
-	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity"} {
+	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook"} {
 		if plannerToolNames[pruned] || plannerToolAllowed(pruned, false) || plannerToolAllowed(pruned, true) {
 			t.Fatalf("pruned redundant planner tool %q must not be allowed", pruned)
 		}
 	}
 	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
-		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" {
+		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" {
 			t.Fatalf("pruned redundant tool %q still in PlannerTools()", tool.Name())
 		}
 	}
@@ -37,7 +37,7 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 			t.Fatalf("plannerDefaultTmpl still contains retired phrase %q", forbidden)
 		}
 	}
-	for _, want := range []string{"cross_asset_clues", "revisit_condition", EscalateWorkToolName} {
+	for _, want := range []string{"cross_asset_clues", "planner_memo", "PARKED:", EscalateWorkToolName} {
 		if !strings.Contains(plannerDefaultTmpl, want) {
 			t.Fatalf("plannerDefaultTmpl missing guidance %q", want)
 		}

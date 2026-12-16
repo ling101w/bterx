@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v6"
+	const flag = "src_planner_funnel_v7"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -737,6 +737,7 @@ func (s *Server) seedSRCPlannerTools() {
 		"get_worker_output",
 		"list_companies",
 		"diff_identity",
+		"update_playbook",
 	} {
 		_ = s.m.pg.RemoveAgentFromTool("planner", k)
 	}
@@ -764,7 +765,6 @@ func (s *Server) seedSRCPlannerTools() {
 		agent.SaveMaterialToolName:  true,
 		agent.VerifyPoCToolName:     true,
 		"add_intent":                true,
-		"update_playbook":           true,
 		"report_finding":            true,
 		"record_fact":               true,
 		"get_worker_trace":          true,
@@ -956,7 +956,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v6"
+	const flag = "planner_prompt_src_commander_v7"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

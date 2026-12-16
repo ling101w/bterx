@@ -817,7 +817,7 @@ func (e *Engine) SteerWorkByPlanner(intentID int64, msg string) error {
 				if pinned == 0 {
 					return fmt.Errorf("意图 #%d 本次运行已通过 steer_work 纠偏 %d 次（已达上限）：请勿继续传纸条微操。若目标具高价值且已有正向原语但快模型打不穿，请直接调用 escalate_work(intent_id=%d, target_profile_id, reason) 原地换强模型接力；否则请 NO_CHANGE 放行或 kill_work 止损", intentID, cnt, intentID)
 				}
-				return fmt.Errorf("意图 #%d（已升档强模型）本次运行已通过 steer_work 纠偏 %d 次（已达上限）：请勿继续微操，直接 NO_CHANGE 放行、kill_work 止损或用 update_playbook 标 parked 释放算力", intentID, cnt)
+				return fmt.Errorf("意图 #%d（已升档强模型）本次运行已通过 steer_work 纠偏 %d 次（已达上限）：请勿继续微操，直接 NO_CHANGE 放行、kill_work 止损或在 <planner_memo> 记 PARKED 释放算力", intentID, cnt)
 			}
 			if !tm.lastSteerAt.IsZero() && now.Sub(tm.lastSteerAt) < plannerSteerCooldown {
 				rem := int((plannerSteerCooldown - now.Sub(tm.lastSteerAt)).Seconds())
@@ -1676,23 +1676,21 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				}
 			}
 		}
-		// Match newly persisted facts against parked hypotheses' revisit_condition.
+		// Match newly persisted facts against parked branches in PLANNER_MEMO.md (and legacy PLAYBOOK.json).
 		if r.Kind == "tool_result" && !r.IsError && (r.Tool == "record_fact" || r.Tool == "report_finding") && e.m != nil && strings.TrimSpace(e.m.dir) != "" {
 			taskDir := filepath.Join(e.m.dir, "tasks", t.ID)
-			if pb, err := agent.LoadPlaybook(taskDir); err == nil {
-				if hits := agent.MatchParkedRevisitConditions(pb, r.Summary+" "+r.Detail); len(hits) > 0 {
-					var notices []string
-					for _, h := range hits {
-						key := strings.ToLower(h.TargetID + "\x00" + h.Path)
-						if notifiedRevisits[key] {
-							continue
-						}
-						notifiedRevisits[key] = true
-						notices = append(notices, fmt.Sprintf("%s（路径：%s，条件：%s）", h.TargetID, h.Path, h.RevisitCondition))
+			if hits := agent.MatchTaskParkedConditions(taskDir, r.Summary+" "+r.Detail); len(hits) > 0 {
+				var notices []string
+				for _, h := range hits {
+					key := strings.ToLower(h.TargetID + "\x00" + h.Path)
+					if notifiedRevisits[key] {
+						continue
 					}
-					if len(notices) > 0 {
-						t.NotifyRevisitTriggered("新事实命中挂起分支重开条件：" + strings.Join(notices, "；"))
-					}
+					notifiedRevisits[key] = true
+					notices = append(notices, fmt.Sprintf("%s（路径：%s，条件：%s）", h.TargetID, h.Path, h.RevisitCondition))
+				}
+				if len(notices) > 0 {
+					t.NotifyRevisitTriggered("新事实命中挂起分支重开条件：" + strings.Join(notices, "；"))
 				}
 			}
 			e.maybeTriggerDreamer(ctx, t)

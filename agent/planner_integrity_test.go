@@ -25,7 +25,7 @@ func TestPlannerIntegrityRoleAndFinalReview(t *testing.T) {
 			"list_goals": true, "prove_goal": true, "planner_decision": true,
 			"add_intent": !final, "steer_work": !final, "kill_work": !final,
 			ExtendTaskDeadlineToolName: !final, "record_asset_note": !final,
-			"update_playbook": !final, "retract_fact": !final,
+			"update_playbook": false, "retract_fact": !final,
 			"add_task_scope": false, "add_company_scope": false, "report_finding": false,
 			"unknown_write": false,
 		} {

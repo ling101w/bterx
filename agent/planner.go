@@ -211,7 +211,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；S 级核心资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（高可信区交接磁盘文件与客观终端输出，旧 WORKPAD 包在低可信 Nonce 围栏内仅作路径参考）；或 steer_work / 换正交面 / update_playbook 标 parked 释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（高可信区交接磁盘文件与客观终端输出，旧 WORKPAD 包在低可信 Nonce 围栏内仅作路径参考）；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {
@@ -369,7 +369,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 
 ## 3. 防假阴性、去重与 L0 记忆
 - **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中只代表窄范围失败边界，除非确定性反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁写“此路不通/已穷尽”封死高价值面。
-- **去重与挂起**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅在出现新机理时重派。` + "`update_playbook`" + ` 仅在阶段变更、新增全局规则或挂起分支时调用（非每轮必调），电报体短写，` + "`parked`" + ` 须填 2~4 个逗号分隔唤醒词 ` + "`revisit_condition`" + `。
+- **去重与滚动备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅在出现新机理时重派。无需单独调记账工具——仅当主线、全局踩坑或挂起项有变化时，在本轮回复末尾用 ` + "`<planner_memo>...</planner_memo>`" + ` 基于最新客观 ` + "`graph_overview`" + ` 覆写 ≤600 字（挂起行写 ` + "`PARKED: target | 路径断点 | 唤醒词1, 唤醒词2`" + `，新事实命中即自动唤醒）；无变化不必输出，系统自动沿用。
 
 ## 4. 队列兜底、续时与验收
 - **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
@@ -535,23 +535,35 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				lead = "本轮为定时巡检唤醒，且当前无 open/running 意图：请核对目标，派发未覆盖的新方向，或调 planner_decision 如实说明阻塞原因。"
 			}
 		}
-		// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变以保 Prefix Cache；
-		// 每次唤醒把最新 PLAYBOOK.json 尾挂在最新事件快照消息尾部（并自动刷新 shared_index 与清理已解决目标）。
-		playbook, prunedTargets, _ := ReconcilePlaybook(p.workDir, taskDir, ts)
+		// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变；
+		// 每次唤醒把最新滚动备忘 PLANNER_MEMO.md（若无则兼容旧 PLAYBOOK.json）尾挂在快照末尾。
+		memo, _ := LoadPlannerMemo(taskDir)
+		var memoTail string
+		if memo != "" {
+			memoTail = renderPlannerMemoTail(memo, BuildSharedIndex(p.workDir, taskDir))
+		} else if pb, prunedTargets, _ := ReconcilePlaybook(p.workDir, taskDir, ts); pb.Phase != "" || len(pb.GlobalRules) > 0 || len(pb.Hypotheses) > 0 {
+			memoTail = renderPlaybookTail(pb, prunedTargets) + "\n（后续更新直接在回复末尾用 <planner_memo>...</planner_memo> 覆写，无需调用记账工具。）"
+		} else {
+			memoTail = renderPlannerMemoTail("", BuildSharedIndex(p.workDir, taskDir))
+		}
 		input = lead + env.intro() + "\n\n" +
 			env.wrap("situational_overview", situational) +
 			"\n\n请按系统纪律完成本轮决策（达成目标调 prove_goal；健康推进无告警直接结束）。\n" +
-			env.wrap("playbook", renderPlaybookTail(playbook, prunedTargets))
+			env.wrap("planner_memo", memoTail)
 	}
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	_, _, err = captureRun(ctx, opts, input,
+	var finalText string
+	finalText, _, err = captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
 			}
 		})
+	if !tc.Final && err == nil {
+		_, _ = PersistPlannerMemoFromReply(taskDir, finalText)
+	}
 	tsx.goalMu.Lock()
 	defer tsx.goalMu.Unlock()
 	if err != nil || !tsx.GoalMet {
