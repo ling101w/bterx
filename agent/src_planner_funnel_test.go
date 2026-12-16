@@ -13,32 +13,26 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolNames["TodoWrite"] {
 		t.Fatal("TodoWrite must be removed from plannerToolNames (in-memory todos retired)")
 	}
-	if !plannerToolNames[TriageAssetsToolName] {
-		t.Fatalf("%s missing from plannerToolNames", TriageAssetsToolName)
+	if plannerToolNames[TriageAssetsToolName] {
+		t.Fatalf("%s must be removed from plannerToolNames (semantic S/A/B/C funnel retired)", TriageAssetsToolName)
 	}
-	if !plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
-		t.Fatal("triage_assets must be allowed in normal rounds and blocked in final review")
+	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
+		t.Fatal("triage_assets must not be exposed to planner")
 	}
-	for _, forbidden := range []string{"用 Bash", "1–2 次 curl", "TodoWrite"} {
+	for _, forbidden := range []string{"用 Bash", "1–2 次 curl", "TodoWrite", TriageAssetsToolName, "unscored_inbox"} {
 		if strings.Contains(plannerDefaultTmpl, forbidden) {
-			t.Fatalf("plannerDefaultTmpl still contains contradictory legacy phrase %q", forbidden)
+			t.Fatalf("plannerDefaultTmpl still contains retired phrase %q", forbidden)
 		}
 	}
-	for _, want := range []string{TriageAssetsToolName, "unscored_inbox", "cross_asset_clues", "revisit_condition"} {
+	for _, want := range []string{"cross_asset_clues", "revisit_condition", EscalateWorkToolName} {
 		if !strings.Contains(plannerDefaultTmpl, want) {
-			t.Fatalf("plannerDefaultTmpl missing SRC funnel guidance %q", want)
+			t.Fatalf("plannerDefaultTmpl missing guidance %q", want)
 		}
 	}
-	// Verify BuiltinToolSeeds exposes triage_assets.
-	found := false
 	for _, seed := range BuiltinToolSeeds() {
 		if seed.Key == TriageAssetsToolName {
-			found = true
-			break
+			t.Fatalf("%s must not be exposed in BuiltinToolSeeds", TriageAssetsToolName)
 		}
-	}
-	if !found {
-		t.Fatalf("%s missing from BuiltinToolSeeds", TriageAssetsToolName)
 	}
 }
 
@@ -105,36 +99,33 @@ func TestBuildLayeredChainViewSemanticTriageAndCrossAssetClues(t *testing.T) {
 
 	chain, inbox := buildLayeredChainView(nil, facts, nil, nil, anchors, nil, assetMeta, untested, triage)
 
-	// Unscored asset 104 lands in unscored_inbox; triaged assets do not.
-	if len(inbox) != 1 || inbox[0].AssetID != 104 || inbox[0].StatusCode != 401 {
-		t.Fatalf("unexpected unscored_inbox: %+v", inbox)
+	// Semantic triage funnel is retired: unscored_inbox is always empty and chain_view
+	// preserves untested assets alongside active/fact branches without S/A/B/C gating.
+	if len(inbox) != 0 {
+		t.Fatalf("expected empty unscored_inbox after funnel retirement, got %+v", inbox)
 	}
-	// Ignored asset 103 must be pruned from chain_view.
+	// Legacy ignored assets remain pruned from chain_view for backward compatibility.
 	for _, b := range chain {
 		if b.AssetID == 103 {
 			t.Fatalf("ignored asset #103 leaked into chain_view: %+v", b)
 		}
 	}
-	// S-tier asset 101 must outrank newer C-tier asset 102 inside chain_view.
-	pos101, pos102 := -1, -1
-	for i, b := range chain {
+	found101, found104 := false, false
+	for _, b := range chain {
 		if b.AssetID == 101 {
-			pos101 = i
-			if b.ValueTier != AssetTierS || b.ValueReason != "核心订单与多租户接口" {
-				t.Fatalf("missing semantic tier on branch #101: %+v", b)
-			}
+			found101 = true
 			for _, rf := range b.RecentFacts {
 				if strings.Contains(rf, "[triage:") {
 					t.Fatalf("triage internal node leaked into RecentFacts: %v", b.RecentFacts)
 				}
 			}
 		}
-		if b.AssetID == 102 {
-			pos102 = i
+		if b.AssetID == 104 && b.Stage == "untested" && b.StatusCode == 401 {
+			found104 = true
 		}
 	}
-	if pos101 < 0 || pos102 < 0 || pos101 >= pos102 {
-		t.Fatalf("expected S-tier #101 (pos=%d) ranked ahead of C-tier #102 (pos=%d): %+v", pos101, pos102, chain)
+	if !found101 || !found104 {
+		t.Fatalf("expected assets #101 and untested #104 in chain_view: %+v", chain)
 	}
 
 	// Cross-asset clues must pin #10 (JWT/order_id) and #70 (WAF note), skipping #61 (triage).
@@ -246,9 +237,9 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 		t.Fatalf("ProveGoal must reject asset_triage node #%d, got err=%v res=%+v", id2, err, proofRes)
 	}
 
-	// 4. add_intent with lane=deep, check_in_minutes=20, and inline asset_value_tier persists all fields.
+	// 4. add_intent with lane=deep and check_in_minutes=20 persists cleanly.
 	addRes, err := ts.addIntent().Call(t.Context(), json.RawMessage(fmt.Sprintf(
-		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","budget_tier":"deep","check_in_minutes":20,"asset_value_tier":"S","asset_value_reason":"支付主链路"}`,
+		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","budget_tier":"deep","check_in_minutes":20}`,
 		aHigh,
 	)), nil)
 	if err != nil || addRes.IsError {

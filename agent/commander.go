@@ -512,9 +512,9 @@ func (t *ToolSet) unexploredBacklogHints() []string {
 			if eligible > 0 {
 				sample := strings.Join(labels, "、")
 				if sample != "" {
-					hints = append(hints, fmt.Sprintf("仍有 %d 个未评级/高价值未测资产（如 %s；若为静态噪音请用 triage_assets 标 ignore 剪枝）", eligible, sample))
+					hints = append(hints, fmt.Sprintf("仍有 %d 个未测资产（如 %s；可用 list_untested_assets 查看）", eligible, sample))
 				} else {
-					hints = append(hints, fmt.Sprintf("仍有 %d 个未评级/高价值未测资产（可用 list_untested_assets 查看或 triage_assets 剪枝）", eligible))
+					hints = append(hints, fmt.Sprintf("仍有 %d 个未测资产（可用 list_untested_assets 查看）", eligible))
 				}
 			}
 		}
@@ -842,10 +842,9 @@ func buildLayeredChainView(
 		}
 	}
 
-	// Classify exploration stage, separate Planner-unscored assets into a
-	// dedicated unscored_inbox, drop Planner-ignored noise (unless live/finding),
-	// and rank chain_view by urgency -> Planner semantic tier (S>A>B>C) -> recency.
-	var urgent, unscored, ranked []*chainBranch
+	// Classify exploration stage and rank chain_view purely by urgency ->
+	// activity/finding priorityScore -> recency (no S/A/B/C semantic funnel).
+	var urgent, untested, ranked []*chainBranch
 	for _, b := range branches {
 		if b.Stage == "" {
 			switch {
@@ -864,8 +863,8 @@ func buildLayeredChainView(
 		if b.ValueTier == AssetTierIgnore && len(b.ActiveIntents) == 0 && len(b.Findings) == 0 && !b.HasAlerts {
 			continue
 		}
-		if b.AssetID > 0 && b.ValueTier == "" && len(b.ActiveIntents) == 0 && (b.Stage == "untested" || b.Stage == "recon_only") {
-			unscored = append(unscored, b)
+		if b.AssetID > 0 && len(b.ActiveIntents) == 0 && (b.Stage == "untested" || b.Stage == "recon_only") {
+			untested = append(untested, b)
 		}
 		switch {
 		case b.HasAlerts || b.HasUnverifiedFact:
@@ -880,9 +879,6 @@ func buildLayeredChainView(
 			if s[i].HasAlerts != s[j].HasAlerts {
 				return s[i].HasAlerts
 			}
-			if assetTierRank(s[i].ValueTier) != assetTierRank(s[j].ValueTier) {
-				return assetTierRank(s[i].ValueTier) > assetTierRank(s[j].ValueTier)
-			}
 			if s[i].priorityScore != s[j].priorityScore {
 				return s[i].priorityScore > s[j].priorityScore
 			}
@@ -892,12 +888,8 @@ func buildLayeredChainView(
 			return s[i].Scope < s[j].Scope
 		})
 	}
-	sortBySemanticValue := func(s []*chainBranch) {
+	sortByPriority := func(s []*chainBranch) {
 		sort.Slice(s, func(i, j int) bool {
-			ri, rj := assetTierRank(s[i].ValueTier), assetTierRank(s[j].ValueTier)
-			if ri != rj {
-				return ri > rj
-			}
 			if s[i].priorityScore != s[j].priorityScore {
 				return s[i].priorityScore > s[j].priorityScore
 			}
@@ -916,24 +908,12 @@ func buildLayeredChainView(
 		})
 	}
 	sortByUrgency(urgent)
-	sortBySemanticValue(ranked)
-	sortByRecency(unscored)
+	sortByPriority(ranked)
+	sortByRecency(untested)
 
 	const totalCap = 12
 	const urgentQuota = 4
 	const danglingQuota = 3
-	const unscoredInboxCap = 6
-
-	if len(unscored) > 0 {
-		capN := len(unscored)
-		if capN > unscoredInboxCap {
-			capN = unscoredInboxCap
-		}
-		unscoredInbox = make([]chainBranch, 0, capN)
-		for _, b := range unscored[:capN] {
-			unscoredInbox = append(unscoredInbox, *b)
-		}
-	}
 
 	selected := make([]chainBranch, 0, totalCap)
 	seen := map[string]bool{}
@@ -952,11 +932,11 @@ func buildLayeredChainView(
 		}
 	}
 	take(urgent, urgentQuota)
-	take(unscored, danglingQuota)
+	take(untested, danglingQuota)
 	take(ranked, totalCap)
 	take(urgent, totalCap)
-	take(unscored, totalCap)
-	return selected, unscoredInbox
+	take(untested, totalCap)
+	return selected, nil
 }
 
 // extractCrossAssetClues surfaces up to cap confirmed, non-retracted facts that

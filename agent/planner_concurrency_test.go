@@ -134,7 +134,7 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 }
 
 func TestObserverFirstAndAntiFalseNegativeDiscipline(t *testing.T) {
-	for _, want := range []string{"NO_CHANGE", "首棒保护期", "Rare Action", "≤900 字", "此路不通"} {
+	for _, want := range []string{"NO_CHANGE", "首棒保护期", "平衡克制", "escalate_work", "≤900 字", "此路不通"} {
 		if !strings.Contains(plannerCommanderInstruction, want) {
 			t.Fatalf("plannerCommanderInstruction missing %q", want)
 		}

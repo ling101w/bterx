@@ -744,13 +744,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
-	triageMap, _ := t.ts.AssetTriageMap()
-	chain, unscoredInbox := buildLayeredChainView(all, factNodes, vulnNodes, edges, nodeAnchors, tmByIntent, assetMeta, untestedMeta, triageMap)
+	chain, _ := buildLayeredChainView(all, factNodes, vulnNodes, edges, nodeAnchors, tmByIntent, assetMeta, untestedMeta, nil)
 	if len(chain) > 0 {
 		out["chain_view"] = chain
-	}
-	if len(unscoredInbox) > 0 {
-		out["unscored_inbox"] = unscoredInbox
 	}
 	if clues := extractCrossAssetClues(factNodes, nodeAnchors, 8); len(clues) > 0 {
 		out["cross_asset_clues"] = clues
@@ -1339,11 +1335,9 @@ type intentItem struct {
 	RunSeconds       json.RawMessage    `json:"run_seconds"`
 	Lane             string             `json:"lane"`
 	HostLock         *bool              `json:"host_lock"`
-	TargetHost       string             `json:"target_host"`
-	CheckInMinutes   json.RawMessage    `json:"check_in_minutes"`
-	AssetValueTier   string             `json:"asset_value_tier"`
-	AssetValueReason string             `json:"asset_value_reason"`
-	IdempotencyKey   string             `json:"idempotency_key"`
+	TargetHost     string          `json:"target_host"`
+	CheckInMinutes json.RawMessage `json:"check_in_minutes"`
+	IdempotencyKey string          `json:"idempotency_key"`
 }
 
 // intentDedupSignature computes a stable deduplication signature for active
@@ -1452,10 +1446,6 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if err != nil {
 		return 0, err
 	}
-	assetTier, err := NormalizeAssetValueTier(it.AssetValueTier)
-	if err != nil {
-		return 0, err
-	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
@@ -1545,12 +1535,6 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if checkInMin > 0 {
 		payload["check_in_minutes"] = checkInMin
 	}
-	if assetTier != "" && len(anchors) > 0 {
-		reason := truncateRunes(strings.TrimSpace(it.AssetValueReason), 140)
-		for _, aid := range anchors {
-			_, _ = t.ts.UpsertAssetTriage(aid, assetTier, reason, "planner")
-		}
-	}
 	if len(parents) == 0 {
 		if origin, _ := t.ts.OriginFactID(); origin > 0 {
 			parents = []int64{origin}
@@ -1583,8 +1567,6 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"host_lock":          map[string]any{"type": "boolean", "description": "可选：显式覆盖同 Host 互斥锁（lane=deep 默认 true，recon 默认 false）"},
 			"target_host":        str("可选：主目标主机/域名（未传时自动从 asset_ids 解析），用于同 Host 互斥锁与 WAF 冷却避让"),
 			"check_in_minutes":   intp("可选：自定义无进展复查闹钟间隔（5~60 分钟）；到点且期间无新确认事实时唤醒规划者自主拍板，运行时不替你做策略决定"),
-			"asset_value_tier":   map[string]any{"type": "string", "enum": []string{AssetTierS, AssetTierA, AssetTierB, AssetTierC, AssetTierIgnore}, "description": "可选：顺手给 asset_ids 写入语义 SRC 价值评级（S/A/B/C/ignore）"},
-			"asset_value_reason": str("可选：配合 asset_value_tier 的一句话语义依据"),
 			"idempotency_key":    str("可选：幂等派单键；若本任务已有相同键或完全相同的活跃意图（open/running/paused），直接复用已有意图不重复派单"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2771,7 +2753,6 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// active breakthrough deadlines within bounded caps.
 		t.retractFactTool(),
 		t.recordAssetNoteTool(),
-		t.triageAssetsTool(),
 		t.updatePlaybookTool(),
 		t.extendTaskDeadlineTool(),
 	}

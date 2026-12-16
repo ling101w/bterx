@@ -718,21 +718,21 @@ func (s *Server) seedPlannerDeadlineTool() {
 	}
 }
 
-// seedSRCPlannerTools binds SRC P1/P2 tools (triage_assets, escalate_work,
-// materials vault, and downstream reporter/retester verification tools) on
-// existing databases and refreshes their schemas.
+// seedSRCPlannerTools binds active SRC tools (escalate_work, materials vault,
+// downstream reporter/retester verification tools) and unbinds retired
+// triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v4"
+	const flag = "src_planner_funnel_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
 	_ = s.m.pg.AddAgentToToolBinding("planner", []string{
-		agent.TriageAssetsToolName,
 		agent.EscalateWorkToolName,
 		agent.ListMaterialsToolName,
 		"diff_identity",
 	})
+	_ = s.m.pg.RemoveAgentFromTool("planner", agent.TriageAssetsToolName)
 	_ = s.m.pg.AddAgentToToolBinding("worker", []string{
 		agent.ListMaterialsToolName,
 		agent.GetMaterialToolName,
@@ -750,7 +750,6 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity"})
 	_ = s.m.pg.RemoveAgentFromTool("worker", agent.VerifyPoCToolName)
 	refreshKeys := map[string]bool{
-		agent.TriageAssetsToolName:  true,
 		agent.EscalateWorkToolName:  true,
 		agent.ListMaterialsToolName: true,
 		agent.GetMaterialToolName:   true,
@@ -947,7 +946,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v4"
+	const flag = "planner_prompt_src_commander_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
