@@ -1929,15 +1929,8 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录正向观察（指纹/入口/凭据/拓扑）及客观失败边界。\n"+
-		"⚠️反假阴性红线：未命中或试探失败时，**严禁**写‘此路不通/已穷尽/不存在/不可利用/勿再试’类绝对否定结论；必须客观写清‘已试 X、观察到 Y、未达成 Z（失败边界）’，防止误封后续复核路线。\n"+
-		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
-		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
-		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
-		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出；observed 或高影响声明缺少 evidence/evidence_activity_id 会自动降级为 unverified。\n"+
-		"  · asset_note=true 可将确认的同资产特征/踩坑（如 WAF 规则、HTTP 200 假阳性、真实鉴权方式）标为资产级共享备注，后续同资产 Worker 会自动收到。\n"+
-		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
-		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
+	return t.writeExpTool("record_fact", "将探索事实/结论写入探索图并关联 intent_id（正向观察或客观失败边界）。\n"+
+		"规则：同一轮多个观察合并为一条事实（summary 一句概括 + detail 放细节，仅彼此独立结论用 facts 数组）；附一行简洁 evidence（observed 缺少 evidence 会自动降级为 unverified）与 confidence（observed|inferred）；未命中/失败只写窄范围失败边界，禁写绝对否定；可复用资产特征/WAF 踩坑设 asset_note=true 并传 asset_ids。",
 		obj(map[string]any{
 			"facts":                map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/evidence_activity_id/confidence/asset_note/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":              str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
@@ -2460,7 +2453,7 @@ func traceSteps(acts []db.Activity) []map[string]any {
 // few specific steps. Thinking steps are excluded everywhere.
 func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
-		"查看某条意图(work)的【执行过程】（区别于 get_worker_output 只给最终结论）。三种用法：\n"+
+		"查看某条意图(work)的执行过程与输出。三种用法：\n"+
 			"① 只传 intent_id → 返回该 work 每一步的摘要流（summary≤100字，含 step_id；只是动作轮廓，不含完整输出）；\n"+
 			"② intent_id + q → 只返回命中关键字的步骤摘要（在摘要和完整输出里都搜；仍只给 summary，要看内容用③）；\n"+
 			"③ intent_id + step_ids → 返回这些步骤的完整内容(detail)；一次最多取 5 个，超出只返回前 5 个并在 notice/omitted_step_ids 里告知未取的。\n"+
@@ -2737,12 +2730,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(), t.escalateWorkTool(),
 		t.listMaterialsTool(),
 		// A planner cannot create its own findings or widen the task scope.
-		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
-		t.listCompanies(),
 		// list_assets：规划时按 DSL 检索全资产库（配合 list_untested_assets 的"范围内未测"视角，
 		// 补上"按域名/指纹/端口/状态码等条件在整库里查"的能力）。
 		t.listAssets(),

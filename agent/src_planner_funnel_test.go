@@ -19,6 +19,19 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
 		t.Fatal("triage_assets must not be exposed to planner")
 	}
+	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity"} {
+		if plannerToolNames[pruned] || plannerToolAllowed(pruned, false) || plannerToolAllowed(pruned, true) {
+			t.Fatalf("pruned redundant planner tool %q must not be allowed", pruned)
+		}
+	}
+	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
+		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" {
+			t.Fatalf("pruned redundant tool %q still in PlannerTools()", tool.Name())
+		}
+	}
+	if len([]rune(plannerDefaultTmpl+plannerDispatchInstruction+plannerCommanderInstruction)) > 2200 {
+		t.Fatalf("planner system prompt regressed above compact budget: %d runes", len([]rune(plannerDefaultTmpl+plannerDispatchInstruction+plannerCommanderInstruction)))
+	}
 	for _, forbidden := range []string{"用 Bash", "1–2 次 curl", "TodoWrite", TriageAssetsToolName, "unscored_inbox"} {
 		if strings.Contains(plannerDefaultTmpl, forbidden) {
 			t.Fatalf("plannerDefaultTmpl still contains retired phrase %q", forbidden)

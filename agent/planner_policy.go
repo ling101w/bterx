@@ -18,14 +18,13 @@ import (
 // worker-steering tools. This also closes SDK-injected command/network paths.
 var plannerToolNames = map[string]bool{
 	"graph_overview": true, "list_findings": true, "list_facts": true, "node_detail": true,
-	"expand_digest": true, "get_worker_output": true, "get_worker_trace": true, WorkpadGetToolName: true,
-	"search_all_worker_traces": true, "list_worker_traces": true, "list_goals": true,
+	"expand_digest": true, "get_worker_trace": true, WorkpadGetToolName: true,
+	"search_all_worker_traces": true, "list_goals": true,
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
-	"steer_work": true, "list_companies": true,
-	"list_assets":          true,
+	"steer_work": true, "list_assets": true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, L0 playbook, bounded deadline extension, read-only identity diff).
-	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true, "diff_identity": true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, L0 playbook, bounded deadline extension).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, "update_playbook": true, ExtendTaskDeadlineToolName: true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
@@ -58,8 +57,8 @@ func plannerToolAllowed(name string, final bool) bool {
 	}
 	switch name {
 	case "graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
-		"get_worker_output", "get_worker_trace", WorkpadGetToolName, ListMaterialsToolName,
-		"search_all_worker_traces", "list_worker_traces", "list_goals",
+		"get_worker_trace", WorkpadGetToolName, ListMaterialsToolName,
+		"search_all_worker_traces", "list_goals",
 		"prove_goal", "goal_met", "planner_decision":
 		return true
 	}
@@ -68,47 +67,20 @@ func plannerToolAllowed(name string, final bool) bool {
 
 var plannerCachedReads = map[string]bool{
 	"list_facts": true, "list_goals": true, "expand_digest": true,
-	"get_worker_output": true, "get_worker_trace": true, "search_all_worker_traces": true,
+	"get_worker_trace": true, "search_all_worker_traces": true,
 }
 
-const plannerDispatchInstruction = `
-【先派发、再深挖】你只负责规划与核对，不运行命令、不访问目标。已有具备前提、未被覆盖的方向时，先 add_intent 交给 worker，明确入口/假设、验证目标和停止条件，然后再继续规划。不要创建“planner 自执行/禁止 worker 领取”的意图。
-队列完全为空时，最多进行六次不同的宽泛历史检索；定点 node_detail 等证据读取仍可使用。准备好就派发；证据不足、前提未到位或已经没有合理方向时，调用 planner_decision 如实说明原因和缺少条件，再结束本轮。不能为了非空队列编造方向。
-重复查询在证据未变化时返回前次 tool_use_id 与短摘要；完整原结果已在本轮上下文中。不要为读取相同内容更换 JSON 字段顺序或改写同义查询。`
+const plannerDispatchInstruction = ""
 
+// plannerCommanderInstruction is the code-owned runtime guardrails tail
+// appended when !tc.Final. Strategic guidance lives once in plannerDefaultTmpl
+// to avoid multi-layer prompt echo; this tail preserves only hard mechanical
+// invariants even if the editable DB prompt body is customized.
 const plannerCommanderInstruction = `
 
-【SRC 战略调度官纪律（跨资产串联 + 静默观测 + 零策略闹钟自主拍板）】
-0. **静默观测优先（NO_CHANGE > 记账 > 纠偏/换代）**：
-   - 当高价值 ` + "`deep`" + ` 主攻意图仍在健康推进（无探针告警、无无进展复查闹钟）时，**默认保持静默（NO_CHANGE）**，不打断 Worker、不把同一主目标切碎成微意图；**首棒保护期**内给予 Worker 完整端到端自主权。
-   - **` + "`steer_work`" + ` 与 ` + "`escalate_work`" + ` 明确分工（平衡克制）**：
-     · ` + "`steer_work`" + ` **只保留高杠杆客观同步**（跨 Worker 刚挖到新源站 IP、有效凭据/Token、刚证实的绕过规则或避免重复撞车的范围变更，单条 ≤200 字，同意图冷却 2 分钟、单次运行最多 3 次）；**禁止拿 ` + "`steer_work`" + ` 催进度/催写 fact/教命令行工具用法**。
-     · 一旦高价值目标上的默认快模型拿到正向原语却打不穿、或多次受阻/卡在复查闹钟，**不要反复 ` + "`steer_work`" + ` 传纸条**，直接调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地换强模型接力。
-1. **多路线并进与广深平衡**：
-   - 面对多主机/多根域范围时，首轮应并行覆盖本质不同的路线（核心业务、开放接口、独立运营/供应链/边缘别名域等），避免把全部算力砸在单一高防护主站上空转；发现高含金量线索后立即用 ` + "`lane=\"deep\"`" + ` 纵深突破。
-2. **先看跨资产线索（` + "`cross_asset_clues`" + `）与墓碑，严禁绝对否定封矿（Anti-False-Negative 纪律）**：
-   - 重点关注 ` + "`cross_asset_clues`" + `（有效凭据/Session、JS 泄露内部接口、WAF 绕过规则、多资产关联线索），优先派发能够把单点线索串联升级成高危漏洞的意图。
-   - 对 ` + "`recent_stopped_intents`" + ` 与 ` + "`retracted_facts`" + ` 留墓碑的死路不原地重派；但无论本轮还是来自关联历史任务的 **inherited=true** 事实，只直接复用已验证的正向原语，**禁止凭单次失败/未命中/超时写下“此路不通/已穷尽/不存在/勿再试”类绝对否定结论**——未证实边界一律按 **inconclusive（可复核）** 处理。
-3. **零策略无进展闹钟自主拍板（` + "`progress_checkin`" + `）**：
-   - 运行时只提供客观遥测（` + "`running_seconds`" + ` / ` + "`since_last_progress_seconds`" + ` / ` + "`tool_calls_since_progress`" + ` / ` + "`workpad_digest`" + `）和复查闹钟（可在 ` + "`add_intent`" + ` 自定 ` + "`check_in_minutes`" + `，5~60m），**由你全权决定下一步**：
-     · 核查时优先以 ` + "`get_worker_trace`" + ` 里的客观终端输出为准，避免轻信快模型在 WORKPAD 中的主观否定；
-     · 若 Worker 正在推进有价值的深度分析 → 直接 ` + "`NO_CHANGE`" + ` 放行；
-     · 若是**高价值目标且已有正向原语但默认快模型打不穿** → 优先调用 **` + "`escalate_work(intent_id, target_profile_id, reason)`" + `** 原地切强模型接力（高可信区交接客观终端返回与工作目录文件，旧 ` + "`WORKPAD.json`" + ` 包在低可信 Nonce 围栏内仅作路径参考）；
-     · 若方向跑偏或陷入原地死胡同 → ` + "`steer_work`" + `、` + "`kill_work`" + `（写清 reason 留墓碑）+ 换正交视角，或用 ` + "`update_playbook`" + ` 标为 ` + "`parked`" + `（写清 ` + "`checkpoint`" + ` 与 ` + "`revisit_condition`" + `）释放算力。
-   - **执行控制与证据修订分离**：` + "`steer_work`" + ` / ` + "`kill_work`" + ` 仅用于控制执行；发现假阳性或存疑事实时，用 ` + "`retract_fact`" + ` 修订证据状态并保留理由与历史（绝非删除键，默认不自动杀下游意图），再按返回的 ` + "`dependent_active_intent_ids`" + ` 显式决定是否 ` + "`steer_work`" + ` 或 ` + "`kill_work`" + `。
-4. **双车道并发与防封控（` + "`lane`" + ` + ` + "`worker_slots.idle`" + `）**：
-   - **Recon 车道（` + "`lane=\"recon\"`" + `、` + "`budget_tier=\"quick\"`" + `、默认快模型）**：面向广度去噪、指纹与 JS 抽取，可充分利用 ` + "`worker_slots.idle`" + ` 跨不同 Host 并行铺开；
-   - **Deep 车道（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `、默认 ` + "`host_lock=true`" + `）**：面向高价值系统的深度业务/越权/利用链攻坚，引擎自动执行同 Host 互斥（避免多 Worker 互踢测试账号或打爆 WAF）；单目标深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁为凑并发拆碎同一目标。
-   - **按需升档，勿开局全线预锁强模型**：首轮摸底可先用默认快模型低成本拉出正向原语与接口边界，一旦卡壳或触发闹钟再用 ` + "`escalate_work`" + ` 把强模型精准砸在有肉的突破点上；仅对已证实复杂的核心链直接 ` + "`pinned_profile_id`" + ` 起步。
-5. **同资产共享、物料库与精简挂起（` + "`record_asset_note`" + ` + ` + "`list_materials`" + ` + ` + "`PLAYBOOK`" + `）**：
-   - 确认可复用的本任务资产特征（如 WAF 触发规则、软报错特征、鉴权头规范）后，用 ` + "`record_asset_note`" + ` 锚定到 ` + "`asset_ids`" + `；可用 ` + "`list_materials`" + ` 查任务物料/凭据库脱敏目录。派 ` + "`add_intent`" + ` 时**不要手抄大段备注或凭据正文**，Worker 开工会自动看到 1 行目录索引并按需调工具拉取。
-   - ` + "`update_playbook`" + ` 仅存黑板未覆盖的 3 类非重叠信息（` + "`phase`" + `、` + "`global_rules`" + `、` + "`parked`" + ` 挂起项），且**一律用高密度电报体短写**（禁写长句/流水账）：
-     · ` + "`phase`" + ` ≤24 字，例：` + "`deep_push(pay+ops)`" + `；
-     · ` + "`global_rules`" + ` ≤60 字/条，例：` + "`*.corp.test WAF>10rps->429, use low-rate JSON`" + `；
-     · ` + "`parked`" + ` 项填短语：` + "`target_id=\"pay.corp.test\"`" + `、` + "`path=\"cross-tenant export IDOR\"`" + `、` + "`checkpoint=\"/api/v2/export 401 anon\"`" + `、` + "`revisit_condition=\"second_account,valid_session\"`" + `（2~4 个逗号分隔短唤醒暗号词，新事实命中即自动唤醒你复开）。
-6. **精简翻图往返与端到端紧凑交接（≤900 字）**：
-   - 优先直接依据预取的 ` + "`graph_overview`" + `（含 ` + "`workpad_digest`" + `、` + "`cross_asset_clues`" + `）决策，仅在存在告警、结论冲突或需核验原始证据时定点下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
-   - **端到端长命攻坚**：对高价值目标优先派端到端长意图（` + "`lane=\"deep\"`" + `、` + "`budget_tier=\"deep\"`" + `）；换代/补刀交接严格控制在 **≤900 字** 内，只保留“已验证正向原语 + 已试窄失败边界 + 与上一棒明确不同的正交切入角度”。临近任务截止且在跑 Worker 已进入明确提取收尾时，可调 ` + "`extend_task_deadline`" + ` 申请有限续时。`
+【运行时硬性纪律（代码层强制）】
+- 先派发再深挖，绝不自执行或创建“禁止 worker 领取”的意图；空队列时宽泛历史检索最多 6 次（定点 ` + "`node_detail`" + ` 不限），未变动的重复查询只返回前次引用。
+- 探索节点与资产按任务隔离（忽略非本任务资产）；仅在有实际状态变更时调 ` + "`update_playbook`" + `，健康在跑无告警默认 ` + "`NO_CHANGE`" + `，空队列且缺前提时调 ` + "`planner_decision`" + ` 说明，禁止凑数。`
 
 type plannerRoundPolicy struct {
 	mu             sync.Mutex
@@ -556,7 +528,7 @@ func (t *plannerCachedTool) Call(ctx context.Context, in json.RawMessage, tc *ac
 		return actool.Result{}, err
 	}
 	revision := c.revision
-	if c.traceRevision != nil && (t.Name() == "get_worker_output" || t.Name() == "get_worker_trace" || t.Name() == "search_all_worker_traces") {
+	if c.traceRevision != nil && (t.Name() == "get_worker_trace" || t.Name() == "search_all_worker_traces") {
 		revision = c.traceRevision
 	}
 	rev, err := revision(ctx)

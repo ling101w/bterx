@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v5"
+	const flag = "src_planner_funnel_v6"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -730,15 +730,23 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("planner", []string{
 		agent.EscalateWorkToolName,
 		agent.ListMaterialsToolName,
-		"diff_identity",
 	})
-	_ = s.m.pg.RemoveAgentFromTool("planner", agent.TriageAssetsToolName)
+	// Unbind retired or overlapping tools from planner to reduce tool-selection overhead.
+	for _, k := range []string{
+		agent.TriageAssetsToolName,
+		"get_worker_output",
+		"list_companies",
+		"diff_identity",
+	} {
+		_ = s.m.pg.RemoveAgentFromTool("planner", k)
+	}
 	_ = s.m.pg.AddAgentToToolBinding("worker", []string{
 		agent.ListMaterialsToolName,
 		agent.GetMaterialToolName,
 		agent.SaveMaterialToolName,
 		"diff_identity",
 	})
+	_ = s.m.pg.RemoveAgentFromTool("worker", "get_finding_traffic")
 	_ = s.m.pg.AddAgentToToolBinding("mainagent", []string{
 		agent.ListMaterialsToolName,
 		agent.GetMaterialToolName,
@@ -758,6 +766,8 @@ func (s *Server) seedSRCPlannerTools() {
 		"add_intent":                true,
 		"update_playbook":           true,
 		"report_finding":            true,
+		"record_fact":               true,
+		"get_worker_trace":          true,
 	}
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if !refreshKeys[seed.Key] {
@@ -946,7 +956,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v5"
+	const flag = "planner_prompt_src_commander_v6"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -976,7 +986,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
+	const flag = "worker_prompt_compact_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

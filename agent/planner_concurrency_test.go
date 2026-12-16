@@ -30,14 +30,15 @@ func TestPlannerCompactOverviewPreservesWorkerSlots(t *testing.T) {
 }
 
 func TestCommanderAndWorkerEfficiencyGuidance(t *testing.T) {
-	if !strings.Contains(plannerCommanderInstruction, "worker_slots.idle") {
-		t.Fatal("plannerCommanderInstruction missing idle worker slot guidance")
+	plannerPrompt := plannerDefaultTmpl + plannerCommanderInstruction
+	if !strings.Contains(plannerPrompt, "worker_slots.idle") {
+		t.Fatal("planner prompt missing idle worker slot guidance")
 	}
-	if !strings.Contains(plannerCommanderInstruction, "精简翻图往返") {
-		t.Fatal("plannerCommanderInstruction missing reduced trace-polling guidance")
+	if !strings.Contains(plannerPrompt, "精简翻图往返") {
+		t.Fatal("planner prompt missing reduced trace-polling guidance")
 	}
-	if !strings.Contains(plannerCommanderInstruction, ExtendTaskDeadlineToolName) {
-		t.Fatal("plannerCommanderInstruction missing extend_task_deadline guidance")
+	if !strings.Contains(plannerPrompt, ExtendTaskDeadlineToolName) {
+		t.Fatal("planner prompt missing extend_task_deadline guidance")
 	}
 	if !strings.Contains(workerDefaultTmpl, "批量化脚本验证") {
 		t.Fatal("workerDefaultTmpl missing batched script execution guidance")
@@ -106,8 +107,9 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 		t.Fatalf("pre_deadline trigger missing expected guidance: %s", trig)
 	}
 
-	if !strings.Contains(plannerCommanderInstruction, "inherited=true") || !strings.Contains(plannerCommanderInstruction, "inconclusive") {
-		t.Fatal("plannerCommanderInstruction missing cross-pass inherited negative-conclusion guard")
+	plannerPrompt := plannerDefaultTmpl + plannerCommanderInstruction
+	if !strings.Contains(plannerPrompt, "inherited=true") || !strings.Contains(plannerPrompt, "inconclusive") {
+		t.Fatal("planner prompt missing cross-pass inherited negative-conclusion guard")
 	}
 
 	withoutRelated := renderGraphOverview(map[string]any{"frontier_open": 0})
@@ -128,15 +130,16 @@ func TestPreDeadlineTriggerAndInheritedPoisonGuard(t *testing.T) {
 	if !strings.Contains(escTrig, "无进展复查闹钟") || !strings.Contains(escTrig, "escalate_work") || !strings.Contains(escTrig, "NO_CHANGE") {
 		t.Fatalf("progress_checkin trigger missing expected guidance: %s", escTrig)
 	}
-	if !strings.Contains(plannerCommanderInstruction, "端到端长命攻坚") || !strings.Contains(plannerCommanderInstruction, "progress_checkin") {
-		t.Fatal("plannerCommanderInstruction missing end-to-end mission & progress_checkin guidance")
+	if !strings.Contains(plannerPrompt, "端到端长命攻坚") || !strings.Contains(plannerPrompt, "progress_checkin") {
+		t.Fatal("planner prompt missing end-to-end mission & progress_checkin guidance")
 	}
 }
 
 func TestObserverFirstAndAntiFalseNegativeDiscipline(t *testing.T) {
+	plannerPrompt := plannerDefaultTmpl + plannerCommanderInstruction
 	for _, want := range []string{"NO_CHANGE", "首棒保护期", "平衡克制", "escalate_work", "≤900 字", "此路不通"} {
-		if !strings.Contains(plannerCommanderInstruction, want) {
-			t.Fatalf("plannerCommanderInstruction missing %q", want)
+		if !strings.Contains(plannerPrompt, want) {
+			t.Fatalf("planner prompt missing %q", want)
 		}
 	}
 	for _, want := range []string{"Bootstrap", "已试 X、观察到 Y、未达成 Z", "此路不通"} {
@@ -145,7 +148,7 @@ func TestObserverFirstAndAntiFalseNegativeDiscipline(t *testing.T) {
 		}
 	}
 	spec := workerArtifactSpec("/tmp/run")
-	for _, want := range []string{"任务目录隔离红线", ".tool-results/", "已试 X、观察到 Y、未达成 Z"} {
+	for _, want := range []string{"中间产物输出规约", "隔离红线", ".tool-results/", "delegate_subtask"} {
 		if !strings.Contains(spec, want) {
 			t.Fatalf("workerArtifactSpec missing %q", want)
 		}
