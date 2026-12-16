@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -87,12 +88,14 @@ type Worker struct {
 	// directly into bterx's multi-profile LLM selection and llm_usage metering.
 	cfgResolver   WorkerConfigResolver
 	usageRecorder WorkerUsageRecorder
-	skillDir      string // optional host skill directory passed to native pi via --skill
+	llmProxy      http.Handler // optional Go-managed LLM HTTP proxy for external runtimes (e.g. pi)
+	skillDir      string       // optional host skill directory passed to native pi via --skill
 	verifier      *evidence.Verifier
 }
 
 func (w *Worker) SetConfigResolver(fn WorkerConfigResolver) { w.cfgResolver = fn }
 func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)   { w.usageRecorder = fn }
+func (w *Worker) SetLLMProxy(h http.Handler)                { w.llmProxy = h }
 func (w *Worker) SetSkillDir(dir string)                    { w.skillDir = strings.TrimSpace(dir) }
 func (w *Worker) SetVerifier(v *evidence.Verifier)          { w.verifier = v }
 

@@ -649,6 +649,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	wk.SetSubtaskProvider(s.subtaskFastProvider)     // delegate_subtask 默认走快模型，减轻旗舰上下文与费用
 	wk.SetConfigResolver(workerRuntime.activeProfileConfig)
+	wk.SetLLMProxy(workerRuntime.piLLMProxyHandler())
 	wk.SetUsageRecorder(s.recordExternalLLMUsage)
 	wk.SetSkillDir(s.skillDir)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
@@ -775,6 +776,7 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetConstraintInject(s.constraintInjectWorker)
 	worker.SetSubtaskProvider(s.subtaskFastProvider)
 	worker.SetConfigResolver(runtime.activeProfileConfig)
+	worker.SetLLMProxy(runtime.piLLMProxyHandler())
 	worker.SetUsageRecorder(s.recordExternalLLMUsage)
 	worker.SetSkillDir(s.skillDir)
 	bundle.pinnedWorkers[id] = worker

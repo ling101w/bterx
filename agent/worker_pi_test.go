@@ -730,3 +730,106 @@ for line in sys.stdin:
 		t.Fatalf("expected ReasonModelError with 4055, got reason=%q err=%v", reason2, err2)
 	}
 }
+
+func TestPiWorkerRoutesLLMThroughGoBridgeWithoutDiskAPIKey(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(workDir, "runs", "t1", "i11")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		proxyMu     sync.Mutex
+		proxyPath   string
+		proxyAuth   string
+		proxyAPIKey string
+	)
+	proxyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyMu.Lock()
+		proxyPath = r.URL.Path
+		proxyAuth = r.Header.Get("Authorization")
+		proxyAPIKey = r.Header.Get("x-api-key")
+		proxyMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	// Fake pi inspects models.json on disk (verifying real API key is NOT leaked)
+	// and posts to the local /llm/chat/completions proxy using models.json baseUrl + apiKey.
+	fakePi := filepath.Join(tmp, "fake-pi-proxy")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+agent_dir = os.environ["PI_CODING_AGENT_DIR"]
+models = json.load(open(os.path.join(agent_dir, "models.json")))
+prov = models["providers"]["bterx"]
+assert "sk-real-secret-key" not in json.dumps(models), models
+assert prov["baseUrl"].endswith("/llm"), prov["baseUrl"]
+assert prov["apiKey"] == os.environ["BTERX_BRIDGE_TOKEN"], prov["apiKey"]
+
+# Unauthorized call must be rejected with 401
+try:
+    urllib.request.urlopen(urllib.request.Request(prov["baseUrl"] + "/chat/completions", data=b"{}", method="POST"), timeout=5)
+    raise AssertionError("expected 401")
+except urllib.error.HTTPError as e:
+    assert e.code == 401, e.code
+
+# Authorized call reaches Go llmProxy with stripped /llm prefix and stripped bridge token
+req = urllib.request.Request(
+    prov["baseUrl"] + "/chat/completions",
+    data=b'{"model":"deepseek-v4.1-flash"}',
+    headers={"Authorization": "Bearer " + prov["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as r:
+    assert r.status == 200
+    assert json.loads(r.read().decode())["ok"] is True
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id", "")
+    print(json.dumps({"id": cid, "type": "response", "command": ctype, "success": True}), flush=True)
+    if ctype == "prompt":
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "proxy ok"}]}}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	w := NewWorker(nil, "deepseek-v4.1-flash", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "https://upstream.example/v1",
+			APIKey:  "sk-real-secret-key",
+			Model:   "deepseek-v4.1-flash",
+		}, "DeepSeek-V4.1-Flash", true
+	})
+	w.SetLLMProxy(proxyHandler)
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 11, Payload: json.RawMessage(`{"summary":"test pi llm proxy"}`)}
+	reason, _, err := w.executeWithPi(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		nil, nil, func(db.Activity) {},
+		runDir, "exp1-worker-i11", "", "", "", "", "sys", "go", 15*time.Second, settleWrapUpPrompt,
+	)
+	if err != nil || reason != harness.ReasonCompleted {
+		t.Fatalf("executeWithPi with LLM proxy failed: reason=%q err=%v", reason, err)
+	}
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	if proxyPath != "/chat/completions" {
+		t.Fatalf("expected stripped path /chat/completions, got %q", proxyPath)
+	}
+	if proxyAuth != "" || proxyAPIKey != "" {
+		t.Fatalf("bridge auth headers must be stripped before delegating to llmProxy, got auth=%q key=%q", proxyAuth, proxyAPIKey)
+	}
+}
