@@ -378,6 +378,83 @@ func TestPiBridgeCheckpointAndJSExtensionHooks(t *testing.T) {
 	}
 }
 
+func TestPiCheckpointIsolatesIntentAndAssetScopePG(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("pi-checkpoint-isolation", "验证压缩检查点按意图与资产隔离", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	as := d.Assets()
+	assetA, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://a.example.test", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetB, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://b.example.test", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	es := d.Exploration(task.ExplorationID)
+	intentAID, err := es.AddIntent(map[string]any{"summary": "审计 a.example.test", "asset_ids": []int64{assetA}}, 5, []int64{assetA}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentBID, err := es.AddIntent(map[string]any{"summary": "审计 b.example.test", "asset_ids": []int64{assetB}}, 5, []int64{assetB}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Yielded fact on assetA with concrete evidence (MUST appear with evidence).
+	factA, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "a.example.test 暴露 /api/v1/export 接口",
+		"evidence":   "curl -s https://a.example.test/api/v1/export -> 401 {\"err\":\"need token\"}",
+		"confidence": "observed",
+	}, 0, db.StateFactConfirmed, "worker-a", []int64{assetA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(intentAID, db.RelYields, factA)
+
+	// Unrelated noisy recon fact on assetB (MUST NOT pollute Worker A checkpoint).
+	factBNoise, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "b.example.test 首页返回静态营销页 200 OK",
+		"confidence": "observed",
+	}, 0, db.StateFactConfirmed, "worker-b", []int64{assetB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(intentBID, db.RelYields, factBNoise)
+
+	// High-leverage cross-asset clue on assetB (JWT/WAF bypass — SHOULD appear under cross-asset clues).
+	factBClue, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "b.example.test 拿到有效 Bearer JWT 跨站复用凭据",
+		"confidence": "observed",
+	}, 0, db.StateFactConfirmed, "worker-b", []int64{assetB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(intentBID, db.RelYields, factBClue)
+
+	intentA, err := es.GetNode(intentAID)
+	if err != nil || intentA == nil {
+		t.Fatalf("GetNode(intentA): %v", err)
+	}
+	cp := buildPiCheckpoint(es, intentA, t.TempDir())
+	if !strings.Contains(cp, "a.example.test 暴露 /api/v1/export") || !strings.Contains(cp, "need token") {
+		t.Fatalf("expected intentA fact and evidence in checkpoint:\n%s", cp)
+	}
+	if strings.Contains(cp, "静态营销页") {
+		t.Fatalf("unrelated assetB noisy fact leaked into Worker A checkpoint:\n%s", cp)
+	}
+	if !strings.Contains(cp, "跨资产高杠杆线索") || !strings.Contains(cp, "Bearer JWT") {
+		t.Fatalf("expected high-leverage cross-asset clue preserved in separate section:\n%s", cp)
+	}
+}
+
 func TestPiFreshRelayAndResumeSessionDetection(t *testing.T) {
 	workDir := t.TempDir()
 	sid := WorkerRelaySessionID(1, 7, 0)

@@ -840,16 +840,72 @@ func (b *piBridgeServer) toolNames() []string {
 // buildPiCheckpoint deterministically synthesizes a structured compaction
 // checkpoint directly from live bterx facts, findings, and WORKPAD.json so long
 // pi sessions never lose verified progress to lossy LLM prose summarization.
+// Facts and findings are scoped to the current intent and its anchored assets
+// (plus up to 5 high-leverage cross-asset clues from other lanes) so concurrent
+// workers on unrelated hosts never pollute each other's compaction checkpoints.
 // Returns "" when no structured state exists yet (letting pi use its default).
 func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) string {
 	var findings []*db.Node
 	var facts []*db.Node
+	var anchors map[int64][]int64
+	yielded := map[int64]bool{}
+	parents := map[int64]bool{}
+	intentAssets := map[int64]bool{}
+	if intent != nil {
+		for _, aid := range intentAssetIDs(intent) {
+			if aid > 0 {
+				intentAssets[aid] = true
+			}
+		}
+	}
 	if ts != nil && ts.ID() > 0 {
-		if f, err := ts.ListByKind(db.KindFinding, 25); err == nil {
+		if f, err := ts.ListByKind(db.KindFinding, 30); err == nil {
 			findings = f
 		}
-		if fc, err := ts.ListByKind(db.KindFact, 40); err == nil {
+		if fc, err := ts.ListByKind(db.KindFact, 100); err == nil {
 			facts = fc
+		}
+		if intent != nil && intent.ID > 0 {
+			if edges, err := ts.Edges(5000); err == nil {
+				for _, e := range edges {
+					if e.Rel == db.RelYields && e.From == intent.ID {
+						yielded[e.To] = true
+					}
+					if (e.Rel == db.RelDerivedFrom || e.Rel == db.RelSpawns) && e.To == intent.ID {
+						parents[e.From] = true
+					}
+				}
+			}
+		}
+		idSet := make(map[int64]bool, len(findings)+len(facts)+1)
+		if intent != nil && intent.ID > 0 {
+			idSet[intent.ID] = true
+		}
+		for _, n := range findings {
+			if n != nil && n.ID > 0 {
+				idSet[n.ID] = true
+			}
+		}
+		for _, n := range facts {
+			if n != nil && n.ID > 0 {
+				idSet[n.ID] = true
+			}
+		}
+		if len(idSet) > 0 {
+			ids := make([]int64, 0, len(idSet))
+			for id := range idSet {
+				ids = append(ids, id)
+			}
+			if m, err := ts.NodeAssets(ids); err == nil {
+				anchors = m
+				if intent != nil && intent.ID > 0 {
+					for _, aid := range anchors[intent.ID] {
+						if aid > 0 {
+							intentAssets[aid] = true
+						}
+					}
+				}
+			}
 		}
 	}
 	var wp Workpad
@@ -860,12 +916,70 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 			hasWorkpad = true
 		}
 	}
-	if len(findings) == 0 && len(facts) == 0 && !hasWorkpad {
+
+	hasScopeAnchor := intent != nil && (len(intentAssets) > 0 || len(yielded) > 0 || len(parents) > 0)
+	inScope := func(n *db.Node) bool {
+		if n == nil {
+			return false
+		}
+		if !hasScopeAnchor {
+			return true
+		}
+		if yielded[n.ID] || parents[n.ID] {
+			return true
+		}
+		for _, aid := range anchors[n.ID] {
+			if intentAssets[aid] {
+				return true
+			}
+		}
+		return false
+	}
+
+	const (
+		maxLocalFindings = 15
+		maxLocalFacts    = 20
+		maxFallbackFacts = 12
+		maxCrossClues    = 5
+	)
+	var localFindings []*db.Node
+	for _, n := range findings {
+		if n == nil || n.State == "retracted" {
+			continue
+		}
+		if inScope(n) && len(localFindings) < maxLocalFindings {
+			localFindings = append(localFindings, n)
+		}
+	}
+
+	var localFacts, otherFacts []*db.Node
+	localFactCap := maxLocalFacts
+	if !hasScopeAnchor {
+		localFactCap = maxFallbackFacts
+	}
+	for _, n := range facts {
+		if n == nil || n.State == "retracted" || isAssetTriagePayload(n.Payload) {
+			continue
+		}
+		if inScope(n) {
+			if len(localFacts) < localFactCap {
+				localFacts = append(localFacts, n)
+			}
+		} else {
+			otherFacts = append(otherFacts, n)
+		}
+	}
+	var crossClues []map[string]any
+	if hasScopeAnchor && len(otherFacts) > 0 {
+		crossClues = extractCrossAssetClues(otherFacts, anchors, maxCrossClues)
+	}
+
+	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && !hasWorkpad {
 		return ""
 	}
 
 	var b strings.Builder
-	b.WriteString("# bterx Worker 确定性进度检查点（生成自黑板与 WORKPAD，非自由对话摘要）\n")
+	b.WriteString("# bterx Worker 确定性进度检查点（按当前意图与同资产隔离生成，非自由对话摘要）\n")
 	if intent != nil {
 		b.WriteString(fmt.Sprintf("\n## 当前意图\n- intent_id: #%d\n", intent.ID))
 		if sum := strings.TrimSpace(intentSummaryText(intent)); sum != "" {
@@ -876,12 +990,9 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		}
 	}
 
-	if len(findings) > 0 {
-		b.WriteString(fmt.Sprintf("\n## 已确认发现（findings，最新 %d 条）\n", len(findings)))
-		for _, n := range findings {
-			if n == nil || n.State == "retracted" {
-				continue
-			}
+	if len(localFindings) > 0 {
+		b.WriteString(fmt.Sprintf("\n## 本意图 / 同资产已确认发现（%d 条）\n", len(localFindings)))
+		for _, n := range localFindings {
 			var p struct {
 				Summary  string `json:"summary"`
 				Title    string `json:"title"`
@@ -903,15 +1014,13 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		}
 	}
 
-	if len(facts) > 0 {
-		b.WriteString(fmt.Sprintf("\n## 已记录事实与失败边界（facts，最新 %d 条）\n", len(facts)))
-		for _, n := range facts {
-			if n == nil || n.State == "retracted" {
-				continue
-			}
+	if len(localFacts) > 0 {
+		b.WriteString(fmt.Sprintf("\n## 本意图 / 同资产已记录事实与失败边界（%d 条）\n", len(localFacts)))
+		for _, n := range localFacts {
 			var p struct {
 				Summary    string `json:"summary"`
 				Confidence string `json:"confidence"`
+				Evidence   string `json:"evidence"`
 			}
 			_ = json.Unmarshal(n.Payload, &p)
 			sum := strings.TrimSpace(p.Summary)
@@ -922,7 +1031,20 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 			if conf == "" {
 				conf = "observed"
 			}
-			b.WriteString(fmt.Sprintf("- #%d [%s] %s\n", n.ID, conf, firstLine(sum, 220)))
+			if ev := strings.TrimSpace(p.Evidence); ev != "" {
+				b.WriteString(fmt.Sprintf("- #%d [%s] %s | evidence: %s\n", n.ID, conf, firstLine(sum, 220), firstLine(ev, 140)))
+			} else {
+				b.WriteString(fmt.Sprintf("- #%d [%s] %s\n", n.ID, conf, firstLine(sum, 220)))
+			}
+		}
+	}
+
+	if len(crossClues) > 0 {
+		b.WriteString(fmt.Sprintf("\n## 跨资产高杠杆线索（其他车道，最多 %d 条）\n", len(crossClues)))
+		for _, c := range crossClues {
+			id, _ := c["id"].(int64)
+			sum, _ := c["summary"].(string)
+			b.WriteString(fmt.Sprintf("- #%d %s\n", id, firstLine(sum, 180)))
 		}
 	}
 

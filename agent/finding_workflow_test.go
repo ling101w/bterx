@@ -65,4 +65,18 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 	if len(out) != 0 || def.FindingGuidance != "" {
 		t.Fatal("reintroduced disabled tool or its guidance")
 	}
+
+	// Verify findingIDGuidance is injected ONCE in system prompt guidance and
+	// NOT duplicated across every read/report tool description.
+	ToolResolve = nil
+	out, def, cleanup = AugmentTools(t.Context(), "worker", []actool.CoreTool{ts.listFindings(), ts.nodeDetail(), ts.addFinding()})
+	defer cleanup()
+	if strings.Count(def.FindingGuidance, "漏洞编号约定") != 1 {
+		t.Fatalf("expected findingIDGuidance once in system guidance, got count=%d", strings.Count(def.FindingGuidance, "漏洞编号约定"))
+	}
+	for _, tool := range out {
+		if strings.Contains(tool.Description(), "漏洞编号约定") {
+			t.Fatalf("tool %s description duplicated findingIDGuidance", tool.Name())
+		}
+	}
 }
