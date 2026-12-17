@@ -178,17 +178,36 @@ func TestV2PlannerExplicitToolBudgetAndIndependentReviewerContractPG(t *testing.
 	if !selfProve.IsError || !strings.Contains(selfProve.Flatten(), RequestGoalReviewToolName) {
 		t.Fatalf("expected planner self prove_goal blocked, got: %+v", selfProve)
 	}
-	reqRes, err := plannerTS.requestGoalReviewTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"summary":"已核对高危实锤"}`, goalID, findID)), nil)
+	reqRes, err := plannerTS.requestGoalReviewTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"extra_evidence_ids":[%d],"summary":"已核对高危实锤并覆盖目标范围，申请关任务"}`, goalID, findID, findID)), nil)
 	if err != nil || reqRes.IsError || captured.GoalID != goalID || captured.EvidenceID != findID {
 		t.Fatalf("request_goal_review failed: err=%v res=%+v captured=%+v", err, reqRes, captured)
 	}
 
-	// 3. Independent Reviewer ToolSet rejects or approves cleanly (and has zero dispatch tools).
+	// 3. Independent task-closing Reviewer is strictly read-only + verdict-only (zero Bash/verify_poc/dispatch/material tools, includes list_untested_assets).
 	revTS := NewToolSet(es, "reviewer")
+	seenTools := map[string]bool{}
 	for _, tool := range revTS.ReviewerTools() {
+		seenTools[tool.Name()] = true
 		switch tool.Name() {
-		case "add_intent", "kill_work", "steer_work", EscalateWorkToolName, "report_finding", "record_fact":
-			t.Fatalf("ReviewerTools must not include dispatch/execution write tool %q", tool.Name())
+		case "Bash", "bash", VerifyPoCToolName, "add_intent", "kill_work", "steer_work", EscalateWorkToolName, "report_finding", "record_fact", GetMaterialToolName, SaveMaterialToolName:
+			t.Fatalf("ReviewerTools must not include execution/dispatch/secret tool %q", tool.Name())
+		}
+	}
+	if !seenTools["list_untested_assets"] || !seenTools["expand_digest"] || !seenTools["prove_goal"] || !seenTools[RejectGoalReviewToolName] {
+		t.Fatalf("ReviewerTools missing expected read-only/verdict tools: %+v", seenTools)
+	}
+	// Hard PreToolUse allowlist blocks execution tools like Bash & verify_poc, permits read-only traffic_get.
+	hooks := reviewerReadOnlyHooks()
+	for _, blocked := range []string{"Bash", VerifyPoCToolName, "add_intent", GetMaterialToolName} {
+		isBlocked, msg, _ := hooks.PreToolUse(t.Context(), blocked, []byte(`{}`))
+		if !isBlocked {
+			t.Fatalf("expected reviewerReadOnlyHooks to block %q, got msg=%q", blocked, msg)
+		}
+	}
+	for _, allowed := range []string{"list_untested_assets", "traffic_get", "get_worker_trace", "prove_goal", RejectGoalReviewToolName} {
+		isBlocked, msg, _ := hooks.PreToolUse(t.Context(), allowed, []byte(`{}`))
+		if isBlocked {
+			t.Fatalf("expected reviewerReadOnlyHooks to allow %q, got blocked=%v msg=%q", allowed, isBlocked, msg)
 		}
 	}
 	rejRes, err := revTS.rejectGoalReviewTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"reason":"缺少跨账号读回流量","missing_evidence":"账号B越权响应包"}`, goalID)), nil)

@@ -229,7 +229,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "dreamer_advice":
 			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证或撤回冲突事实。", ev.Detail))
 		case "goal_review_result":
-			b.WriteString(fmt.Sprintf("\n- 【独立 Reviewer 验收反馈】%s —— 若目标被驳回，请针对缺失证据派发补证意图或调整方向，补齐后再调 request_goal_review。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【结案把关官（Reviewer）反馈】%s —— 若被驳回，请针对缺口/遗漏面继续派单补测，新增已确认证据后再调 request_goal_review 申请关任务。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
@@ -382,7 +382,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 ## 4. 队列兜底、续时与独立验收
 - **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
 - **有限续时**：临近截止且在跑 Worker 处于明确突破收尾时，可调 ` + "`extend_task_deadline`" + `。
-- **独立验收**：发现目标已被本任务 ` + "`confirmed`" + ` 证据满足时（若含严重级别要求先核对 ` + "`list_findings`" + `），调 ` + "`request_goal_review`" + ` 交独立 Reviewer 核验裁决（不得自行拍板通过）；若被驳回则按缺口补证。`
+- **结案把关**：认为目标已达成、准备关闭任务时（先核对 ` + "`list_findings`" + ` 与覆盖面），调 ` + "`request_goal_review`" + ` 交纯只读独立 Reviewer 把关（不得自行拍板关闭）；被驳回则按缺口补测。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
@@ -556,9 +556,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		} else {
 			memoTail = renderPlannerMemoTail("", BuildSharedIndex(p.workDir, taskDir))
 		}
+		goalCloseHint := "达成目标调 prove_goal"
+		if tsx.requireIndependentReview {
+			goalCloseHint = "达成目标准备关任务时调 request_goal_review"
+		}
 		input = lead + env.intro() + "\n\n" +
 			env.wrap("situational_overview", situational) +
-			"\n\n请按系统纪律完成本轮决策（达成目标调 prove_goal；健康推进无告警直接结束）。\n" +
+			"\n\n请按系统纪律完成本轮决策（" + goalCloseHint + "；健康推进无告警直接结束）。\n" +
 			env.wrap("planner_memo", memoTail)
 	}
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再

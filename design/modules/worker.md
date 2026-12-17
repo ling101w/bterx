@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-围绕领到的单条探索意图，在隔离目录 `<workDir>/tasks/<taskID>/i<intentID>/` 内端到端自主推进“指纹/入口采集 → JS 与配置分析 → 批量脚本探测 → 漏洞验证与纵深利用”，边发现边增量写回黑板，达成目标或走完可行变体后再收尾。同时，`v2` 起独立 Reviewer 验收官也直接复用本模块的 Pi RPC / Norma 双运行时，在全新隔离目录内执行独立验收。
+围绕领到的单条探索意图，在隔离目录 `<workDir>/tasks/<taskID>/i<intentID>/` 内端到端自主推进“指纹/入口采集 → JS 与配置分析 → 批量脚本探测 → 漏洞验证与纵深利用”，边发现边增量写回黑板，达成目标或走完可行变体后再收尾。同时，`v2` 的独立结案 Reviewer 也复用 `Worker` 持有的 LLM Provider 与会话封装，在进程内以**纯只读模式**执行关任务把关。
 
 ## 2. 输入
 
@@ -27,12 +27,12 @@
 | 大输出溢出 | `>24KB` 落 `.tool-results/`（头 600 + 尾 400 预览） | SDK `ToolOutputDir` 落 `cmd-output/` |
 | 上下文压缩 | `session_before_compact` 调本地 `/checkpoint` 走确定性 `buildPiCheckpoint`（按意图/同资产隔离 + 含 `briefs/asset_<id>.md` 尾部，不再注入 `WORKPAD`） | `compactionConfig` / 可选 `noa` |
 | 实时时间感知 | `tool_result` 在 `PostToolUse` 审计之后追加 `⏱ 现在(UTC+8) HH:MM` | 仅 System Prompt 启动时间 |
-| Reviewer 复用（`v2`） | `Worker.ReviewGoal` 复用 Pi RPC（新目录 `review-g<goalID>-<ts>` + Reviewer 专属工具与提示词） | `Worker.ReviewGoal` 同样支持回退到 Norma |
+| Reviewer 复用（`v2`） | 独立结案把关官不启 Pi 子进程、零 Bash/联网，直接进程内纯只读复用 `Worker` 的 Provider 与 `agentcore.NewSession` | 同左（`Worker.ReviewGoal`，硬限只读工具白名单 + `prove_goal`/`reject_goal_review`） |
 
 ## 5. 上下游依赖关系
 
 - **上游**：`server/engine.go` (`runIntent`)、`server/reviewer.go` (`Engine.RequestGoalReview`)、`agent/budget.go`、`agent/asset_brief.go`
-- **下游**：`server/pi_llm_proxy.go`（Pi 模型请求）、`guard/` & `intercept/`（PreToolUse 门禁）、`agent/tools.go` & `tools_insert.go`（写黑板/资产）、`evidence/verifier.go`（Reviewer 模式按需 `verify_poc`）、`agent/subtask.go`（1 层快模型副手 `delegate_subtask`）
+- **下游**：`server/pi_llm_proxy.go`（Pi 模型请求）、`guard/` & `intercept/`（PreToolUse 门禁）、`agent/tools.go` & `tools_insert.go`（写黑板/资产）、`agent/subtask.go`（1 层快模型副手 `delegate_subtask`）
 
 ## 6. 核心实现映射
 

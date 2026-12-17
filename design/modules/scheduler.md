@@ -25,11 +25,12 @@
    - `steer_work` 带 2m 冷却与单意图 3 次硬上限；
    - `escalate_work` 原地终止弱模型、保留意图 ID 与工作目录文件，切换目标 `pinned_profile_id` 强模型并标记 `_handoff.terminal_only=true` 重新入队（`v2` 不再注入弱模型 `WORKPAD`）；
    - `kill_work` 中止运行并记录墓碑，防止原地重派死路。
-5. **独立 Reviewer 单飞验收调度（`server/reviewer.go` · `v2` 新增）**：
-   - Planner 调用 `request_goal_review` 时由 `Engine.RequestGoalReview` 通过 `goalReviews sync.Map` 做按目标单飞去重，防止重复并发验收；
-   - 异步拉起独立隔离的 `Worker.ReviewGoal`（默认 40 次工具预算、8 分钟墙钟上限、全新隔离目录 `review-g<goalID>-<ts>`）；
-   - 若 Reviewer 调用 `prove_goal` 使目标变为 `met` 且全任务所有目标均已 `met`，调用 `completePlannerTask` 正式结案；
-   - 若 Reviewer 调用 `reject_goal_review`（或异常未通过），通过 `Task.NotifyGoalReviewResult` 附带缺失证据立即唤醒 Planner 继续补证。
+5. **独立 Reviewer 纯只读结案单飞调度与证据水位防拉锯（`server/reviewer.go` · `v2` 新增）**：
+   - 仅在 Planner 宣布达成目标准备关闭任务（调用 `request_goal_review`）时触发；`Engine.RequestGoalReview` 通过 `goalReviews sync.Map` 按目标单飞去重；
+   - **证据水位防拉锯（`goalReviewTracks`）**：驳回后记录当前黑板已确认事实+漏洞总数，若 Planner 未新增任何确认证据就立刻重复提审，直接在 Go 层拒回（0 Token）；复审达到 ≥2 次时提示 Reviewer 聚焦硬性未达标项避免细枝末节拉锯；
+   - 异步拉起进程内纯只读隔离会话 `Worker.ReviewGoal`（默认最多 16 步、4 分钟超时，零 Bash/联网/`verify_poc`）；
+   - 若 Reviewer 调用 `prove_goal` 使目标变为 `met` 且全任务所有目标均已 `met`，调用 `completePlannerTask` 正式关闭任务；
+   - 若 Reviewer 调用 `reject_goal_review`，通过 `Task.NotifyGoalReviewResult` 附带缺口与未测方向立即唤醒 Planner 继续推进。
 6. **重启与运行期孤儿/僵尸意图智能对账**：
    - 运行期：`reconcileZombieIntentsThrottled` 定期调用 `ReconcileZombieIntents` 对账僵尸 `running` 意图；
    - 服务重启：`server/server.go` 先调用 `s.engine.ReconcileZombieIntents(t, 0)`（已产出结论/事实的孤儿直接收口为 `done` 避免重跑，未产出的回退 `open` 并写审计记录），再保留 `ResetRunningIntents()` 作为时钟偏移兜底。
@@ -52,7 +53,7 @@
 | 启动孤儿智能对账 | `server/server.go` | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | Pi 本地 LLM 并发闸门与重试 | `server/pi_llm_proxy.go` | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
-| Agent/Tool 种子与 V2 迁移 | `server/orchestration.go` | `src_planner_funnel_v9`, `planner_prompt_src_commander_v9`, `worker_prompt_compact_v7`, `reviewer` 预置 |
+| Agent/Tool 种子与 V2 迁移 | `server/orchestration.go` | `src_planner_funnel_v10`, `planner_prompt_src_commander_v10`, `worker_prompt_compact_v7`, `reviewer` 预置 |
 | 通用重试与看门狗 | `server/llmretry.go`, `server/watchdog.go` | `Watchdog` |
 
 ## 6. 关联约束与决策
@@ -62,5 +63,5 @@
 
 ## 7. 当前已知问题（`v2`）
 
-- 同一目标被独立 Reviewer 反复驳回时目前尚未加单目标最大验收次数冷却（待 [EXP-002](../experiments/EXP-002-v1-vs-v2.md) 观察是否需要补充）。
+- 证据水位防拉锯保护已落库（无新增确认证据直接拦截重复提审），实际 SRC 场景下的驳回率与拦截偷懒早停效果待 [EXP-002](../experiments/EXP-002-v1-vs-v2.md) 实测观察。
 - `TestFindingWorkflowAutoHintToPlannerAndSetting` 仍存在历史遗留失败（与本次改造无关）。

@@ -15,9 +15,9 @@ flowchart TD
     QGate -->|事件/闹钟/完成/验收驳回触发| Planner["Planner（统一任务指挥官）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
     Planner -->|add_intent(自定 tool_budget 30~600) / steer / kill / escalate| Engine
     Planner -->|极简三段备忘: 上轮要点/本轮动作/PARKED| Memo[("<taskDir>/PLANNER_MEMO.md")]
-    Planner -->|request_goal_review 申请验收| RevCoord["独立 Reviewer 调度<br/>server/reviewer.go"]
+    Planner -->|request_goal_review 申请关任务| RevCoord["独立 Reviewer 结案调度<br/>单飞 + 证据水位防拉锯<br/>server/reviewer.go"]
 
-    RevCoord -->|"全新隔离上下文 + 批判性提示词<br/>复用 Worker 运行时"| Reviewer["Reviewer 验收官<br/>agent/reviewer.go<br/>只读/流量/verify_poc/只读复现<br/>排他裁决 prove_goal / reject_goal_review"]
+    RevCoord -->|"全新隔离只读会话<br/>严禁执行命令或联网"| Reviewer["Reviewer 结案把关官<br/>agent/reviewer.go<br/>纯只读查黑板/资产覆盖/流量/轨迹<br/>排他裁决 prove_goal / reject_goal_review"]
     Reviewer -->|全部达标 -> completePlannerTask| Engine
     Reviewer -. 驳回含缺失证据 -> 唤醒 Planner .-> QGate
 
@@ -51,7 +51,7 @@ sequenceDiagram
     participant E as Engine (server/engine.go)
     participant P as Planner (agent/planner.go)
     participant W as Worker / Pi (agent/worker_pi.go)
-    participant R as Reviewer 验收官 (agent/reviewer.go)
+    participant R as Reviewer 结案把关官 (agent/reviewer.go)
     participant DB as PG 黑板 & 磁盘
 
     U->>G: 创建任务（目标 + 描述）
@@ -68,12 +68,12 @@ sequenceDiagram
     end
     W->>DB: 轮末自动汇总 findings/facts/目录真实产物写入 briefs/asset_<id>.md
 
-    P->>R: 认为目标已达成 -> request_goal_review(goal_id, evidence_id, summary)
-    R->>DB: 全新隔离会话核对目标、findings/trace/流量，按需 verify_poc 或只读复现
-    alt 核验通过
-        R->>E: prove_goal -> 标记 met；若全部目标 met 则完成任务
-    else 核验不通过
-        R->>P: reject_goal_review(reason, missing_evidence) -> 唤醒 Planner 补证
+    P->>R: 认为目标达成准备关任务 -> request_goal_review(goal_id, evidence_id, extra_evidence_ids, summary)
+    R->>DB: 全新纯只读会话核对目标原文、list_untested_assets 覆盖度、findings/trace/已录流量（严禁执行命令或发请求）
+    alt 达标且结案合理
+        R->>E: prove_goal -> 标记 met；若全部目标 met 则关闭任务
+    else 未达标或过早关任务
+        R->>P: reject_goal_review(reason, missing_evidence) -> 记录证据水位并唤醒 Planner 继续推进
     end
 ```
 
@@ -104,11 +104,11 @@ stateDiagram-v2
 | `cmd/artex/` | 入口与版本注入（构建须加 `-tags embedui`） | `main` |
 | `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账 | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
 | `server/engine.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收 | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
-| `server/reviewer.go` & `agent/reviewer.go` | 独立 Reviewer 验收官（复用 Worker 运行时、单飞调度、排他裁决） | `Engine.RequestGoalReview`, `Worker.ReviewGoal`, `requestGoalReviewTool`, `rejectGoalReviewTool` |
+| `server/reviewer.go` & `agent/reviewer.go` | 独立结案把关官（纯只读硬白名单、单飞 + 证据水位防拉锯、排他裁决） | `Engine.RequestGoalReview`, `Worker.ReviewGoal`, `reviewerReadOnlyHooks`, `requestGoalReviewTool`, `rejectGoalReviewTool` |
 | `server/supervisor_probe.go` | 零成本内存遥测、单行进展与工具预算透出、WAF 冷却、复查闹钟 | `intentTelemetry.observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner` |
 | `server/pi_llm_proxy.go` | Pi 子进程本地 Go LLM 代理、并发闸门、429 退避、配额切换 | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
 | `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + 严格原文引用校验） | `maybeTriggerDreamer`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
-| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V2 标志 `v9`/`v7` + `reviewer` 预置） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
+| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V2 标志 `v10`/`v7` + `reviewer` 预置） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
 | `agent/goals.go` | 目标拆解与轻量小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go` & `agent/planner_policy.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook | `plannerDefaultTmpl`, `plannerToolNames`, `plannerRoundPolicy` |
 | `agent/planner_memo.go` | 零工具极简三段备忘 `<planner_memo>` 与 `PARKED:` 唤醒 | `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
@@ -119,7 +119,7 @@ stateDiagram-v2
 | `agent/capture.go` | 执行轨迹记录与信号感知型智能摘要 | `smartToolResultSummary` |
 | `agent/data_envelope.go` | 单消息随机 Nonce 围栏，防目标数据反注入 | `newDataEnvelope` |
 | `agent/tools.go` & `agent/tools_insert.go` | 黑板与资产工具集（已退役 `WORKPAD` 工具；`prove_goal` 归属 Reviewer） | `graphOverviewData`, `addIntent`, `addFinding`, `insertAssets` |
-| `evidence/verifier.go` & `traffic/` | 纯 Go 确定性验真器（已挂入 Worker/Reviewer/Reporter）、身份差异比对、MITM 录包 | `Verifier.Verify`, `IdentityDiff` |
+| `evidence/verifier.go` & `traffic/` | 纯 Go 确定性验真器（归属下游 Reporter/Retester）、身份差异比对、MITM 录包 | `Verifier.Verify`, `IdentityDiff` |
 | `guard/` & `intercept/` | 范围守卫、静态 Shell/Python 分析与模型 Judge 审查 | `Guard`, `Interceptor` |
 | `db/` | PostgreSQL 表结构与探索/资产/流量/配置存储 | `db/schema.sql`, `ExplorationStore`, `AssetStore` |
 

@@ -20,8 +20,8 @@
   - `escalate_work`（原地换强模型接力，仅移交分层客观终端输出与目录真实文件，不再移交弱模型 `WORKPAD`）
   - `kill_work`（止损留墓碑）
 - **证据修订（`evidence_revision`）**：`retract_fact`（追加 `retraction_history`，默认不级联停下游）、`record_asset_note`
-- **目标验收申请（`goal_verification` · `v2`）**：
-  - 默认开启独立 Reviewer 时，Planner **禁用直接 `prove_goal`**，改为调用 `request_goal_review(goal_id, evidence_id, summary)` 提交独立验收；
+- **任务结案把关申请（`goal_verification` · `v2`）**：
+  - 默认开启独立纯只读 Reviewer 时，Planner **禁用直接 `prove_goal`**，准备宣布目标达成并关闭任务时调用 `request_goal_review(goal_id, evidence_id, extra_evidence_ids?, summary)` 提交结案把关；
   - 仅在显式设置 `ARTEX_INDEPENDENT_REVIEWER=0` 降级回退时，Planner 才恢复直接调用 `prove_goal`。
 - **其他**：`planner_decision`（缺前置挂起说明）、`extend_task_deadline`（临近截止有限续时）、回复末尾可选 `<planner_memo>...</planner_memo>`（零工具调用覆写 ≤600 字符，固定极简三段：`上轮要点 / 本轮动作 / PARKED:`）
 
@@ -54,4 +54,4 @@
 
 ## 8. 当前已知问题与待观测点（`v2`）
 
-- Planner 在真实 SRC 任务中自主填写的 `tool_budget`（30~600）分布是否合理、以及 `request_goal_review` 触发独立 Reviewer 后是否存在反复驳回拉锯，待 [EXP-002](../experiments/EXP-002-v1-vs-v2.md) 实测校准。
+- Planner 在真实 SRC 任务中自主填写的 `tool_budget`（30~600）分布是否合理、以及纯只读结案 Reviewer 在防止偷懒早停与控制误驳之间的平衡，待 [EXP-002](../experiments/EXP-002-v1-vs-v2.md) 实测校准。

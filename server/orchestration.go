@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v9"
+	const flag = "src_planner_funnel_v10"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -763,22 +763,35 @@ func (s *Server) seedSRCPlannerTools() {
 		agent.ParseScopeTargetsToolName,
 		agent.BatchImportScopeToolName,
 	})
-	// Independent Reviewer agent (reusing Worker runtime) owns prove_goal, reject_goal_review, verify_poc, and read-only evidence/traffic tools.
+	// Independent task-closing Reviewer agent: strictly read-only blackboard/asset/traffic/trace + verdict tools only.
+	const reviewerDesc = "独立于 Planner 与执行 Worker 的任务结案/目标达成把关官：仅基于黑板、资产覆盖、已录流量与轨迹做纯只读把关（禁止执行命令或向目标发请求），排他裁决 prove_goal 或 reject_goal_review。"
 	if exist, _ := s.m.pg.GetAgentByKey("reviewer"); exist == nil {
-		if a, err := s.m.pg.CreateAgent("reviewer", "独立目标验收官", "独立于 Planner 与执行 Worker 的验收官：复用 Worker 运行时与只读/复现/裁决工具集，对目标达成申请做通过或驳回裁决。"); err == nil && a != nil {
+		if a, err := s.m.pg.CreateAgent("reviewer", "独立结案把关官", reviewerDesc); err == nil && a != nil {
 			if tmpl := agent.BuiltinPromptSeeds()["reviewer"]; tmpl != "" {
 				_ = s.m.pg.SeedPromptIfEmpty(a.ID, tmpl)
 			}
 		}
+	} else {
+		_, _ = s.m.pg.Exec(`UPDATE agents SET name=$1, description=$2, updated_at=now() WHERE id=$3`, "独立结案把关官", reviewerDesc, exist.ID)
+		if tmpl := agent.BuiltinPromptSeeds()["reviewer"]; tmpl != "" {
+			if cur, err := s.m.pg.CurrentPrompt(exist.ID); err == nil && cur != tmpl {
+				_, _ = s.m.pg.ResetPromptToDefault(exist.ID, tmpl)
+			}
+		}
 	}
 	_ = s.m.pg.AddAgentToToolBinding("reviewer", []string{
-		"graph_overview", "list_goals", "list_findings", "list_facts", "node_detail",
-		"get_worker_trace", "search_all_worker_traces", "list_assets",
-		agent.ListMaterialsToolName, agent.GetMaterialToolName,
-		agent.VerifyPoCToolName, "diff_identity",
-		"traffic_search", "traffic_get", "traffic_blob",
+		"graph_overview", "list_goals", "list_findings", "list_facts", "node_detail", "expand_digest",
+		"get_worker_trace", "search_all_worker_traces", "list_assets", "list_untested_assets",
+		"diff_identity", "traffic_search", "traffic_get", "traffic_blob",
 		"prove_goal", agent.RejectGoalReviewToolName,
 	})
+	for _, k := range []string{
+		agent.VerifyPoCToolName,
+		agent.ListMaterialsToolName,
+		agent.GetMaterialToolName,
+	} {
+		_ = s.m.pg.RemoveAgentFromTool("reviewer", k)
+	}
 	// Verification & traffic-diff belong to downstream Finding agents (reporter / retester),
 	// keeping Workers focused on exploitation and fast finding ingestion.
 	_ = s.m.pg.AddAgentToToolBinding("reporter", []string{agent.VerifyPoCToolName, "diff_identity"})
@@ -987,7 +1000,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v9"
+	const flag = "planner_prompt_src_commander_v10"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
