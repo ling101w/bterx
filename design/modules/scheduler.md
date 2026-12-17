@@ -1,0 +1,59 @@
+# Scheduler & Engine 模块（调度引擎、探针与 Pi LLM 代理）
+
+## 1. 设计目的
+
+驱动单个任务的完整生命周期：协调 Planner 唤醒节流、多 Worker 并发领取、双车道同 Host 互斥、WAF 冷却避让、零成本运行期遥测、协调者容错暂停、僵尸意图回收，以及 Pi 子进程上游 LLM 请求的并发闸门与故障转移。
+
+## 2. 输入与事件源
+
+- 外部控制：任务创建/暂停/恢复/删除、人工消息、任务截止时间（`deadlineCoordinator`）
+- 内部运行事件：`Task.enqueueRuntimeTrigger`（带稳定键窗口幂等去重）
+- Worker 活动流：`emitActivity` → 同步喂给 `intentTelemetry.observeWithSignals`
+
+## 3. 核心调度机制（`baseline`）
+
+1. **双车道领取（`Engine.claimNext`）**：
+   - `lane="recon"`：默认不加 Host 锁，可跨主机并行铺开；
+   - `lane="deep"`：默认 `host_lock=true`，自动从 `target_host` / `asset_ids` / `summary` 解析锁定全部关联主机/源站 IP，防同主机多路撞车互踢登录态或重复报洞。
+   - **WAF 冷却避让**：单主机连续命中 ≥3 次 429/WAF 信号时，自动触发 5 分钟 Host 级冷却，`claimNext` 暂避该主机。
+2. **智能首轮种子开关**：单目标任务默认 `seed_first_intent=true`；检测到 ≥2 个不同主机/域名的多资产清单时自动关闭，交由 Planner 首轮直接并行拆多车道。
+3. **零成本探针与无策略复查闹钟（`server/supervisor_probe.go`）**：
+   - 实时跟踪 `toolCalls` / `sinceLastProgress` / `consecutiveErrors` / `repeatedToolCalls`；
+   - 仅在确定性异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）或无进展闹钟到点（未锁强模型 15m / 已锁强模型 25m / 或自定义 `check_in_minutes`）时唤醒 Planner，运行时不替 Planner 拍板策略。
+4. **控制动作（`SteerWorkByPlanner` / `EscalateWork` / `KillWork`）**：
+   - `steer_work` 带 2m 冷却与单意图 3 次硬上限；
+   - `escalate_work` 原地终止弱模型、保留意图 ID 与工作目录文件，切换目标 `pinned_profile_id` 强模型并标记 `_handoff.terminal_only=true` 重新入队；
+   - `kill_work` 中止运行并记录墓碑，防止原地重派死路。
+5. **重启与运行期僵尸回收**：
+   - 运行期：`reconcileZombieIntentsThrottled` 调用 `ReconcileZombieIntents` 对账僵尸 `running` 意图；
+   - 服务重启：`server/server.go:343` 直接调用 `t.Store.ResetRunningIntents()` 将全部残留 `running` 统一重置为 `open`。
+6. **Pi Go 本地 LLM 代理（`server/pi_llm_proxy.go`）**：
+   - 按 `baseURL + apiKey hash` 维护进程级并发闸门（默认 3 并发，`ARTEX_LLM_MAX_CONCURRENCY` 可调）；
+   - 流开始前遇 429/4055 自动抖动退避重试（最多 4 次）并给同源兄弟 Worker 打 1.5s 自适应冷却；
+   - 遇配额耗尽自动按 `llmpool` 切备用 Profile 并重写上游请求 `model`。
+
+## 4. 上下游依赖关系
+
+- **上游**：`server/server.go`、`server/manager.go`、`server/orchestration.go`、`llmpool/`
+- **下游**：`agent/planner.go`、`agent/worker.go`、`agent/worker_pi.go`、`db.ExplorationStore`
+
+## 5. 核心实现映射
+
+| 能力 | 源码位置 | 关键符号 |
+|---|---|---|
+| 任务主循环、领取与控制动作 | `server/engine.go` | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `runIntent`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| 启动恢复 | `server/server.go` | `restoreTaskRuntimes` (`ResetRunningIntents`) |
+| 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
+| Pi 本地 LLM 并发闸门与重试 | `server/pi_llm_proxy.go` | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
+| 通用重试与看门狗 | `server/llmretry.go`, `server/watchdog.go` | `Watchdog` |
+
+## 6. 关联约束与决策
+
+- **关联不变量**：`INV-002`、`INV-003`、`INV-007`、`INV-010`、`INV-011`
+- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-002](../decisions/ADR-002.md)
+
+## 7. 当前已知问题（`baseline`）
+
+- 服务重启时无脑 `ResetRunningIntents()` 会把崩溃前已产出结论的 `running` 意图重置回 `open` 重跑。
+- `intentTelemetry` 尚未采集 Worker 文本进展摘要（`last_progress_note`）与最近工具名（`last_tool`）。
+- `TestFindingWorkflowAutoHintToPlannerAndSetting` 存在历史遗留失败。
