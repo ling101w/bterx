@@ -77,18 +77,24 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	goalMu    sync.Mutex // serializes the result of concurrent proof tools
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	goalMu                   sync.Mutex // serializes the result of concurrent proof tools
+	GoalProven               bool       // true when prove_goal succeeded for at least one goal in this run
+	GoalMet                  bool
+	Reason                   string
+	ReviewRejected           bool
+	ReviewReason             string
+	ReviewMissing            string
+	requireIndependentReview bool // when true, prove_goal directs Planner to request_goal_review
+	writes                   WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
-	steerWork        func(intentID int64, msg string) error
-	escalateWork     func(intentID, targetProfileID int64, reason string) error
+	steerWork         func(intentID int64, msg string) error
+	escalateWork      func(intentID, targetProfileID int64, reason string) error
+	requestGoalReview func(GoalReviewRequest) error
 	// Commander callbacks wired by Planner for active model tiering and live
 	// runtime anomaly visibility. nil = unavailable / no-op.
 	listProfiles     func() []PlannerLLMProfile
@@ -535,17 +541,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				runningCompact[i]["escalation_stage"] = tm.EscalationStage
 			}
 		}
-		if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
-			if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {
-				runningCompact[i]["workpad_ready"] = true
-				runningCompact[i]["workpad_digest"] = WorkpadDigest(wp)
-				if wp.RelayCount > 0 {
-					runningCompact[i]["workpad_relay"] = wp.RelayCount
-				}
-			} else {
-				runningCompact[i]["workpad_ready"] = false
-			}
-		}
 	}
 	out["running_intents"] = runningCompact
 	if len(recentStopped) > 0 {
@@ -795,14 +790,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		if ws := strings.TrimSpace(resultSummaries[n.ID]); ws != "" {
 			doneCompact[i]["worker_summary"] = truncateRunes(ws, 180)
-		}
-		if t.playbookTaskDir != "" {
-			if p := workpadPathForIntent(t.playbookTaskDir, n.ID); p != "" {
-				if wp, err := loadWorkpadAt(p); err == nil && WorkpadIsSubstantive(wp) {
-					doneCompact[i]["workpad_ready"] = true
-					doneCompact[i]["workpad_digest"] = WorkpadDigest(wp)
-				}
-			}
 		}
 	}
 	out["recent_done_intents"] = doneCompact
@@ -1345,6 +1332,7 @@ type intentItem struct {
 	Lane             string             `json:"lane"`
 	HostLock         *bool              `json:"host_lock"`
 	TargetHost     string          `json:"target_host"`
+	ToolBudget     json.RawMessage `json:"tool_budget"`
 	CheckInMinutes json.RawMessage `json:"check_in_minutes"`
 	IdempotencyKey string          `json:"idempotency_key"`
 }
@@ -1447,6 +1435,10 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if err != nil {
 		return 0, err
 	}
+	toolBudget, err := NormalizeToolBudget(int(pid(it.ToolBudget)))
+	if err != nil {
+		return 0, err
+	}
 	lane, hostLock, err := NormalizeIntentLane(it.Lane, budgetTier, it.HostLock)
 	if err != nil {
 		return 0, err
@@ -1529,6 +1521,9 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if budgetTier != "" {
 		payload["budget_tier"] = budgetTier
 	}
+	if toolBudget > 0 {
+		payload["tool_budget"] = toolBudget
+	}
 	if runSeconds > 0 {
 		payload["run_seconds"] = runSeconds
 	}
@@ -1558,7 +1553,7 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent",
-		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。budget_tier 控制工具调用预算（quick=60/standard=120/deep=200/endgame=260）。",
+		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。推荐按目标复杂度显式指定 tool_budget（30~600次），省略则按 budget_tier 兜底（quick=80/standard=180/deep=300/endgame=400）。",
 		obj(map[string]any{
 			"intents":           map[string]any{"type": "array", "description": "批量派单数组，元素字段同顶层；返回等长 ids/errors", "items": map[string]any{"type": "object"}},
 			"summary":           str("[单条] 一句话目标：做什么+为什么"),
@@ -1568,7 +1563,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"priority":          intp("优先级 0-10，默认 5"),
 			"pinned_profile_id": idp("可选：指定 LLM profile id（常规留空，攻坚升档）"),
 			"model_reason":      str("可选：升档/换模型理由"),
-			"budget_tier":       map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "工具预算档位：quick(60次)/standard(120次)/deep(200次)/endgame(260次)"},
+			"tool_budget":       intp("推荐：由你指定的工具调用次数预算(30~600次)；省略则按 budget_tier 兜底"),
+			"budget_tier":       map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "兜底预算档位：quick(80次)/standard(180次)/deep(300次)/endgame(400次)"},
 			"run_seconds":       intp("可选：显式墙钟秒数上限(180~3600)"),
 			"lane":              map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "车道：recon(广度并发) / deep(单系统深挖，默认同 Host 互斥)"},
 			"host_lock":         map[string]any{"type": "boolean", "description": "可选：覆盖同 Host 互斥锁"},
@@ -1655,10 +1651,14 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			t.goalMu.Lock()
 			defer t.goalMu.Unlock()
+			if t.requireIndependentReview {
+				return actool.Errorf("独立 Reviewer 验收已启用：Planner 不得自行调用 prove_goal 裁决通过，请改调 request_goal_review(goal_id, evidence_id, summary) 提交独立验收官核验"), nil
+			}
 			all, err := t.ts.ProveGoal(ctx, goal, ev)
 			if err != nil {
 				return actool.Errorf("prove_goal: " + err.Error()), nil
 			}
+			t.GoalProven = true
 			t.GoalMet, t.Reason = all, ""
 			if all {
 				t.Reason = fmt.Sprintf("所有目标均有已确认的本任务证据（最后核验 goal %d）", goal)
@@ -2737,7 +2737,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.requestGoalReviewTool(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(), t.escalateWorkTool(),
 		t.listMaterialsTool(),
 		// A planner cannot create its own findings or widen the task scope.

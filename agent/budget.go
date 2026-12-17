@@ -27,6 +27,9 @@ const (
 
 	MinCheckInMinutes = 5
 	MaxCheckInMinutes = 60
+
+	MinToolBudget = 30
+	MaxToolBudget = 600
 )
 
 // NormalizeIntentLane validates optional lane ("recon" | "deep") and resolves
@@ -136,15 +139,37 @@ type toolCallBudgetSpec struct {
 }
 
 var budgetTierToolCalls = map[string]toolCallBudgetSpec{
-	BudgetTierQuick:    {Calls: 60, Grace: 8},
-	BudgetTierStandard: {Calls: 120, Grace: 10},
-	BudgetTierDeep:     {Calls: 200, Grace: 10},
-	BudgetTierEndgame:  {Calls: 260, Grace: 12},
+	BudgetTierQuick:    {Calls: 80, Grace: 10},
+	BudgetTierStandard: {Calls: 180, Grace: 15},
+	BudgetTierDeep:     {Calls: 300, Grace: 15},
+	BudgetTierEndgame:  {Calls: 400, Grace: 20},
+}
+
+// NormalizeToolBudget validates Planner's optional explicit tool_budget
+// parameter (0 = unset / use budget_tier fallback, otherwise 30..600 calls).
+func NormalizeToolBudget(calls int) (int, error) {
+	if calls == 0 {
+		return 0, nil
+	}
+	if calls < MinToolBudget || calls > MaxToolBudget {
+		return 0, fmt.Errorf("tool_budget 必须在 %d~%d 次之间，收到 %d", MinToolBudget, MaxToolBudget, calls)
+	}
+	return calls, nil
+}
+
+func graceForToolBudget(calls int) int {
+	switch {
+	case calls <= 100:
+		return 10
+	case calls <= 300:
+		return 15
+	default:
+		return 20
+	}
 }
 
 // ToolCallBudget returns the deterministic (calls, grace) tool-call budget for
-// a tier. Counting actual tool invocations instead of wall-clock alone prevents
-// slow reasoning models or transient 429 retries from starving a worker mid-run.
+// a tier when Planner did not supply an explicit tool_budget.
 func ToolCallBudget(tier string) (calls, grace int) {
 	norm := strings.ToLower(strings.TrimSpace(tier))
 	if spec, ok := budgetTierToolCalls[norm]; ok {
@@ -155,8 +180,8 @@ func ToolCallBudget(tier string) (calls, grace int) {
 }
 
 // IntentToolCallBudget resolves the effective (calls, grace, tier) for one
-// intent. Optional explicit `tool_budget` in the intent payload overrides the
-// tier default within [20, 400].
+// intent. Explicit `tool_budget` from Planner takes precedence within [30, 600]
+// with proportional wrap-up grace; otherwise falls back to budget_tier/lane.
 func IntentToolCallBudget(intent *db.Node) (calls, grace int, tier string) {
 	if intent == nil || len(intent.Payload) == 0 {
 		c, g := ToolCallBudget(BudgetTierStandard)
@@ -177,13 +202,14 @@ func IntentToolCallBudget(intent *db.Node) (calls, grace int, tier string) {
 	}
 	calls, grace = ToolCallBudget(tier)
 	if custom := int(pid(p.ToolBudget)); custom > 0 {
-		if custom < 20 {
-			custom = 20
+		if custom < MinToolBudget {
+			custom = MinToolBudget
 		}
-		if custom > 400 {
-			custom = 400
+		if custom > MaxToolBudget {
+			custom = MaxToolBudget
 		}
 		calls = custom
+		grace = graceForToolBudget(custom)
 	}
 	return calls, grace, tier
 }
@@ -215,7 +241,7 @@ func IntentWallClockSafetyCeiling(intent *db.Node, baseTimeout time.Duration, ti
 }
 
 // ToolBudgetWrapUpMessage is injected live once a worker reaches its soft tool
-// budget so it persists findings/facts/workpad cleanly within the grace window.
+// budget so it persists findings and facts cleanly within the grace window.
 func ToolBudgetWrapUpMessage(calls, grace int) string {
-	return fmt.Sprintf("【工具调用预算提醒】本轮已完成 %d 次工具调用，仅剩最后 %d 次收尾宽限（到达上限后会话将自动结束）。请立即停止新探测：优先将已验证漏洞调 report_finding、已获事实与失败边界调 record_fact、局部断点调 update_workpad 落库，随后用一句话总结本轮已打/未达与下一步并结束回合。", calls, grace)
+	return fmt.Sprintf("【工具调用预算提醒】本轮已完成 %d 次工具调用，仅剩最后 %d 次收尾宽限（到达上限后会话将自动结束）。请立即停止新探测：优先将已验证漏洞调 report_finding、已获事实与失败边界调 record_fact 落库，随后用一句话总结本轮已打/未达与下一步并结束回合。", calls, grace)
 }

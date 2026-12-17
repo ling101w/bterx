@@ -19,14 +19,22 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
 		t.Fatal("triage_assets must not be exposed to planner")
 	}
-	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook"} {
+	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook", WorkpadGetToolName} {
 		if plannerToolNames[pruned] || plannerToolAllowed(pruned, false) || plannerToolAllowed(pruned, true) {
 			t.Fatalf("pruned redundant planner tool %q must not be allowed", pruned)
 		}
 	}
+	if !plannerToolAllowed(RequestGoalReviewToolName, false) || !plannerToolAllowed(RequestGoalReviewToolName, true) {
+		t.Fatalf("independent goal review tool %q must be allowed for planner", RequestGoalReviewToolName)
+	}
 	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
-		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" {
+		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == WorkpadGetToolName {
 			t.Fatalf("pruned redundant tool %q still in PlannerTools()", tool.Name())
+		}
+	}
+	for _, tool := range NewToolSet(nil, "worker").WorkerTools() {
+		if tool.Name() == WorkpadUpdateToolName {
+			t.Fatalf("retired tool %q still in WorkerTools()", tool.Name())
 		}
 	}
 	if len([]rune(plannerDefaultTmpl+plannerDispatchInstruction+plannerCommanderInstruction)) > 2200 {

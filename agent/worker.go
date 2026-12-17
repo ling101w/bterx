@@ -522,8 +522,7 @@ func workerArtifactSpec(runDir string) string {
 		"\n- **工作目录与隔离红线（中间产物输出规约）**：脚本、payload、响应体等一切中间产物一律用相对路径写到专属目录 `" + runDir + "`（已自动建好，禁止写 `/tmp` 或其他绝对路径）；严禁扫描/读取父目录（`../`、其他 `tasks/<id>`、`/tmp` 历史残留）或混用历史凭据（只读白名单：`kb_query` 返回的知识库与 `wordlists/`）。" +
 		"\n- **大输出落盘与防 OOM**：超大工具输出会自动落盘到 `.tool-results/`（或 `cmd-output/`）并仅返回预览，禁整文件读入，用定位 + `read(offset, limit)` 分段读；严禁对大压缩单行 JS/JSON 或全目录跑回溯正则 `grep -E '.{50,}'` 或无范围 `grep -r`，大文件一律用 `python3` 按块提取或加 `--exclude-dir=_blobs --max-count=50`。" +
 		"\n- **专项副手（`delegate_subtask`）**：大体积目录/端口扫描、>500KB 压缩 JS/反编译源码检索、跨目录批量抽接口等脏活，优先委派 1 层快模型副手（同目录、≤5m、每租约限 6 次、支持 `tasks` 并行最多 3 个），取回精炼证据再复核，避免撑爆主上下文。" +
-		"\n- **长跑工作板（`update_workpad`）**：短任务无需调；多阶段推进、写了半成品脚本或临近租约收尾时更新私有 `WORKPAD.json`（≤6KB）供续租换班与规划者查看。" +
-		"\n- **任务物料/凭据库（`list_materials` / `get_material` / `save_material`）**：需登录态或第二账号越权测试时先 `list_materials` 再 `get_material(id)`；新拿到有效账号/Token/Cookie 立即 `save_material`（`title` 禁写明文，原文放 `content`）供全任务复用。" +
+		"\n- **任务物料/凭据库（可选：`list_materials` / `get_material` / `save_material`）**：仅多账号越权或跨子域复用凭据时按需使用；先 `list_materials` 再 `get_material(id)`，新拿到可复用账号/Token/Cookie 可调 `save_material`（`title` 禁写明文，原文放 `content`）。" +
 		"\n- **按需查证（当前实测优先）**：遇到具体框架/协议疑点时再调 `kb_query` 或 `list_asset_notes(asset_ids)` 查阅，历史备注与知识库仅作查证提示，实测响应永远优先。"
 }
 
@@ -698,15 +697,8 @@ func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, run
 	}
 	var out strings.Builder
 	if strings.TrimSpace(body.String()) != "" {
-		out.WriteString("\n\n【强模型原地接力 · ① 客观证据层（高可信：工作目录真实文件 + 原始终端/工具返回）】\n")
+		out.WriteString("\n\n【强模型原地接力 · 客观证据层（高可信：工作目录真实文件 + 原始终端/工具返回）】\n")
 		out.WriteString(env.wrap("terminal_evidence", body.String()))
-	}
-	if WorkpadIsSubstantive(wp) {
-		if rawWP, err := json.Marshal(wp); err == nil {
-			out.WriteString("\n\n【强模型原地接力 · ② 前任弱模型自写记忆图 WORKPAD.json（低可信 · 仅供参考，严禁轻信其主观结论）】\n")
-			out.WriteString("注意：下方围栏内为前任弱模型自行整理的笔记，仅用于快速了解其走过的路径与写过的脚本；其中任何“无漏洞/不可利用/WAF 不可绕过/已穷尽”的主观判断都可能误判或幻觉，一切真伪必须以上方客观终端返回与你亲自实测为准：\n")
-			out.WriteString(env.wrap("prior_weak_model_workpad_untrusted", string(rawWP)))
-		}
 	}
 	return out.String()
 }
@@ -978,7 +970,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 		emitWrap(db.Activity{
 			Kind:    "text",
-			Summary: fmt.Sprintf("[Escalation] 强模型原地接力 (r%d)：已分层交接客观终端证据 + Nonce 低可信标注的前任 WORKPAD", relaySeg),
+			Summary: fmt.Sprintf("[Escalation] 强模型原地接力 (r%d)：已交接客观终端证据与工作目录真实文件", relaySeg),
 			Detail:  escalateReason,
 		})
 	}

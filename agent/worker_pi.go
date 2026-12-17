@@ -941,14 +941,6 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 			}
 		}
 	}
-	var wp Workpad
-	hasWorkpad := false
-	if strings.TrimSpace(runDir) != "" {
-		if loaded, err := LoadWorkpad(runDir); err == nil && (WorkpadIsSubstantive(loaded) || len(loaded.PlannerSteers) > 0) {
-			wp = loaded
-			hasWorkpad = true
-		}
-	}
 	assetBriefExcerpt := ""
 	if strings.TrimSpace(runDir) != "" && len(intentAssets) > 0 {
 		aids := make([]int64, 0, len(intentAssets))
@@ -1016,7 +1008,7 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		crossClues = extractCrossAssetClues(otherFacts, anchors, maxCrossClues)
 	}
 
-	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && !hasWorkpad && assetBriefExcerpt == "" {
+	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && assetBriefExcerpt == "" {
 		return ""
 	}
 
@@ -1090,10 +1082,6 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		}
 	}
 
-	if hasWorkpad {
-		b.WriteString(RenderWorkpadBlock(wp))
-		b.WriteString("\n")
-	}
 	if assetBriefExcerpt != "" {
 		b.WriteString("\n## 同资产历史轮次简报（brief 尾部）\n")
 		b.WriteString(assetBriefExcerpt)
@@ -1103,7 +1091,7 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 	b.WriteString("\n## 续跑纪律\n")
 	b.WriteString("1. 继续围绕当前意图端到端纵深推进，不要重复已完成且结果已落库的探测；\n")
 	b.WriteString("2. 已失败的尝试仅视为窄范围失败边界（已试 X / 观察 Y / 未达成 Z），换手法或新条件仍可复核；\n")
-	b.WriteString("3. 每获阶段进展及时调用 record_fact / report_finding / update_workpad 增量落盘；\n")
+	b.WriteString("3. 每获阶段进展及时调用 record_fact / report_finding 增量落盘，并在每次工具调用前附一句进展摘要；\n")
 	b.WriteString("4. 超大工具输出已自动保存在 `.tool-results/`，用 grep 与 read(offset, limit) 按需检索。\n")
 	return b.String()
 }

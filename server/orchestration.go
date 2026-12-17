@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v8"
+	const flag = "src_planner_funnel_v9"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -730,10 +730,13 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("planner", []string{
 		agent.EscalateWorkToolName,
 		agent.ListMaterialsToolName,
+		agent.RequestGoalReviewToolName,
 	})
-	// Unbind retired or overlapping tools from planner to reduce tool-selection overhead.
+	// Unbind retired or overlapping tools from planner (including WORKPAD and direct prove_goal, now owned by independent Reviewer).
 	for _, k := range []string{
 		agent.TriageAssetsToolName,
+		agent.WorkpadGetToolName,
+		"prove_goal",
 		"get_worker_output",
 		"list_companies",
 		"diff_identity",
@@ -748,10 +751,33 @@ func (s *Server) seedSRCPlannerTools() {
 		"diff_identity",
 	})
 	_ = s.m.pg.RemoveAgentFromTool("worker", "get_finding_traffic")
+	_ = s.m.pg.RemoveAgentFromTool("worker", agent.WorkpadUpdateToolName)
 	_ = s.m.pg.AddAgentToToolBinding("mainagent", []string{
 		agent.ListMaterialsToolName,
 		agent.GetMaterialToolName,
 		agent.SaveMaterialToolName,
+	})
+	_ = s.m.pg.RemoveAgentFromTool("mainagent", agent.WorkpadGetToolName)
+	// Lightweight Goals helper tools so Goals agent decides batch scope import instead of hard-coded Go preemption.
+	_ = s.m.pg.AddAgentToToolBinding("goals", []string{
+		agent.ParseScopeTargetsToolName,
+		agent.BatchImportScopeToolName,
+	})
+	// Independent Reviewer agent (reusing Worker runtime) owns prove_goal, reject_goal_review, verify_poc, and read-only evidence/traffic tools.
+	if exist, _ := s.m.pg.GetAgentByKey("reviewer"); exist == nil {
+		if a, err := s.m.pg.CreateAgent("reviewer", "独立目标验收官", "独立于 Planner 与执行 Worker 的验收官：复用 Worker 运行时与只读/复现/裁决工具集，对目标达成申请做通过或驳回裁决。"); err == nil && a != nil {
+			if tmpl := agent.BuiltinPromptSeeds()["reviewer"]; tmpl != "" {
+				_ = s.m.pg.SeedPromptIfEmpty(a.ID, tmpl)
+			}
+		}
+	}
+	_ = s.m.pg.AddAgentToToolBinding("reviewer", []string{
+		"graph_overview", "list_goals", "list_findings", "list_facts", "node_detail",
+		"get_worker_trace", "search_all_worker_traces", "list_assets",
+		agent.ListMaterialsToolName, agent.GetMaterialToolName,
+		agent.VerifyPoCToolName, "diff_identity",
+		"traffic_search", "traffic_get", "traffic_blob",
+		"prove_goal", agent.RejectGoalReviewToolName,
 	})
 	// Verification & traffic-diff belong to downstream Finding agents (reporter / retester),
 	// keeping Workers focused on exploitation and fast finding ingestion.
@@ -759,18 +785,20 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity"})
 	_ = s.m.pg.RemoveAgentFromTool("worker", agent.VerifyPoCToolName)
 	refreshKeys := map[string]bool{
-		agent.EscalateWorkToolName:  true,
-		agent.ListMaterialsToolName: true,
-		agent.GetMaterialToolName:   true,
-		agent.SaveMaterialToolName:  true,
-		agent.VerifyPoCToolName:     true,
-		agent.WorkpadUpdateToolName: true,
-		agent.WorkpadGetToolName:    true,
-		"insert_assets":             true,
-		"add_intent":                true,
-		"report_finding":            true,
-		"record_fact":               true,
-		"get_worker_trace":          true,
+		agent.EscalateWorkToolName:      true,
+		agent.RequestGoalReviewToolName: true,
+		agent.RejectGoalReviewToolName:  true,
+		agent.ParseScopeTargetsToolName: true,
+		agent.BatchImportScopeToolName:  true,
+		agent.ListMaterialsToolName:     true,
+		agent.GetMaterialToolName:       true,
+		agent.SaveMaterialToolName:      true,
+		agent.VerifyPoCToolName:         true,
+		"insert_assets":                 true,
+		"add_intent":                    true,
+		"report_finding":                true,
+		"record_fact":                   true,
+		"get_worker_trace":              true,
 	}
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if !refreshKeys[seed.Key] {
@@ -959,7 +987,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v8"
+	const flag = "planner_prompt_src_commander_v9"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -989,7 +1017,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v6"
+	const flag = "worker_prompt_compact_v7"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

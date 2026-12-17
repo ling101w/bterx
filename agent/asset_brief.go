@@ -373,9 +373,10 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 
 	wp, _ := LoadWorkpad(runDir)
 	hasWP := WorkpadIsSubstantive(wp)
+	diskFiles := listRunDirArtifacts(runDir, 6)
 	// Avoid polluting asset briefs if an intent errored/cancelled immediately
-	// before producing any graph writes or workpad state.
-	if len(findings) == 0 && len(facts) == 0 && !hasWP && runErr != nil {
+	// before producing any graph writes, disk artifacts, or legacy workpad state.
+	if len(findings) == 0 && len(facts) == 0 && !hasWP && len(diskFiles) == 0 && runErr != nil {
 		return
 	}
 
@@ -462,6 +463,12 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 			}
 		}
 	}
+	if (!hasWP || len(wp.Artifacts) == 0) && len(diskFiles) > 0 {
+		body.WriteString("### 本轮目录产物 (i" + strconv.FormatInt(intent.ID, 10) + "/)\n")
+		for _, f := range diskFiles {
+			fmt.Fprintf(&body, "- `%s`\n", f)
+		}
+	}
 	if body.Len() == 0 {
 		rLabel := string(reason)
 		if rLabel == "" {
@@ -480,4 +487,32 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 	for _, aid := range ids {
 		_ = AppendAssetBrief(taskDir, aid, intent.ID, round, heading, body.String())
 	}
+}
+
+func listRunDirArtifacts(runDir string, limit int) []string {
+	if strings.TrimSpace(runDir) == "" || limit <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || strings.EqualFold(name, workpadFileName) || name == "cmd-output" {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			if e.IsDir() {
+				out = append(out, name+"/")
+			} else {
+				out = append(out, fmt.Sprintf("%s (%dB)", name, info.Size()))
+			}
+		}
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }

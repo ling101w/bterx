@@ -11,8 +11,8 @@ import (
 
 const (
 	plannerMemoFileName = "PLANNER_MEMO.md"
-	plannerMemoMaxRunes = 900
-	plannerMemoMaxBytes = 3200
+	plannerMemoMaxRunes = 600
+	plannerMemoMaxBytes = 2400
 )
 
 var (
@@ -241,14 +241,14 @@ func renderPlannerMemoTail(memo, sharedIndex string) string {
 	if strings.TrimSpace(memo) == "" {
 		b.WriteString("\n[PLANNER_MEMO] （空）\n")
 	} else {
-		b.WriteString("\n[PLANNER_MEMO]（上轮战略备忘；客观事实以 graph_overview 为准）\n")
+		b.WriteString("\n[PLANNER_MEMO]（仅保留上轮要点 + 本轮动作 + PARKED；客观事实以 graph_overview 为准）\n")
 		b.WriteString(strings.TrimSpace(memo))
 		b.WriteByte('\n')
 	}
 	if strings.TrimSpace(sharedIndex) != "" {
 		b.WriteString("SHARED: " + strings.TrimSpace(sharedIndex) + "\n")
 	}
-	b.WriteString("（仅当主线/全局踩坑/挂起项变化时，在本轮回复末尾用 <planner_memo>...</planner_memo> 基于最新 graph_overview 覆写 ≤600 字；挂起格式：`PARKED: target | 路径断点 | 唤醒词1, 唤醒词2`；无变化不必输出，自动沿用。）")
+	b.WriteString("（有变化时在回复末用 <planner_memo>...</planner_memo> 覆写 ≤500 字，固定精简三块：① 上轮要点 ② 本轮动作 ③ `PARKED: target | 断点 | 唤醒词1, 唤醒词2`，禁反复复述早期历史；无变化不输出，自动沿用。）")
 	return b.String()
 }
 

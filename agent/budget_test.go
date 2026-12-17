@@ -71,11 +71,11 @@ func TestToolCallBudgetAndWallClockCeiling(t *testing.T) {
 		wantCalls int
 		wantGrace int
 	}{
-		{BudgetTierQuick, 60, 8},
-		{BudgetTierStandard, 120, 10},
-		{BudgetTierDeep, 200, 10},
-		{BudgetTierEndgame, 260, 12},
-		{"", 120, 10},
+		{BudgetTierQuick, 80, 10},
+		{BudgetTierStandard, 180, 15},
+		{BudgetTierDeep, 300, 15},
+		{BudgetTierEndgame, 400, 20},
+		{"", 180, 15},
 	}
 	for _, tc := range cases {
 		c, g := ToolCallBudget(tc.tier)
@@ -84,12 +84,27 @@ func TestToolCallBudgetAndWallClockCeiling(t *testing.T) {
 		}
 	}
 
+	if v, err := NormalizeToolBudget(250); err != nil || v != 250 {
+		t.Fatalf("NormalizeToolBudget(250) = (%d, %v)", v, err)
+	}
+	if _, err := NormalizeToolBudget(10); err == nil {
+		t.Fatal("expected tool_budget < 30 to error")
+	}
+	if _, err := NormalizeToolBudget(999); err == nil {
+		t.Fatal("expected tool_budget > 600 to error")
+	}
+
 	mk := func(payload string) *db.Node {
 		return &db.Node{ID: 7, Kind: db.KindIntent, Payload: json.RawMessage(payload)}
 	}
 	c, g, tier := IntentToolCallBudget(mk(`{"budget_tier":"deep"}`))
-	if c != 200 || g != 10 || tier != BudgetTierDeep {
+	if c != 300 || g != 15 || tier != BudgetTierDeep {
 		t.Fatalf("IntentToolCallBudget(deep) = (%d,%d,%q)", c, g, tier)
+	}
+	// Planner explicit tool_budget overrides tier default.
+	c2, g2, _ := IntentToolCallBudget(mk(`{"budget_tier":"quick","tool_budget":350}`))
+	if c2 != 350 || g2 != 20 {
+		t.Fatalf("IntentToolCallBudget(explicit 350) = (%d,%d), want (350,20)", c2, g2)
 	}
 	// Explicit run_seconds preserves the caller's wall-clock limit exactly.
 	if ceil := IntentWallClockSafetyCeiling(mk(`{"budget_tier":"quick","run_seconds":600}`), 10*time.Minute, BudgetTierQuick); ceil != 10*time.Minute {
@@ -125,8 +140,7 @@ func TestSlimmedToolSchemasPreserveContractAndPiClock(t *testing.T) {
 		props    []string
 	}{
 		"insert_assets":  {maxBytes: 2350, props: []string{"assets"}},
-		"add_intent":     {maxBytes: 2000, props: []string{"intents", "summary", "asset_ids", "parent_ids", "budget_tier", "lane", "host_lock", "target_host", "pinned_profile_id"}},
-		"update_workpad": {maxBytes: 1200, props: []string{"stage", "upsert_nodes", "remove_nodes", "artifacts", "dead_ends", "next_actions", "replace_all"}},
+		"add_intent":     {maxBytes: 2200, props: []string{"intents", "summary", "asset_ids", "parent_ids", "tool_budget", "budget_tier", "lane", "host_lock", "target_host", "pinned_profile_id"}},
 		"report_finding": {maxBytes: 1050, props: []string{"vulnclass", "name", "severity", "summary", "intent_id", "asset_ids", "evidence", "evidence_hint_id", "traffic_refs"}},
 	}
 	for key, want := range checks {

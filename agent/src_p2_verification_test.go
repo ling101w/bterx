@@ -218,18 +218,9 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 	if !strings.Contains(handoff, "field=terminal_evidence]]") || !strings.Contains(handoff, "probe.py") || !strings.Contains(handoff, `{"order":1001}`) {
 		t.Fatalf("objective terminal_evidence block missing disk file or raw Bash output:\n%s", handoff)
 	}
-	// Subjective update_workpad activity prose must NOT leak into terminal_evidence.
-	termStart := strings.Index(handoff, "field=terminal_evidence]]")
-	termEnd := strings.Index(handoff, "field=prior_weak_model_workpad_untrusted]]")
-	if termStart < 0 || termEnd < 0 || termEnd <= termStart {
-		t.Fatalf("expected separate terminal_evidence and prior_weak_model_workpad_untrusted nonce blocks:\n%s", handoff)
-	}
-	if strings.Contains(handoff[termStart:termEnd], "WEAK_MODEL_WRONG_CONCLUSION") {
-		t.Fatalf("subjective update_workpad activity leaked into high-trust terminal_evidence block:\n%s", handoff[termStart:termEnd])
-	}
-	// Prior WORKPAD is preserved inside its own explicitly labelled low-trust Nonce fence.
-	if !strings.Contains(handoff[termEnd:], "WEAK_MODEL_GUESS: WAF unbypassable") || !strings.Contains(handoff, "低可信") {
-		t.Fatalf("prior workpad should be preserved with explicit low-trust Nonce warning:\n%s", handoff)
+	// Subjective update_workpad activity prose and retired WORKPAD.json must NOT leak into handoff.
+	if strings.Contains(handoff, "WEAK_MODEL_WRONG_CONCLUSION") || strings.Contains(handoff, "WEAK_MODEL_GUESS") || strings.Contains(handoff, "prior_weak_model_workpad_untrusted") {
+		t.Fatalf("retired weak-model WORKPAD leaked into objective handoff:\n%s", handoff)
 	}
 	// Worker prompt explicitly documents materials vault tools and full-MITM traffic mode.
 	specPrompt := workerArtifactSpec(runDir)

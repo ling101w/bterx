@@ -138,6 +138,7 @@ func BuiltinPromptSeeds() map[string]string {
 		"planner":      plannerDefaultTmpl,
 		"mainagent":    mainAgentDefaultTmpl,
 		"worker":       workerDefaultTmpl,
+		"reviewer":     reviewerDefaultTmpl,
 		"auto":         autoDefaultTmpl,
 		"asset_mapper": assetMapperDefaultTmpl,
 		"pentest":      pentestDefaultTmpl,

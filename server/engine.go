@@ -246,6 +246,7 @@ type Engine struct {
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
 	dreamerStates    sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
 	dreamerInFlight  sync.Map // taskID -> bool, single-flight guard for background Dreamer
+	goalReviews      sync.Map // taskID:goalID -> bool, single-flight guard for independent Reviewer workers
 	watchdogInterval     time.Duration
 	plannerRetryBackoffs []time.Duration // nil = default plannerErrorRetryBackoffs
 	onCoordinatorPaused  func(taskID string, consecutiveErrs int, reason string)

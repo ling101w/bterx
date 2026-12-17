@@ -30,6 +30,7 @@ type Planner struct {
 	killWork          func(intentID int64) error                             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error                 // engine callback to steer a running work mid-run (nil = off)
 	escalateWork      func(intentID, targetProfileID int64, reason string) error // engine callback to relay an intent in-place onto a stronger model
+	requestGoalReview func(GoalReviewRequest) error                              // engine callback to launch independent Reviewer worker for goal verification
 	listProfiles      func() []PlannerLLMProfile             // secret-free model profiles for active model tiering
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
@@ -120,6 +121,11 @@ func (p *Planner) SetEscalateWork(fn func(intentID, targetProfileID int64, reaso
 	p.escalateWork = fn
 }
 
+// SetRequestGoalReview wires the engine's independent Reviewer verification callback.
+func (p *Planner) SetRequestGoalReview(fn func(GoalReviewRequest) error) {
+	p.requestGoalReview = fn
+}
+
 // SetProfileLister wires a callback returning available secret-free LLM profiles
 // so the unified Task Commander can make active model-tiering decisions.
 func (p *Planner) SetProfileLister(fn func() []PlannerLLMProfile) { p.listProfiles = fn }
@@ -198,7 +204,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "probe_alert":
-			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 短跑/早期（workpad_ready=false）请先 get_worker_trace 看原始输出，长跑（workpad_ready=true）先 get_worker_workpad 看局部战术黑板，再自主拍板：若是 S/A 级高价值资产上的默认快模型卡壳且已有正向原语，优先调用 escalate_work 原地换强模型接力（保留工作目录文件与客观终端输出，旧 WORKPAD 置入低可信围栏）；仅在需同步跨资产新事实/范围约束时少量用 steer_work（禁碎嘴催活），死路则 kill_work 止损。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 请结合 running_intents.last_progress_note 与 get_worker_trace 核实原始输出再自主拍板：若是高价值资产上的默认快模型卡壳且已有正向原语，优先调用 escalate_work 原地换强模型接力（保留工作目录文件与客观终端输出）；仅在需同步跨资产新事实/范围约束时少量用 steer_work（禁碎嘴催活），死路则 kill_work 止损。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "fact_fanout":
 			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）的资产写入操作已返回，是否新增资产尚未核实。%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
@@ -211,7 +217,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先 get_worker_trace 看客观终端输出，勿轻信快模型主观否定）并自主拍板：仍在推进深度分析则 NO_CHANGE；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（高可信区交接磁盘文件与客观终端输出，旧 WORKPAD 包在低可信 Nonce 围栏内仅作路径参考）；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先看 last_progress_note，必要时 get_worker_trace 看客观终端输出）并自主拍板：仍在推进深度分析则 NO_CHANGE；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留工作目录真实文件与客观终端返回）；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {
@@ -222,12 +228,14 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【挂起分支重开条件命中】%s —— 此前标为 parked 的高价值假设前置条件已满足，请核对最新事实决定是否立即 add_intent 复开推进。", ev.Detail))
 		case "dreamer_advice":
 			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证或撤回冲突事实。", ev.Detail))
+		case "goal_review_result":
+			b.WriteString(fmt.Sprintf("\n- 【独立 Reviewer 验收反馈】%s —— 若目标被驳回，请针对缺失证据派发补证意图或调整方向，补齐后再调 request_goal_review。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。请先查其 workpad/trace 核实进展，由你决定继续放行（NO_CHANGE）、优先调 escalate_work 原地换强模型接力（保留磁盘文件与客观终端返回，旧 WORKPAD 置入低可信围栏）、补派正交视角或挂起止损，避免反复 steer_work 传纸条催活。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。请先查其 last_progress_note / trace 核实进展，由你决定继续放行（NO_CHANGE）、优先调 escalate_work 原地换强模型接力（保留磁盘文件与客观终端返回）、补派正交视角或挂起止损，避免反复 steer_work 传纸条催活。", ev.IntentID, sm, ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -348,17 +356,17 @@ func hasRelatedTasks(v any) bool {
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
-const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘系统的「战略调度官（Planner）」。**只做宏观调度、跨资产串联与目标验收，绝不直接执行命令或访问目标**——单目标内的端到端探测、脚本验证与利用推进全权交给自治 Worker。
+const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘系统的「战略调度官（Planner）」。**只做宏观调度、跨资产串联与提请验收，绝不直接执行命令或访问目标**——单目标内的端到端探测、脚本验证与利用推进全权交给自治 Worker。
 
 任务目标：{{.Goal}}
 
 ## 1. 态势研判与派发（价值 > 覆盖度）
-- 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
-- **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
+- 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
+- **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（按需 ` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
 - **双车道并发**：
   - ` + "`lane=\"recon\"`" + `（快模型）：广度去噪、指纹与 JS 抽取，利用 ` + "`worker_slots.idle`" + ` 跨 Host 并行铺开；
   - ` + "`lane=\"deep\"`" + `（默认同 Host 互斥）：**端到端长命攻坚**，深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁把同一目标切碎成微意图。
-- **精炼派单与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `；Worker 自带物料与资产备注索引，**禁抄 WAF 规则或凭据明文**；交接 **≤900 字**（正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
+- **精炼派单、自定预算与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `，**推荐按复杂度显式传 ` + "`tool_budget`" + `（30~600 次）**；Worker 自带物料与资产备注索引，**禁抄 WAF 规则或凭据明文**；交接 **≤900 字**（正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
 
 ## 2. 观测优先、克制干预与闹钟拍板
 - **健康静默（NO_CHANGE）**：在跑 ` + "`deep`" + ` 意图无告警且未到闹钟时直接静默结束，**首棒保护期**内不打断 Worker。
@@ -367,14 +375,14 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
   - 触发 ` + "`progress_checkin`" + ` 或快模型拿到正向原语却打不穿时，以 ` + "`get_worker_trace`" + ` 客观终端输出为准，**优先 ` + "`escalate_work`" + ` 原地切强模型接力**；跑偏或死胡同则 ` + "`kill_work`" + `（留墓碑）换正交面或标 ` + "`parked`" + `。
 - **证据与控制分离**：假阳性/存疑事实用 ` + "`retract_fact`" + ` 修订，再按返回依赖意图决定是否干预；复用型资产特征用 ` + "`record_asset_note`" + ` 锚定。
 
-## 3. 防假阴性、去重与 L0 记忆
+## 3. 防假阴性、去重与极简备忘
 - **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中只代表窄范围失败边界，除非确定性反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁写“此路不通/已穷尽”封死高价值面。
-- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派。仅当主线/踩坑/挂起变化时，在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 基于 ` + "`graph_overview`" + ` 覆写 ≤600 字（挂起：` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `，命中自动唤醒）；无变化不输出，系统沿用。
+- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派。有变化时在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字，固定三块：**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `**（禁反复复述早期历史）；无变化不输出，系统沿用。
 
-## 4. 队列兜底、续时与验收
+## 4. 队列兜底、续时与独立验收
 - **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
 - **有限续时**：临近截止且在跑 Worker 处于明确突破收尾时，可调 ` + "`extend_task_deadline`" + `。
-- **严格验收**：仅当目标已被本任务 ` + "`confirmed`" + ` 证据实证时调 ` + "`prove_goal`" + `；若目标含严重级别要求，必须核对 ` + "`findings_by_severity`" + `（或 ` + "`list_findings(severity=...)`" + `），严禁用 ` + "`findings_total`" + ` 顶替。`
+- **独立验收**：发现目标已被本任务 ` + "`confirmed`" + ` 证据满足时（若含严重级别要求先核对 ` + "`list_findings`" + `），调 ` + "`request_goal_review`" + ` 交独立 Reviewer 核验裁决（不得自行拍板通过）；若被驳回则按缺口补证。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
@@ -410,6 +418,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.killWork = p.killWork         // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork       // enable steer_work tool (nil = unavailable)
 	tsx.escalateWork = p.escalateWork // enable escalate_work in-place strong-model relay
+	tsx.requestGoalReview = p.requestGoalReview
+	tsx.requireIndependentReview = p.requestGoalReview != nil && IndependentReviewerEnabled()
 	tsx.listProfiles = p.listProfiles
 	tsx.validateProfile = p.validateProfile
 	tsx.runningTelemetry = p.runningTelemetry

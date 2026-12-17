@@ -664,8 +664,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.nodeDetail(),
 		// delegate_subtask：1 层短命副手（独立上下文、便宜快模型、同安全拦截，支持并行派发最多 3 个）。
 		t.delegateSubtask(),
-		// update_workpad：维护本意图私有局部战术黑板（WORKPAD.json，≤6KB），支撑长跑清爽换班与规划者透视纠偏。
-		t.updateWorkpadTool(),
+		// WORKPAD.json 已退役（由 last_progress_note + briefs/asset_<id>.md + record_fact 替代）。
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
@@ -676,7 +675,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
-		t.getWorkerOutput(), t.getWorkerTrace(), t.getWorkerWorkpadTool(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work：人可对某条正在运行的意图(work)实时注入纠偏指令（不打断、不丢进展）。
 		t.steerWorkTool(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。

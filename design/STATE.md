@@ -1,52 +1,38 @@
-# BTERX 项目当前状态（v1）
+# BTERX 项目当前状态与待办清单（STATE · v2）
 
-- **当前版本标签**：`v1`（基于 `baseline` 落地参考 Ncode 的 6 项改造）
+- **当前版本标签**：`v2`（`871269a`，基于 `v1` 完成全部 6 项评审拍板改造）
 - **最后更新**：2026-12-17
-- **本地运行状态**：本机 `http://127.0.0.1:8787`（proxy `127.0.0.1:8788`）已以 `-tags embedui` 运行 V1 代码，PG 迁移标志 `src_planner_funnel_v8`、`planner_prompt_src_commander_v8`、`worker_prompt_compact_v6` 均已生效。
+- **本地运行状态**：本机 `http://127.0.0.1:8787`（proxy `127.0.0.1:8788`）已带 `-tags embedui` 运行 `v2`；PG 迁移标志 `src_planner_funnel_v9`、`planner_prompt_src_commander_v9`、`worker_prompt_compact_v7` 与 `reviewer` 独立验收官 Agent/工具绑定全部生效。
 
 ## 1. 当前阶段
 
-- `v1`（借鉴 Ncode 的 6 项改造）已完成代码实现、`-race` 单测验证与本地 `8787` 部署。
-- 已在 `docs/design-git` 分支用 Git 完整沉淀 `baseline` → `v1` 的共同代码与设计演进树。
-- **下一步核心任务**：用同一批授权/受控 SRC 目标对照实测 `baseline` 与 `v1`（按 [EXP-001-baseline-vs-v1.md](experiments/EXP-001-baseline-vs-v1.md) 填表），再决定下一版 `v2` 方向。
+已完成基于飞书评审结论的全部 `v2` 6 项代码改造、`-race` 测试与 `8787` 重部署，并完成本地 `design/`、GitHub `docs/design-git`（`v2` 标签）与两篇飞书云文档同步。
 
-## 2. 最近已完成（验证状态已严格区分）
+## 2. `v2` 待办执行情况（已全部完成并验证）
 
-| 项目 | 归属版本 | 当前状态 | 证据说明 |
-|---|---|---|---|
-| SRC 调度收敛、Pi Go LLM 代理、提示词瘦身、零工具 `planner_memo`、智能工具摘要 | `baseline` | 已实现 + 已通过单测 | 标签 `baseline`（`2898940`） |
-| Ncode 6 项改造（工具次数主预算、单行进展上报、5 重型工具 Schema 瘦身 40.2%、按资产 `briefs/` + 第 2 轮换面纪律、Pi 实时时钟戳、重启孤儿智能对账） | `v1` | **已实现 + 已通过 `-race` 单测 + 已部署 `8787`；端到端 SRC 对照评测尚未验证** | 标签 `v1`；PG 实测 5 工具 Schema+Desc 从 13,283B 降至 7,949B |
+- [x] **待办 1 · 工具预算由 Planner 自主指定**：`add_intent` 暴露 `tool_budget`（30~600 次）并校验持久化；兜底档上调为 `quick 80+10` / `standard 180+15` / `deep 300+15` / `endgame 400+20`（单测 PASS）。
+- [x] **待办 2 · 独立 Reviewer 验收官（复用 Worker 运行时）**：新增 [agent/reviewer.go](../../agent/reviewer.go) 与 [server/reviewer.go](../../server/reviewer.go)；Planner 禁用直接 `prove_goal` 改为 `request_goal_review`，独立 Reviewer 以全新隔离上下文 + 批判性提示词 + 只读/流量/`verify_poc`/只读复现 + `prove_goal`/`reject_goal_review` 独立裁决（单测 PASS，PG 绑定生效）。
+- [x] **待办 3 · 彻底退役 `WORKPAD.json`**：解绑 `update_workpad` 与 `get_worker_workpad`，移除 `graph_overview` 里的 `workpad_*` 噪声与强模型接力的弱模型 `WORKPAD` 区块，`briefs/asset_<id>.md` 自动附带工作目录真实脚本文件清单（单测 PASS，PG 绑定均清空为 `[]`）。
+- [x] **待办 4 · 扩展 Dreamer 能力**：新增 `cross_subdomain_transfer`、`chain_gap_diagnosis`、`stalled_pivot_advice` 三类提案及 `asset`/`intent` 只读信源，严格保留无工具与逐字引用校验（单测 PASS）。
+- [x] **待办 5 · 收紧 `PLANNER_MEMO.md` 格式**：上限缩至 600 字符，提示固定极简三段「上轮要点 / 本轮动作 / `PARKED:` 挂起触发行」（单测 PASS）。
+- [x] **待办 6 · Goals 前置逻辑小工具化**：取消 Go 强制预写入，向 Goals Agent 提供 `parse_scope_targets` 与 `batch_import_scope(exclude_hosts)` 轻量小工具按需调用（单测 PASS，PG 绑定 `["goals"]`）。
+- [x] **待办 7 · 文档与飞书全量同步**：本地 `design/`、GitHub `docs/design-git`（`v2`）与两篇飞书文档同步完成。
 
-## 3. 已确认的问题（已知失败 / 遗留缺口）
+## 3. 后续待办（下一步重点）
 
-1. **历史遗留的 3 个无关单测失败**（`baseline` 之前即已存在）：
-   - `agent`: `TestCaptureApprovalLifecycle`、`TestGraphOverviewExpandsAssociatedCompanyScope`
-   - `server`: `TestFindingWorkflowAutoHintToPlannerAndSetting`
-2. **本地 `feat/src-planner-refactor` 工作区存在未入版改动**（本 `docs/design-git` 分支未混入）：`agent/tools.go` 的 `findings_by_severity` + `list_findings` 过滤参数改动及 `agent/findings_severity_test.go`，后续可单独评估合入 `v2`。
-3. **旧 `docs/` 多份文档与源码漂移**：见 [ARCHITECTURE.md](ARCHITECTURE.md) 第 5 节，开发与查阅以 `design/` 与源码为准。
-4. **普通 `fact` 仍无全自动独立复现验真**，`parent_ids` 仅表达血缘而非完整真值维护系统（TMS）。
+- [ ] **跑端到端 SRC 对照评测（[EXP-002](experiments/EXP-002-v1-vs-v2.md)）**：在真实/受控 SRC 目标上记录 `baseline` / `v1` / `v2` 的真实有效高/中危漏洞数、完成目标总耗时与总花费、端到端自治度以及独立 Reviewer 拦截误报的效果。
+- [ ] **决定工作区遗留改动归属**：本地 `feat/src-planner-refactor` 工作区仍完整保留着早先独立的 `findings_by_severity` + `list_findings` 过滤改动（`agent/tools.go` 5 hunk + `agent/findings_severity_test.go`），待决定是否合入下一版。
+- [ ] **修复 3 个历史遗留无关单测**：`TestCaptureApprovalLifecycle`、`TestGraphOverviewExpandsAssociatedCompanyScope`、`TestFindingWorkflowAutoHintToPlannerAndSetting`。
 
-## 4. 尚未验证的架构假设（严禁当成已证实结论）
+## 4. 尚未验证的新增假设（严禁当成已证实结论）
 
-- **H1**：工具调用次数主预算（`60/120/200/260`）在真实 SRC 长任务中，是否比纯墙钟预算减少慢思考/429 导致的提前腰斩，并提升有效漏洞产出？
-- **H2**：`last_progress_note` 直出到 `running_intents` 后，Planner 的 `get_worker_trace` 轮询调用次数能否明显下降？
-- **H3**：`briefs/asset_<id>.md` + 第 2 轮换面纪律，能否在同资产多轮攻坚中实质降低重复探测且不引入旧简报锚定偏差？
-- **H4**：5 个重型工具 Schema 瘦身 40.2% 后，弱模型的填参正确率是否保持零退化？
+- **H5（独立 Reviewer 效果）**：独立 Reviewer 在真实 SRC 场景下能否有效拦截误报/级别不达标的验收申请，且不引发死循环反复驳回？
+- **H6（Planner 自主 `tool_budget`）**：Planner 是否能根据目标复杂度合理分配 `30~600` 次预算，避免简单探测乱给高预算或深挖给太少？
+- **H7（退役 `WORKPAD.json` 净收益）**：去掉 `WORKPAD` 后，靠 `last_progress_note` + `briefs/` + 真实目录文件是否完全覆盖长跑续接需求、无明显信息损失？
+- **H8（增强 Dreamer 实效）**：新增的跨子域迁移、缺口诊断与卡点破局建议在实战中是否确实能帮 Planner 打开新突破口？
 
-## 5. 待探讨设计扩展（用户批注）
+## 5. 已定型的设计共识
 
-- **Dreamer 能力边界扩展**：当前仅做跨资产组合线索提炼，后续可评估是否在不引入工具调用的前提下扩展跨子域模式迁移、高危链缺口诊断与事实矛盾巡检提醒。
-
-## 6. 暂时不要重新尝试的方案
-
-- 重新引入 `triage_assets` S/A/B/C 前置评级漏斗（`2bc964a` 已退场）。
-- 重新给 Planner 绑定 `update_playbook` 独立工具（`0efa4be` 已改零工具 `<planner_memo>`）。
-- 默认自动将离线机理卡/资产备注灌入 Worker System Prompt（保持 Pull-First 按需检索）。
-- 把 `verify_poc` 放回一线 Worker 做入库硬阻塞（保持优先入库 + 下游验真）。
-- 编译部署 `artex` 时省略 `-tags embedui`。
-
-## 7. 下次开发交接建议
-
-1. 用 `8787`（`v1`）与 `baseline` 跑 1~2 组同目标 SRC 对照实验，将真实结果补入 [EXP-001-baseline-vs-v1.md](experiments/EXP-001-baseline-vs-v1.md)。
-2. 结合实测结果讨论 Dreamer 扩展与 `findings_by_severity` 合入，规划 `v2`。
-3. 顺手修复上述 3 个历史遗留单测，让全仓 `go test -race ./...` 回归全绿。
+- **Pi RPC 与 Norma 双 Worker 运行时均保留**（默认 Pi RPC，`ARTEX_WORKER_RUNTIME=norma` 回退）。
+- **任务物料/凭据库（`list_materials` / `get_material` / `save_material`）保持按需可选**，仅多账号越权或跨子域复用凭据时使用。
+- **不再重踩的方案**：`triage_assets` 漏斗、`update_playbook`、`WORKPAD.json` 双写、默认自动注入离线机理卡/备注、Worker 端硬卡 `verify_poc`、省略 `-tags embedui` 编译部署。

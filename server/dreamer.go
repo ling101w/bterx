@@ -18,8 +18,10 @@ import (
 const (
 	dreamerMinNewFacts   = 6
 	dreamerRunCooldown   = 10 * time.Minute
-	dreamerMaxFacts      = 32
-	dreamerMaxActivities = 20
+	dreamerMaxFacts      = 28
+	dreamerMaxActivities = 16
+	dreamerMaxAssets     = 12
+	dreamerMaxStalled    = 8
 	dreamerWindowMaxByte = 22 * 1024
 )
 
@@ -110,7 +112,11 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 	if err != nil || taskIDInt <= 0 {
 		return
 	}
-	snap := buildDreamerSnapshot(taskIDInt, facts, t.Store)
+	var as *db.AssetStore
+	if e.m != nil {
+		as = e.m.Assets()
+	}
+	snap := buildDreamerSnapshotWithContext(taskIDInt, facts, t.Store, as)
 	if len(snap.Sources) == 0 {
 		return
 	}
@@ -139,8 +145,13 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 	}
 	var actionable []string
 	for _, p := range props {
-		if p.Kind == "chain_upgrade_advice" || (p.Kind == "cross_asset_relation" && (p.Relation == "contradicts" || p.Relation == "chains_with")) {
+		switch p.Kind {
+		case "chain_upgrade_advice", "cross_subdomain_transfer", "chain_gap_diagnosis", "stalled_pivot_advice":
 			actionable = append(actionable, fmt.Sprintf("[%s] %s", p.Kind, p.Text))
+		case "cross_asset_relation":
+			if p.Relation == "contradicts" || p.Relation == "chains_with" {
+				actionable = append(actionable, fmt.Sprintf("[%s:%s] %s", p.Kind, p.Relation, p.Text))
+			}
 		}
 	}
 	if len(actionable) > 0 {
@@ -159,6 +170,10 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 }
 
 func buildDreamerSnapshot(taskID int64, facts []*db.Node, ts *db.ExplorationStore) agent.DreamerSnapshot {
+	return buildDreamerSnapshotWithContext(taskID, facts, ts, nil)
+}
+
+func buildDreamerSnapshotWithContext(taskID int64, facts []*db.Node, ts *db.ExplorationStore, as *db.AssetStore) agent.DreamerSnapshot {
 	snap := agent.DreamerSnapshot{
 		TaskID: taskID,
 		Status: "running",
@@ -208,10 +223,122 @@ func buildDreamerSnapshot(taskID int64, facts []*db.Node, ts *db.ExplorationStor
 		totalBytes += len(text) + 128
 		addedFacts++
 	}
+	// Sibling assets/tech stacks for cross-subdomain pattern transfer.
+	if as != nil && totalBytes < dreamerWindowMaxByte && len(snap.Sources) < 60 {
+		if items, err := as.QueryByTask(taskID, "", dreamerMaxAssets*2, 0); err == nil {
+			addedAssets := 0
+			for _, a := range items {
+				if addedAssets >= dreamerMaxAssets || totalBytes >= dreamerWindowMaxByte || len(snap.Sources) >= 60 {
+					break
+				}
+				if a == nil || a.ID <= 0 {
+					continue
+				}
+				target := strings.TrimSpace(a.URL)
+				if target == "" {
+					target = strings.TrimSpace(a.Domain)
+				}
+				if target == "" {
+					target = strings.TrimSpace(a.IP)
+				}
+				if target == "" {
+					continue
+				}
+				parts := []string{fmt.Sprintf("asset#%d [%s] %s", a.ID, a.Type, target)}
+				if len(a.Technologies) > 0 {
+					parts = append(parts, "tech="+strings.Join(a.Technologies, ","))
+				}
+				if a.StatusCode != nil && *a.StatusCode > 0 {
+					parts = append(parts, fmt.Sprintf("status=%d", *a.StatusCode))
+				}
+				text := strings.Join(parts, " | ")
+				if len(text) > 400 {
+					text = text[:400]
+				}
+				if totalBytes+len(text)+128 > dreamerWindowMaxByte {
+					break
+				}
+				snap.Sources = append(snap.Sources, agent.DreamerSource{
+					TaskID: taskID,
+					Kind:   "asset",
+					ID:     a.ID,
+					Origin: "assets",
+					Text:   text,
+				})
+				totalBytes += len(text) + 128
+				addedAssets++
+			}
+		}
+	}
+	// Multi-round stalled assets (>=2 finished intents on the same asset) for orthogonal pivot advice.
+	if ts != nil && totalBytes < dreamerWindowMaxByte && len(snap.Sources) < 60 {
+		if intents, err := ts.ListByKind(db.KindIntent, 120); err == nil {
+			byAsset := map[int64][]*db.Node{}
+			for _, n := range intents {
+				if n == nil {
+					continue
+				}
+				switch n.State {
+				case "done", "exhausted", "stopped", "blocked":
+				default:
+					continue
+				}
+				var p struct {
+					AssetIDs []int64 `json:"asset_ids"`
+				}
+				_ = json.Unmarshal(n.Payload, &p)
+				for _, aid := range p.AssetIDs {
+					if aid > 0 {
+						byAsset[aid] = append(byAsset[aid], n)
+					}
+				}
+			}
+			addedStalled := 0
+			seenIntent := map[int64]bool{}
+			for aid, list := range byAsset {
+				if len(list) < 2 {
+					continue
+				}
+				for _, n := range list {
+					if addedStalled >= dreamerMaxStalled || totalBytes >= dreamerWindowMaxByte || len(snap.Sources) >= 60 {
+						break
+					}
+					if seenIntent[n.ID] {
+						continue
+					}
+					var p struct {
+						Summary string `json:"summary"`
+					}
+					_ = json.Unmarshal(n.Payload, &p)
+					sm := strings.TrimSpace(p.Summary)
+					if sm == "" {
+						continue
+					}
+					text := fmt.Sprintf("stalled_asset#%d (%d轮已结) intent#%d [%s]: %s", aid, len(list), n.ID, n.State, sm)
+					if len(text) > 400 {
+						text = text[:400]
+					}
+					if totalBytes+len(text)+128 > dreamerWindowMaxByte {
+						break
+					}
+					seenIntent[n.ID] = true
+					snap.Sources = append(snap.Sources, agent.DreamerSource{
+						TaskID: taskID,
+						Kind:   "intent",
+						ID:     n.ID,
+						Origin: "scheduler",
+						Text:   text,
+					})
+					totalBytes += len(text) + 128
+					addedStalled++
+				}
+			}
+		}
+	}
 	if ts != nil && totalBytes < dreamerWindowMaxByte {
 		if acts, err := ts.RecentWorkerActivities(dreamerMaxActivities); err == nil {
 			for _, a := range acts {
-				if totalBytes >= dreamerWindowMaxByte || len(snap.Sources) >= 60 {
+				if totalBytes >= dreamerWindowMaxByte || len(snap.Sources) >= 64 {
 					break
 				}
 				txt := strings.TrimSpace(a.Summary)

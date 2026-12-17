@@ -135,33 +135,28 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints 始终可用(不依赖 asset store):正文已含「先抽操作约束再拆目标」这步
 	// (可在 agent 编辑页改措辞),这里只需接上工具。
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
-	// Large target lists (e.g. hundreds of SRC hostnames) are parsed and
-	// batch-registered deterministically in Go to eliminate multi-turn LLM
-	// scope-copying overhead while preserving all non-host prose/constraints.
-	autoScope, autoScoped := autoRegisterLargeHostScope(as, taskID, desc, autoScopeLargeListMinHosts)
-	if as != nil && taskID > 0 && !autoScoped {
-		tools = append(tools, tsx.addTaskScope())
+	parsedEntries, nonHostProse, parsedSummary := parseLargeHostList(desc)
+	hasLargeHostList := len(parsedEntries) >= autoScopeLargeListMinHosts
+	if as != nil && taskID > 0 {
+		tools = append(tools,
+			tsx.addTaskScope(),
+			tsx.parseScopeTargetsTool(desc),
+			tsx.batchImportScopeTool(desc),
+		)
 		sys += goalsScopeTail
+		sys += "\n- **批量目标小工具（按需调用，由你决策）**：当任务描述包含大批量主机/URL/IP/CIDR 清单时，先调 `parse_scope_targets` 核查解析预览与文字约束，确认后调 `batch_import_scope`（可在 `exclude_hosts` 排除禁止测试的主机）一次性批量登记范围，无需逐条手抄 `add_task_scope`。"
 	}
 	userMsg := "任务目标：\n" + goalText
-	if autoScoped {
-		if emit != nil {
-			emit(db.Activity{
-				Worker:  "planner",
-				Kind:    "text",
-				Summary: fmt.Sprintf("大批量目标清单自动范围登记：%s", autoScope.Summary),
-				Detail:  autoScope.Summary,
-			})
-		}
+	if hasLargeHostList && as != nil && taskID > 0 {
 		var descBuf strings.Builder
-		if strings.TrimSpace(autoScope.NonHostProse) != "" {
-			descBuf.WriteString(autoScope.NonHostProse)
+		if strings.TrimSpace(nonHostProse) != "" {
+			descBuf.WriteString(nonHostProse)
 			descBuf.WriteString("\n\n")
 		}
-		descBuf.WriteString("[系统已自动将任务描述中的大批量目标清单登记到任务范围：")
-		descBuf.WriteString(autoScope.Summary)
-		descBuf.WriteString("。无需再调用 add_task_scope，请直接抽取操作约束（如有）并调用 set_goals 拆分最终目标。]")
-		userMsg += "\n\n任务描述（背景信息，已自动折叠纯主机清单）：\n" + descBuf.String()
+		descBuf.WriteString("[任务描述中包含大批量主机/目标清单：")
+		descBuf.WriteString(parsedSummary)
+		descBuf.WriteString("。框架未擅自写库——请先核对上方文字约束，再按需调用 `parse_scope_targets` 核查并用 `batch_import_scope(exclude_hosts=[...])` 一次性批量登记范围，随后调用 `set_goals` 提交最终目标。]")
+		userMsg += "\n\n任务描述（背景信息，大批量纯主机清单已折叠，供小工具直接读取）：\n" + descBuf.String()
 	} else if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\n任务描述（背景信息，可能含靶标范围/数量要求/交战说明；仅供参考，不要臆造其中未提及的内容）：\n" + d
 	}
@@ -408,4 +403,106 @@ func autoRegisterLargeHostScope(as *db.AssetStore, taskID int64, desc string, mi
 		NonHostProse: prose,
 		Summary:      summary,
 	}, true
+}
+
+const (
+	ParseScopeTargetsToolName = "parse_scope_targets"
+	BatchImportScopeToolName  = "batch_import_scope"
+)
+
+// parseScopeTargetsTool exposes pure-Go target-list parsing to the Goals agent
+// so the Agent decides whether and how to batch-import scope instead of the
+// framework mutating task_scope behind its back.
+func (t *ToolSet) parseScopeTargetsTool(defaultText string) actool.CoreTool {
+	return readTool(ParseScopeTargetsToolName,
+		"解析纯主机/URL/IP/CIDR 目标清单（不写库）。省略 text 时自动读取当前任务描述，返回解析数量、根域分组摘要、前 20 条样本与非主机文字约束。",
+		obj(map[string]any{
+			"text": str("可选：要解析的文本；省略时默认解析当前任务描述"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(in, &a)
+			src := a.Text
+			if strings.TrimSpace(src) == "" {
+				src = defaultText
+			}
+			entries, prose, summary := parseLargeHostList(src)
+			sampleN := min(len(entries), 20)
+			samples := make([]map[string]string, 0, sampleN)
+			for i := 0; i < sampleN; i++ {
+				samples = append(samples, map[string]string{
+					"kind":  entries[i].Kind,
+					"value": entries[i].Value,
+				})
+			}
+			return jsonResult(map[string]any{
+				"count":          len(entries),
+				"summary":        summary,
+				"sample_entries": samples,
+				"non_host_prose": prose,
+			})
+		})
+}
+
+// batchImportScopeTool lets the Goals agent bulk-register parsed target hosts
+// into task_scope in one call while explicitly excluding any denied hosts.
+func (t *ToolSet) batchImportScopeTool(defaultText string) actool.CoreTool {
+	return writeTool(BatchImportScopeToolName,
+		"按需批量登记任务测试范围（从纯主机/URL/IP/CIDR 清单一次写入 task_scope）。省略 text 时自动读取当前任务描述；可通过 exclude_hosts 排除禁止测试的主机/域名。",
+		obj(map[string]any{
+			"text":          str("可选：要批量导入的清单文本；省略时默认读取当前任务描述"),
+			"exclude_hosts": arrOf(str("可选：需排除的禁止测试主机/域名/IP（大小写不敏感）")),
+			"reason":        str("可选：登记理由说明"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.as == nil || t.taskID <= 0 {
+				return actool.Errorf("batch_import_scope 未启用：缺少任务资产上下文"), nil
+			}
+			var a struct {
+				Text         string   `json:"text"`
+				ExcludeHosts []string `json:"exclude_hosts"`
+				Reason       string   `json:"reason"`
+			}
+			_ = json.Unmarshal(in, &a)
+			src := a.Text
+			if strings.TrimSpace(src) == "" {
+				src = defaultText
+			}
+			entries, _, _ := parseLargeHostList(src)
+			if len(entries) == 0 {
+				return actool.Text(`{"registered":0,"note":"未在文本中识别到纯主机/URL/IP/CIDR 行，请改用 add_task_scope 手动登记"}`), nil
+			}
+			excluded := make(map[string]bool, len(a.ExcludeHosts))
+			for _, h := range a.ExcludeHosts {
+				h = strings.ToLower(strings.TrimSpace(h))
+				if h != "" {
+					excluded[h] = true
+				}
+			}
+			reason := strings.TrimSpace(a.Reason)
+			if reason == "" {
+				reason = "goals_tool: batch_import_scope"
+			}
+			var kept []autoScopeEntry
+			registered := 0
+			skippedExcluded := 0
+			for _, e := range entries {
+				valLow := strings.ToLower(strings.TrimSpace(e.Value))
+				if excluded[valLow] {
+					skippedExcluded++
+					continue
+				}
+				if _, err := t.as.AddAgentScope(t.taskID, e.Kind, e.Value, reason, "agent"); err == nil {
+					registered++
+					kept = append(kept, e)
+				}
+			}
+			return jsonResult(map[string]any{
+				"registered":       registered,
+				"skipped_excluded": skippedExcluded,
+				"summary":          formatAutoScopeSummary(kept),
+			})
+		})
 }
