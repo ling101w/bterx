@@ -436,24 +436,24 @@ func (t *ToolSet) SetWorkpadRunDir(runDir string) { t.workpadRunDir = runDir }
 // fresh-context lease relays and Planner inspection before steering.
 func (t *ToolSet) updateWorkpadTool() actool.CoreTool {
 	return t.writeExpTool(WorkpadUpdateToolName,
-		"更新本意图的局部战术黑板（WORKPAD.json，硬上限 6KB）：用于记录本战线的局部假设图（nodes: id/parent_id/summary/status/evidence_ref）、工作目录脚本账本（artifacts）、已证伪死路（dead_ends）与下一棒起手动作（next_actions）。短任务无需调用；跑久了、阶段切换或租约收尾时调用，既能让下次清爽换班无缝衔接不丢手感，也能让规划者快速看懂你的战局再做精准纠偏。不会覆盖规划者纠偏记录。",
+		"更新本意图局部战术黑板 WORKPAD.json（≤6KB，保留 planner_steers）。短任务免调；多阶段推进、留有脚本或收尾前调用。",
 		obj(map[string]any{
-			"stage": str("当前所处战术阶段一句话总结（≤160字）"),
+			"stage": str("当前阶段一句话(≤160字)"),
 			"upsert_nodes": arrOf(obj(map[string]any{
-				"id":           str("局部节点 ID（如 h1 / n1 / auth1）"),
-				"parent_id":    str("可选：因果上游局部节点 ID，构成局部思维图"),
-				"summary":      str("假设、阶段突破或关键机理（≤200字）"),
-				"status":       str("active / proven / disproved / blocked"),
-				"evidence_ref": str("可选：证据引用（如本地脚本路径、cmd-output 文件或关键回显摘要，≤140字）"),
+				"id":           str("节点 ID"),
+				"parent_id":    str("上游节点 ID"),
+				"summary":      str("假设/突破(≤200字)"),
+				"status":       str("active|proven|disproved|blocked"),
+				"evidence_ref": str("证据/文件路径(≤140字)"),
 			}, "id", "summary")),
-			"remove_nodes": arrOf(str("要清理的局部节点 ID")),
+			"remove_nodes": arrOf(str("待删节点 ID")),
 			"artifacts": arrOf(obj(map[string]any{
-				"path": str("工作目录相对路径（如 exp.py / scan.txt）"),
-				"note": str("用途与当前完成状态（≤160字）"),
+				"path": str("相对路径"),
+				"note": str("用途与状态(≤160字)"),
 			}, "path")),
-			"dead_ends":    arrOf(str("已彻底证伪的路径/payload 与原因（≤10条），防止换班后重踩")),
-			"next_actions": arrOf(str("按优先级排列的下一步具体动作（≤4条），供下一棒起手直接执行")),
-			"replace_all":  map[string]any{"type": "boolean", "description": "可选：true 时整板重写（保留 planner_steers 与 relay_count）"},
+			"dead_ends":    arrOf(str("已证伪路径与窄边界(≤10条)")),
+			"next_actions": arrOf(str("下一步具体动作(≤4条)")),
+			"replace_all":  map[string]any{"type": "boolean", "description": "true 时整板重写(保留 planner_steers/relay_count)"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if strings.TrimSpace(t.workpadRunDir) == "" {
@@ -493,9 +493,9 @@ func (t *ToolSet) updateWorkpadTool() actool.CoreTool {
 // WORKPAD.json tactical graph directly before deciding steer_work / kill_work.
 func (t *ToolSet) getWorkerWorkpadTool() actool.CoreTool {
 	return t.readExpTool(WorkpadGetToolName,
-		"读取某条意图(work)的局部战术黑板 WORKPAD.json（含 stage、局部假设图 nodes、工作目录脚本账本 artifacts、已证伪死路 dead_ends、next_actions 与 planner_steers）。适用于运行时间较长或已续租（workpad_ready=true）的 Worker：先看小黑板快速掌握战局再决定 steer_work/kill_work，仅在需核验原始命令输出时再下钻 get_worker_trace；若 workpad_ready=false（短跑/早期），直接用 get_worker_trace 看原始步骤。",
+		"读取运行中意图的局部战术黑板 WORKPAD.json（workpad_ready=true 时优先看它，未就绪再查 get_worker_trace）。",
 		obj(map[string]any{
-			"intent_id": idp("意图 id（= work 句柄）"),
+			"intent_id": idp("意图 id"),
 		}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

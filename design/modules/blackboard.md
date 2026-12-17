@@ -14,17 +14,18 @@
 | **任务物料/凭据库** | `task_intelligence`（复用） | `list_materials`（脱敏目录，Planner/Worker 可见）、`get_material` / `save_material`（Worker 读写明文凭据/Token/Cookie） |
 | **执行活动** | `exploration_activities` | `kind` (`text`/`tool_use`/`tool_result`)、`tool`、`summary`（信号感知智能摘要）、`detail`（完整负载） |
 
-## 3. 关键防污染与防损耗机制（`baseline`）
+## 3. 关键防污染与防损耗机制（`v1`）
 
 1. **写入口防幻觉门禁（`classifyFactInitialState`）**：对声明 `observed` 或高影响安全结论但既无 `evidence` 又无有效非错误 `evidence_activity_id` 的事实，自动降级为 `unverified`。
 2. **追加式撤回历史（`retract_fact`）**：严禁物理删节点；将事实状态改为 `disputed`/`retracted` 并在 `payload.retraction_history` 追加不可覆盖审计记录；`add_intent` 拒绝以 `retracted` 事实作 `parent_ids`。
 3. **大清单 Go 确定性预入资产（`agent/goals.go`）**：任务描述含 ≥15 行纯主机/域名时，由 Go 代码直接正则提取并批量 `Upsert`，避免模型在拆解阶段浪费数千 Token。
 4. **信号感知型工具摘要（`agent/capture.go`）**：取代朴素截断首行，优先抽取 HTTP 状态码/跳转、JSON 错误码/关键字段、报错栈、匹配计数与高价值线索生成 `summary`。
+5. **精简重型工具 Schema（v1）**：在不改任何字段名、类型、枚举与必填项的前提下，将 `insert_assets` / `add_intent` / `update_workpad` / `get_worker_workpad` / `report_finding` 5 个高频工具的描述+Schema 总字节从 13,283B 压缩至 7,949B（-40.2%），经 `src_planner_funnel_v8` 刷库生效。
 
 ## 4. 上下游依赖关系
 
 - **上游**：`agent/goals.go`、`agent/worker.go`、`agent/planner.go`、`enrich/`（异步 DNS/HTTP 补全）
-- **下游**：`agent/commander.go`（L1 视图）、`server/dreamer.go`、`evidence/` & `report/`
+- **下游**：`agent/commander.go`（L1 视图）、`server/dreamer.go`、`agent/asset_brief.go`、`evidence/` & `report/`
 
 ## 5. 核心实现映射
 
@@ -40,9 +41,9 @@
 ## 6. 关联约束与决策
 
 - **关联不变量**：`INV-002`、`INV-005`、`INV-008`、`INV-009`、`INV-012`
-- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)
+- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)
 
-## 7. 当前已知问题（`baseline`）
+## 7. 当前已知问题（`v1`）
 
-- 5 个高频工具（`insert_assets`/`add_intent`/`update_workpad`/`get_worker_workpad`/`report_finding`）的描述+Schema 在 PG 中合计占 **13,283 字节**，存在明显瘦身空间。
+- 瘦身后的 5 个重型工具描述对弱模型填参准确率的影响待 `EXP-001` 实测确认。
 - `TestGraphOverviewExpandsAssociatedCompanyScope` 与 `TestCaptureApprovalLifecycle` 为历史遗留失败用例。

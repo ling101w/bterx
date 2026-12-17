@@ -508,10 +508,19 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			runningCompact[i]["idle_seconds"] = tm.IdleSeconds
 			runningCompact[i]["since_last_progress_seconds"] = tm.SinceLastProgressSeconds
 			runningCompact[i]["tool_calls"] = tm.ToolCalls
+			if tm.ToolBudget > 0 {
+				runningCompact[i]["tool_budget"] = tm.ToolBudget
+			}
 			runningCompact[i]["tool_calls_since_progress"] = tm.ToolCallsSinceProgress
 			runningCompact[i]["tool_errors"] = tm.ToolErrors
 			runningCompact[i]["consecutive_errors"] = tm.ConsecutiveErrors
 			runningCompact[i]["repeated_tool_calls"] = tm.RepeatedToolCalls
+			if tm.LastTool != "" {
+				runningCompact[i]["last_tool"] = tm.LastTool
+			}
+			if tm.LastProgressNote != "" {
+				runningCompact[i]["last_progress_note"] = tm.LastProgressNote
+			}
 			runningCompact[i]["facts_written"] = tm.FactsWritten
 			if tm.CheckInMinutes > 0 {
 				runningCompact[i]["check_in_minutes"] = tm.CheckInMinutes
@@ -1548,26 +1557,24 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
-		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。\n"+
-		"★主动模型分级：常规信息收集/广度扫描留空 pinned_profile_id（走默认快模型）；仅当弱模型卡住、或面对复杂业务逻辑/多步利用链时，传 pinned_profile_id 升档到强模型或换厂商破局。\n"+
-		"★动态超时预算：可选传 budget_tier（quick=10m 轻探/快扫、standard=20m 常规、deep=40m 复杂链/慢强模型、endgame=60m 高分残局硬骨头）或精确 run_seconds（180~3600 秒）；省略则沿用默认档。仍受任务总截止时间夹逼。",
+	return t.writeExpTool("add_intent",
+		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。budget_tier 控制工具调用预算（quick=60/standard=120/deep=200/endgame=260）。",
 		obj(map[string]any{
-			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/pinned_profile_id/model_reason/budget_tier/run_seconds）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":           str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
-			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示，也不能填已被撤回(retracted)的事实**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-			"experience_refs":   map[string]any{"type": "array", "maxItems": 3, "description": "可选：实际采用的历史方法及刚读取的revision；不是当前事实或授权。程序自动登记adopted。", "items": obj(map[string]any{"id": str("真实经验编号"), "revision": str("search/get返回的revision")}, "id", "revision")},
-			"priority":          intp("优先级 0-10，默认5"),
-			"pinned_profile_id": idp("可选：主动模型分级。指定执行本意图的 LLM profile id（来自 llm_profiles / list_llm_profiles）；常规任务留空走默认档，复杂攻坚或弱模型卡住时升档强模型/跨厂商模型"),
-			"model_reason":      str("可选：传 pinned_profile_id 时简要说明升档/换模型理由"),
-			"budget_tier":        map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "可选：动态超时档位。quick=600s(10m 轻探)、standard=1200s(20m 常规)、deep=2400s(40m 深挖/慢强模型)、endgame=3600s(60m 残局压轴)"},
-			"run_seconds":        intp("可选：精确指定本意图最大运行时长（180~3600 秒），优先级高于 budget_tier"),
-			"lane":               map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "可选：双车道调度标记。recon=广度轻探（可跨 Host 并发）；deep=单系统业务深挖（默认启用同 Host 互斥锁，防互踢登录态与打爆 WAF）"},
-			"host_lock":          map[string]any{"type": "boolean", "description": "可选：显式覆盖同 Host 互斥锁（lane=deep 默认 true，recon 默认 false）"},
-			"target_host":        str("可选：主目标主机/域名（未传时自动从 asset_ids 解析），用于同 Host 互斥锁与 WAF 冷却避让"),
-			"check_in_minutes":   intp("可选：自定义无进展复查闹钟间隔（5~60 分钟）；到点且期间无新确认事实时唤醒规划者自主拍板，运行时不替你做策略决定"),
-			"idempotency_key":    str("可选：幂等派单键；若本任务已有相同键或完全相同的活跃意图（open/running/paused），直接复用已有意图不重复派单"),
+			"intents":           map[string]any{"type": "array", "description": "批量派单数组，元素字段同顶层；返回等长 ids/errors", "items": map[string]any{"type": "object"}},
+			"summary":           str("[单条] 一句话目标：做什么+为什么"),
+			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id 列表(list_assets 返回，非节点 id；具体目标尽量填)"},
+			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游已确认 fact/finding 节点 id（非意图/已撤回；新侦察留空）"},
+			"experience_refs":   map[string]any{"type": "array", "maxItems": 3, "description": "可选：采用的历史经验 {id,revision}（≤3）", "items": obj(map[string]any{"id": str("经验 id"), "revision": str("版本号")}, "id", "revision")},
+			"priority":          intp("优先级 0-10，默认 5"),
+			"pinned_profile_id": idp("可选：指定 LLM profile id（常规留空，攻坚升档）"),
+			"model_reason":      str("可选：升档/换模型理由"),
+			"budget_tier":       map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "工具预算档位：quick(60次)/standard(120次)/deep(200次)/endgame(260次)"},
+			"run_seconds":       intp("可选：显式墙钟秒数上限(180~3600)"),
+			"lane":              map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "车道：recon(广度并发) / deep(单系统深挖，默认同 Host 互斥)"},
+			"host_lock":         map[string]any{"type": "boolean", "description": "可选：覆盖同 Host 互斥锁"},
+			"target_host":       str("可选：主目标主机/域名(未传从 asset_ids/summary 解析)"),
+			"check_in_minutes":  intp("可选：无进展复查闹钟间隔(5~60分钟)"),
+			"idempotency_key":   str("可选：幂等键，避免重复派单"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if taskClockFrom(ctx).Final {
@@ -1736,13 +1743,13 @@ func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 }
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞并优先入库（下游报告/复测 Agent 会负责流量核验、补绑与成文，Worker 专注打穿与提供可复现 evidence 即可）。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "登记已实锤漏洞并优先入库（下游 Agent 接手流量补绑与成文）。任务内传 intent_id；返回 finding_id 与 finding_node_id。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
-		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
-		"evidence":         str("证据/PoC 文本"),
-		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
-		"traffic_refs": map[string]any{"type": "array", "description": "可选；如有现成流量 ID 可顺手传入，缺失也不阻止入库（下游报告 Agent 会结合全量录包核验与补绑）。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
-			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
+		"intent_id": idp("当前意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"evidence":         str("可复现证据/PoC"),
+		"evidence_hint_id": idp("可选：本任务关联提示节点 id"),
+		"traffic_refs": map[string]any{"type": "array", "description": "可选：已有流量引用(缺省不阻塞入库)",
+			"items": obj(map[string]any{"traffic_id": str("流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("支撑说明")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string

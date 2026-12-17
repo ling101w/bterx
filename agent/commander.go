@@ -94,10 +94,13 @@ type IntentTelemetryInfo struct {
 	IdleSeconds              int64    `json:"idle_seconds"`
 	SinceLastProgressSeconds int64    `json:"since_last_progress_seconds"`
 	ToolCalls                int      `json:"tool_calls"`
+	ToolBudget               int      `json:"tool_budget,omitempty"`
 	ToolCallsSinceProgress   int      `json:"tool_calls_since_progress"`
 	ToolErrors               int      `json:"tool_errors"`
 	ConsecutiveErrors        int      `json:"consecutive_errors"`
 	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
+	LastTool                 string   `json:"last_tool,omitempty"`
+	LastProgressNote         string   `json:"last_progress_note,omitempty"`
 	FactsWritten             int      `json:"facts_written"`
 	FindingsWritten          int      `json:"findings_written"`
 	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`

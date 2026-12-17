@@ -1638,6 +1638,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	priorCheckIns := db.IntentRuntimeInt(intent, "check_in_count")
 	tm := e.beginIntentTelemetryWithMeta(t.ID, intent.ID, name, intentPinnedProfileID(intent), lane, hostLock, targetHost, checkInMin, priorCheckIns)
+	if calls, _, _ := agent.IntentToolCallBudget(intent); calls > 0 {
+		tm.setToolBudget(calls)
+	}
 	tm.setLockedHosts(intentHosts)
 	defer e.endIntentTelemetry(intent.ID)
 	defer func() {

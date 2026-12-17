@@ -479,7 +479,7 @@ const workerDefaultTmpl = `你是授权安全测试系统的执行者（Worker�
 ## 推进纪律
 1. **首棒自主闭环（Bootstrap 模式）**：连续完成“指纹与入口采集 → 前端/JS 与配置分析 → 按需 ` + "`kb_query`" + ` 核查 → 漏洞验证与纵深利用”，**拿到凭据/特权会话/文件读/代码执行等阶段性原语时先落盘再继续打穿，绝不半路交回规划者**；遇到初次受阻把可行绕过变体走完再定论。发现其他独立主机或平行服务面时用 ` + "`insert_assets`" + `/` + "`record_fact`" + ` 甩回黑板，自己聚焦当前主线。
 2. **授权红线**：系统提示若附【操作约束】为最高优先级，每条探测前自检，违反即不做。
-3. **批量化脚本验证**：把多路径探活、多变体对比合写成单次 Python/Shell 脚本批量执行，只打印关键差异与摘要，杜绝碎片化单步往返。
+3. **批量化脚本验证与进度简报**：把多路径探活、多变体对比合写成单次 Python/Shell 脚本批量执行，只打印关键差异与摘要，杜绝碎片化单步往返；**每轮调用工具前顺手用一句话说明当前进度与下一步**（规划者直接读这行摘要巡检，减少打断）。
 
 ## 边发现边写回（写进图才算数，勿攒到步数耗尽）
 - **` + "`insert_assets`" + `（资产图）**：只登记子域/服务/接口/指纹/凭据等资产本体。
@@ -600,16 +600,20 @@ func intentSummaryText(intent *db.Node) string {
 }
 
 func renderIntentTask(intent *db.Node, timeout time.Duration, tier string) string {
-	budgetNote := ""
+	calls, grace, effTier := IntentToolCallBudget(intent)
+	if tier == "" {
+		tier = effTier
+	}
+	budgetNote := fmt.Sprintf("\n本意图工具调用预算：%d 次 + %d 次收尾宽限（以实际工具调用次数为主控，不受慢思考或限流重试拖垮；临近上限收到收尾提醒时先落库再结束）", calls, grace)
 	if timeout > 0 && (tier != "" || intentHasExplicitRunSeconds(intent)) {
 		mins := int(timeout.Round(time.Minute) / time.Minute)
 		if mins < 1 {
 			mins = 1
 		}
 		if tier != "" {
-			budgetNote = fmt.Sprintf("\n本意图动态时间预算：%d 分钟（档位 %s，以系统预算为准合理安排深挖与收口）", mins, tier)
+			budgetNote += fmt.Sprintf("；墙钟安全上限 %d 分钟（档位 %s）", mins, tier)
 		} else {
-			budgetNote = fmt.Sprintf("\n本意图动态时间预算：%d 分钟（以系统预算为准合理安排深挖与收口）", mins)
+			budgetNote += fmt.Sprintf("；墙钟安全上限 %d 分钟", mins)
 		}
 	}
 	return fmt.Sprintf("\n\n【你领到的意图（围绕本目标持续纵深推进，边发现边写回事实/发现；遇到平行无关新入口先落 fact 交规划者并发，切勿在拿到关键突破时半路停手）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）%s", string(intent.Payload), intent.ID, budgetNote)
@@ -762,6 +766,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	tsx.SetWorkpadRunDir(runDir)
 	workpad, _ := LoadWorkpad(runDir)
@@ -822,6 +827,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	intentTimeout, intentTier := IntentRunTimeout(intent, w.runTimeout)
+	toolBudgetCalls, _, effBudgetTier := IntentToolCallBudget(intent)
+	if intentTier == "" {
+		intentTier = effBudgetTier
+	}
+	intentTimeout = IntentWallClockSafetyCeiling(intent, intentTimeout, intentTier)
 	sysBody += renderIntentTask(intent, intentTimeout, intentTier)
 	if cards, err := ts.IntentExperienceCards(intent.ID); err == nil && len(cards) > 0 {
 		if raw, err := json.Marshal(cards); err == nil {
@@ -863,7 +873,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			sysBody += RenderMechanismCardsBlock(mechCards)
 		}
 	}
-	if idxLine := buildWorkerResourceIndex(ctx, taskID, ts, intentAssetIDs(intent)); idxLine != "" {
+	briefAssetIDs := intentAssetIDs(intent)
+	if len(briefAssetIDs) == 0 && ts != nil && intent != nil && intent.ID > 0 {
+		if m, err := ts.NodeAssets([]int64{intent.ID}); err == nil {
+			briefAssetIDs = m[intent.ID]
+		}
+	}
+	assetRound := CountPriorAssetRounds(ts, intent, briefAssetIDs) + 1
+	if pivotDir := RenderAssetPivotDirective(assetRound); pivotDir != "" {
+		sysBody += pivotDir
+	}
+	if idxLine := buildWorkerResourceIndex(ctx, taskID, ts, briefAssetIDs); idxLine != "" {
 		sysBody += idxLine
 	}
 	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；发现真实漏洞时优先直接 report_finding 入库（下游报告/复测 Agent 会接手流量整理与报告撰写）。若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
@@ -907,7 +927,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Bash 子命令默认不强塞 MITM 代理；按需通过 bterx-capture / ARTEX_RECORD_PROXY 留证。
 		BashEnv:    workerBashEnv(egressAddr, recordAddr, recordCA, captureBinDir),
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxTurns: func() int {
+			if w.maxTurns > 0 {
+				return w.maxTurns
+			}
+			return toolBudgetCalls
+		}(), // default governed by per-tier tool-call budget (with 10 settlement turns)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,
@@ -944,6 +969,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
+	if briefExcerpt := RenderAssetBriefsExcerpt(taskDir, briefAssetIDs, assetBriefInjectMaxRunes); briefExcerpt != "" {
+		input += "\n\n【同资产历史轮次简报（只读交接记忆，勿照抄过期凭据，优先切入新面）】\n" + workerEnv.wrap("asset_briefs", briefExcerpt)
+	}
 	if terminalOnlyHandoff {
 		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workpad, workerEnv); hb != "" {
 			input += hb
@@ -965,7 +993,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				Detail:  WorkpadDigest(workpad),
 			})
 		}
-		return w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
+		reason, writes, err := w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
+		if message == "" {
+			RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err)
+		}
+		return reason, writes, err
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
@@ -1026,6 +1058,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	if message == "" {
+		RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err)
+	}
 	return reason, tsx.Writes(), err
 }
 

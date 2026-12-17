@@ -1,23 +1,23 @@
-# BTERX 当前系统架构（baseline · 参考 Ncode 修改前）
+# BTERX 当前系统架构（v1 · 借鉴 Ncode 6 项改造后）
 
-> **权威性声明**：本文件严格对应 `baseline` 标签时刻的真实代码实现（`2898940`，参考 Ncode 改造之前），每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
+> **权威性声明**：本文件严格对应 `v1` 标签时刻的真实代码实现（基于 `baseline` 叠加 Ncode 6 项改造），每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
 
 ## 1. 整体架构图
 
 ```mermaid
 flowchart TD
-    User["用户 / WebUI (Next.js embedui)"] --> API["HTTP Server & Manager<br/>server/server.go · server/manager.go"]
+    User["用户 / WebUI (Next.js embedui)"] --> API["HTTP Server & Manager<br/>server/server.go (重启孤儿智能对账) · server/manager.go"]
     API --> Goals["目标拆解 + ≥15主机 Go 预入库<br/>agent/goals.go"]
-    Goals --> PG[("PostgreSQL 黑板<br/>exploration_nodes / edges / assets / findings / activities")]
+    Goals --> PG[("PostgreSQL 黑板<br/>5高频工具Schema精简 -40.2%")]
 
     API --> Engine["任务引擎 Engine<br/>server/engine.go"]
-    Engine --> QGate{"Quiet Gate + 探针闹钟<br/>server/supervisor_probe.go"}
+    Engine --> QGate{"Quiet Gate + 探针直出<br/>last_progress_note / tool_budget<br/>server/supervisor_probe.go"}
     QGate -->|事件/闹钟/完成触发| Planner["Planner（统一任务指挥官）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
     Planner -->|add_intent / steer / kill / escalate / prove_goal| Engine
     Planner -->|零工具滚动备忘| Memo[("<taskDir>/PLANNER_MEMO.md")]
 
-    Engine -->|"claimNext (双车道 + 同Host互斥 + WAF冷却)<br/>纯墙钟预算 10/20/40/60m"| Worker["Worker 执行池<br/>agent/worker.go"]
-    Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>agent/worker_pi.go"]
+    Engine -->|"claimNext (双车道 + 同Host互斥 + WAF冷却)<br/>工具次数主控 60/120/200/260 + 宽限收尾"| Worker["Worker 执行池<br/>agent/worker.go"]
+    Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>实时UTC+8时钟戳<br/>agent/worker_pi.go"]
     Worker -. 显式回退 .-> Norma["内置 Norma 会话<br/>agent/worker.go"]
 
     Pi -->|本地 HTTP /llm/*| PiProxy["Go 本地 LLM Proxy<br/>并发闸门 + 429退避 + 配额故障转移<br/>server/pi_llm_proxy.go"]
@@ -27,7 +27,7 @@ flowchart TD
     Pi -->|PreToolUse / PostToolUse 桥接| Guard["Guard + Intercept/Judge<br/>guard/ · intercept/"]
     Guard --> Tools["原生 Bash/Read/Write + 黑板/物料/KB 工具<br/>agent/tools.go · tools_insert.go · kb_query.go"]
     Tools --> PG
-    Tools --> LocalFiles[("<taskDir>/i<id>/WORKPAD.json<br/>.tool-results/")]
+    Tools --> LocalFiles[("<taskDir>/i<id>/WORKPAD.json<br/><taskDir>/briefs/asset_<id>.md<br/>.tool-results/")]
     Tools -. "全量录包(默认) 或 bterx-capture" .-> MITM["MITM 流量录制与归档<br/>traffic/"]
 
     PG -. "≥6新confirmed事实 & 10m冷却" .-> Dreamer["后台 Dreamer 拼图<br/>server/dreamer.go · agent/dreamer.go"]
@@ -36,7 +36,7 @@ flowchart TD
     PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 纯Go验真器<br/>evidence/verifier.go · traffic/identity_diff.go"]
 ```
 
-## 2. 主循环时序图（`baseline` 时刻）
+## 2. 主循环时序图（`v1` 时刻）
 
 ```mermaid
 sequenceDiagram
@@ -52,12 +52,15 @@ sequenceDiagram
     P-->>DB: 回复末尾 <planner_memo> 原子更新 PLANNER_MEMO.md（0工具调用）
 
     E->>E: claimNext 校验同 Host 互斥锁与 WAF 冷却
-    E->>W: 启动 Worker（按纯墙钟预算 10/20/40/60m 运行）
-    loop 工具执行循环（受墙钟超时主控）
+    E->>W: 启动 Worker（注入工具次数预算 + 同资产 briefs/ + ≥第2轮换面纪律）
+    loop 工具调用主循环（受 tool_budget 主控）
+        W->>E: 输出 1 句进展摘要 -> 更新 telemetry.lastProgressNote
         W->>W: tool_call -> PreToolUse (guard/intercept/steer)
-        W->>W: 执行工具 -> PostToolUse 审计 + 智能工具摘要
+        W->>W: 执行工具 -> PostToolUse 审计 + 追加 ⏱ 现在(UTC+8) HH:MM
         W->>DB: 边发现边写 insert_assets / record_fact / report_finding / update_workpad
+        Note over W: 达 tool_budget -> live steer 收尾提醒；耗尽 grace -> ReasonMaxTurns 干净中止
     end
+    W->>DB: 轮末自动汇总 facts/findings/WORKPAD 写入 briefs/asset_<id>.md
     E->>E: 结算意图状态（done / exhausted / stopped）并按 Quiet Gate 决定是否唤醒 Planner
 ```
 
@@ -68,11 +71,11 @@ stateDiagram-v2
     [*] --> open: add_intent / seed
     open --> running: Engine.claimNext 领取
     running --> done: 正常完成 / 产出结论收口
-    running --> exhausted: 墙钟超时或步数耗尽未完结
+    running --> exhausted: 达工具次数预算或墙钟安全上限未完结
     running --> stopped: Planner kill_work（留墓碑）或取消
     running --> blocked: 审批阻塞/硬阻塞
-    running --> open: 暂停恢复 / 强模型原地 escalate_work / 重启 ResetRunningIntents
-    running --> done: 运行期 ReconcileZombieIntents 检测到已产出结论的僵尸
+    running --> open: 暂停恢复 / 强模型原地 escalate_work / 重启未产出孤儿回退
+    running --> done: 重启或运行期 ReconcileZombieIntents 检测到已产出结论的孤儿
     exhausted --> open: ReopenIntent
     stopped --> open: ReopenIntent
     blocked --> open: ReopenIntent
@@ -81,28 +84,29 @@ stateDiagram-v2
     open --> deleted: 假删除（记 delete_reason）
 ```
 
-> 源码约束：`db/schema.sql:217` `ck_node_state` 限定 intent 状态集合为 `open | running | paused | done | blocked | exhausted | stopped | deleted`；服务重启时 `server/server.go:343` 调用 `ResetRunningIntents()` 将残留 `running` 统一重置为 `open`。
+> 源码约束：`db/schema.sql:217` `ck_node_state` 限定 intent 状态集合为 `open | running | paused | done | blocked | exhausted | stopped | deleted`；服务重启时 `server/server.go:343` 先调用 `s.engine.ReconcileZombieIntents(t, 0)` 对账（已产出收口 `done`、未产出回退 `open`），再保留 `ResetRunningIntents()` 作时钟偏移兜底。
 
-## 4. 核心包与源码地图（`baseline`）
+## 4. 核心包与源码地图（`v1`）
 
 | 目录 / 文件 | 核心职责 | 关键入口符号 |
 |---|---|---|
 | `cmd/artex/` | 入口与版本注入（构建须加 `-tags embedui`） | `main` |
-| `server/server.go` | HTTP 路由、启动恢复（`ResetRunningIntents`） | `restoreTaskRuntimes` |
-| `server/engine.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、运行期僵尸回收 | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
-| `server/supervisor_probe.go` | 零成本内存遥测、WAF 冷却检测、复查闹钟 | `intentTelemetry.observeWithSignals`, `RunningIntentTelemetryForPlanner` |
+| `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账 | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
+| `server/engine.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收 | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| `server/supervisor_probe.go` | 零成本内存遥测、单行进展与工具预算透出、WAF 冷却检测、复查闹钟 | `intentTelemetry.observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner` |
 | `server/pi_llm_proxy.go` | Pi 子进程本地 Go LLM 代理、并发闸门、429 透明退避、配额切换 | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
 | `server/dreamer.go` & `agent/dreamer.go` | 后台无工具跨资产拼图与原文引用校验 | `maybeTriggerDreamer`, `VerifyDreamerProposal` |
-| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（基线标志 `v7`/`v5`） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
+| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V1 标志 `v8`/`v6`） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
 | `agent/planner.go` & `agent/planner_policy.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook | `plannerDefaultTmpl`, `plannerToolNames`, `plannerRoundPolicy` |
 | `agent/planner_memo.go` | 零工具滚动备忘 `<planner_memo>` 解析、持久化与 `PARKED:` 唤醒 | `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | `agent/commander.go` | L1 链路视图、跨资产线索、墓碑、`retract_fact`、资产备注 | `buildLayeredChainView`, `classifyFactInitialState`, `extractCrossAssetClues` |
-| `agent/worker.go` & `agent/worker_pi.go` | Worker 装配、Pi RPC 桥接扩展、大输出落盘、压缩检查点 | `Worker.execute`, `executeWithPi`, `bterxPiBridgeJS`, `buildPiCheckpoint` |
-| `agent/budget.go` | 墙钟预算档位（10m/20m/40m/60m）与双车道规范化 | `NormalizeIntentBudget`, `IntentRunTimeout`, `NormalizeIntentLane` |
+| `agent/worker.go` & `agent/worker_pi.go` | Worker 装配、Pi RPC 桥接扩展、工具次数预算收尾、实时时钟戳、压缩检查点 | `Worker.execute`, `executeWithPi`, `bterxPiBridgeJS`, `buildPiCheckpoint` |
+| `agent/budget.go` | 工具调用次数主预算（60/120/200/260 + 宽限）、墙钟安全上限与车道规范化 | `ToolCallBudget`, `IntentToolCallBudget`, `IntentWallClockSafetyCeiling`, `ToolBudgetWrapUpMessage` |
+| `agent/asset_brief.go` | 按资产跨轮 Markdown 简报与第 2 轮起换面纪律 | `LoadAssetBrief`, `AppendAssetBrief`, `CountPriorAssetRounds`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
 | `agent/workpad.go` | 单意图 6KB 战术黑板 `WORKPAD.json` 与清爽换班接力 | `LoadWorkpad`, `WorkpadDigest`, `RecordWorkpadSteer` |
 | `agent/capture.go` | 执行轨迹记录与信号感知型智能摘要 | `smartToolResultSummary` |
 | `agent/data_envelope.go` | 单消息随机 Nonce 围栏，防目标数据反注入提示词 | `newDataEnvelope` |
-| `agent/tools.go` & `agent/tools_insert.go` | 黑板与资产工具集（5 重型工具 PG 合计 13,283 字节） | `graphOverviewData`, `addIntent`, `addFinding`, `insertAssets` |
+| `agent/tools.go` & `agent/tools_insert.go` | 黑板与资产工具集（5 重型工具 PG 精简至 7,949 字节，-40.2%） | `graphOverviewData`, `addIntent`, `addFinding`, `insertAssets` |
 | `agent/goals.go` | 目标拆解、操作约束提取与 ≥15 主机自动 Go 预入库 | `DecomposeGoals` |
 | `evidence/verifier.go` & `traffic/` | 纯 Go 确定性验真器、身份差异比对、MITM 录包与归档 | `Verifier.Verify`, `IdentityDiff` |
 | `guard/` & `intercept/` | 范围守卫、静态 Shell/Python 分析与模型 Judge 审查 | `Guard`, `Interceptor` |
@@ -110,7 +114,7 @@ stateDiagram-v2
 
 ## 5. 原仓库旧文档（`docs/`）与当前实现的差异清单
 
-| 旧文档位置 | 旧文档描述 | `baseline` 实际代码实现 | 漂移来源 |
+| 旧文档位置 | 旧文档描述 | `v1` 实际代码实现 | 漂移来源 |
 |---|---|---|---|
 | `docs/supervisor.md` | 称 Planner 使用 `triage_assets` 做 S/A/B/C 评级并维护 `unscored_inbox` | `triage_assets` 与 `unscored_inbox` 已退场并从白名单/工具绑定移除 | `2bc964a` |
 | `docs/supervisor.md` & `docs/model-constraints.md` | 称 Planner 使用 `update_playbook` 维护 `PLAYBOOK.json` | `update_playbook` 已解绑，改为零工具 `<planner_memo>`（`PLANNER_MEMO.md`） | `0efa4be` |

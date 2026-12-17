@@ -129,3 +129,93 @@ func IntentRunTimeout(intent *db.Node, defaultTimeout time.Duration) (time.Durat
 	}
 	return time.Duration(sec) * time.Second, tier
 }
+
+type toolCallBudgetSpec struct {
+	Calls int
+	Grace int
+}
+
+var budgetTierToolCalls = map[string]toolCallBudgetSpec{
+	BudgetTierQuick:    {Calls: 60, Grace: 8},
+	BudgetTierStandard: {Calls: 120, Grace: 10},
+	BudgetTierDeep:     {Calls: 200, Grace: 10},
+	BudgetTierEndgame:  {Calls: 260, Grace: 12},
+}
+
+// ToolCallBudget returns the deterministic (calls, grace) tool-call budget for
+// a tier. Counting actual tool invocations instead of wall-clock alone prevents
+// slow reasoning models or transient 429 retries from starving a worker mid-run.
+func ToolCallBudget(tier string) (calls, grace int) {
+	norm := strings.ToLower(strings.TrimSpace(tier))
+	if spec, ok := budgetTierToolCalls[norm]; ok {
+		return spec.Calls, spec.Grace
+	}
+	def := budgetTierToolCalls[BudgetTierStandard]
+	return def.Calls, def.Grace
+}
+
+// IntentToolCallBudget resolves the effective (calls, grace, tier) for one
+// intent. Optional explicit `tool_budget` in the intent payload overrides the
+// tier default within [20, 400].
+func IntentToolCallBudget(intent *db.Node) (calls, grace int, tier string) {
+	if intent == nil || len(intent.Payload) == 0 {
+		c, g := ToolCallBudget(BudgetTierStandard)
+		return c, g, BudgetTierStandard
+	}
+	var p struct {
+		BudgetTier string          `json:"budget_tier"`
+		Lane       string          `json:"lane"`
+		ToolBudget json.RawMessage `json:"tool_budget"`
+	}
+	_ = json.Unmarshal(intent.Payload, &p)
+	tier = strings.ToLower(strings.TrimSpace(p.BudgetTier))
+	if tier == "" && strings.EqualFold(strings.TrimSpace(p.Lane), LaneDeep) {
+		tier = BudgetTierDeep
+	}
+	if tier == "" && strings.EqualFold(strings.TrimSpace(p.Lane), LaneRecon) {
+		tier = BudgetTierQuick
+	}
+	calls, grace = ToolCallBudget(tier)
+	if custom := int(pid(p.ToolBudget)); custom > 0 {
+		if custom < 20 {
+			custom = 20
+		}
+		if custom > 400 {
+			custom = 400
+		}
+		calls = custom
+	}
+	return calls, grace, tier
+}
+
+// IntentWallClockSafetyCeiling returns the wall-clock safety ceiling for an
+// intent governed primarily by tool-call budgets. When the planner explicitly
+// passed run_seconds, that exact ceiling is preserved; otherwise the floor is
+// widened so slow reasoning turns or rate-limit retries do not prematurely
+// terminate active workers before their tool budget is used.
+func IntentWallClockSafetyCeiling(intent *db.Node, baseTimeout time.Duration, tier string) time.Duration {
+	if intentHasExplicitRunSeconds(intent) || baseTimeout <= 0 {
+		return baseTimeout
+	}
+	var floor time.Duration
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case BudgetTierQuick:
+		floor = 20 * time.Minute
+	case BudgetTierDeep:
+		floor = 60 * time.Minute
+	case BudgetTierEndgame:
+		floor = 90 * time.Minute
+	default:
+		floor = 40 * time.Minute
+	}
+	if baseTimeout < floor {
+		return floor
+	}
+	return baseTimeout
+}
+
+// ToolBudgetWrapUpMessage is injected live once a worker reaches its soft tool
+// budget so it persists findings/facts/workpad cleanly within the grace window.
+func ToolBudgetWrapUpMessage(calls, grace int) string {
+	return fmt.Sprintf("【工具调用预算提醒】本轮已完成 %d 次工具调用，仅剩最后 %d 次收尾宽限（到达上限后会话将自动结束）。请立即停止新探测：优先将已验证漏洞调 report_finding、已获事实与失败边界调 record_fact、局部断点调 update_workpad 落库，随后用一句话总结本轮已打/未达与下一步并结束回合。", calls, grace)
+}

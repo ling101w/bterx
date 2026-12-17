@@ -82,9 +82,12 @@ type intentTelemetry struct {
 	checkInInterval        time.Duration
 	checkInCount           int
 	toolCalls              int
+	toolBudget             int
 	toolCallsSinceProgress int
 	toolErrors             int
 	consecutiveErrors      int
+	lastTool               string
+	lastProgressNote       string
 	lastToolHash           string
 	repeatedToolCalls      int
 	factsWritten           int
@@ -110,10 +113,13 @@ type IntentTelemetrySnapshot struct {
 	IdleSeconds              int64    `json:"idle_seconds"`
 	SinceLastProgressSeconds int64    `json:"since_last_progress_seconds"`
 	ToolCalls                int      `json:"tool_calls"`
+	ToolBudget               int      `json:"tool_budget,omitempty"`
 	ToolCallsSinceProgress   int      `json:"tool_calls_since_progress"`
 	ToolErrors               int      `json:"tool_errors"`
 	ConsecutiveErrors        int      `json:"consecutive_errors"`
 	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
+	LastTool                 string   `json:"last_tool,omitempty"`
+	LastProgressNote         string   `json:"last_progress_note,omitempty"`
 	FactsWritten             int      `json:"facts_written"`
 	FindingsWritten          int      `json:"findings_written"`
 	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`
@@ -235,6 +241,15 @@ func (e *Engine) beginIntentTelemetryWithMeta(taskID string, intentID int64, wor
 	return tm
 }
 
+func (tm *intentTelemetry) setToolBudget(calls int) {
+	if tm == nil || calls <= 0 {
+		return
+	}
+	tm.mu.Lock()
+	tm.toolBudget = calls
+	tm.mu.Unlock()
+}
+
 func (tm *intentTelemetry) setLockedHosts(hosts []string) {
 	if tm == nil {
 		return
@@ -338,9 +353,17 @@ func (tm *intentTelemetry) observeWithSignals(r db.Activity) (alerts []string, d
 		tm.lastProgressAt = tm.startedAt
 	}
 	switch r.Kind {
+	case "text":
+		s := strings.TrimSpace(r.Summary)
+		if s != "" && !strings.HasPrefix(s, "[Escalation]") && !strings.HasPrefix(s, "[Workpad]") && !strings.HasPrefix(s, "[Watchdog]") {
+			tm.lastProgressNote = preview(s, 140)
+		}
 	case "tool_use":
 		tm.toolCalls++
 		tm.toolCallsSinceProgress++
+		if r.Tool != "" {
+			tm.lastTool = r.Tool
+		}
 		hash := toolCallFingerprint(r.Tool, r.Summary, r.Detail)
 		if hash != "" && hash == tm.lastToolHash {
 			tm.repeatedToolCalls++
@@ -446,10 +469,13 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 		IdleSeconds:              int64(idleDur.Seconds()),
 		SinceLastProgressSeconds: int64(sinceProg.Seconds()),
 		ToolCalls:                tm.toolCalls,
+		ToolBudget:               tm.toolBudget,
 		ToolCallsSinceProgress:   tm.toolCallsSinceProgress,
 		ToolErrors:               tm.toolErrors,
 		ConsecutiveErrors:        tm.consecutiveErrors,
 		RepeatedToolCalls:        tm.repeatedToolCalls,
+		LastTool:                 tm.lastTool,
+		LastProgressNote:         tm.lastProgressNote,
 		FactsWritten:             tm.factsWritten,
 		FindingsWritten:          tm.findingsWritten,
 		CheckInMinutes:           checkInMin,
@@ -495,10 +521,13 @@ func (e *Engine) RunningIntentTelemetryForPlanner(taskID string) []agent.IntentT
 			IdleSeconds:              s.IdleSeconds,
 			SinceLastProgressSeconds: s.SinceLastProgressSeconds,
 			ToolCalls:                s.ToolCalls,
+			ToolBudget:               s.ToolBudget,
 			ToolCallsSinceProgress:   s.ToolCallsSinceProgress,
 			ToolErrors:               s.ToolErrors,
 			ConsecutiveErrors:        s.ConsecutiveErrors,
 			RepeatedToolCalls:        s.RepeatedToolCalls,
+			LastTool:                 s.LastTool,
+			LastProgressNote:         s.LastProgressNote,
 			FactsWritten:             s.FactsWritten,
 			FindingsWritten:          s.FindingsWritten,
 			CheckInMinutes:           s.CheckInMinutes,

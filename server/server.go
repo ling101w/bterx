@@ -338,10 +338,16 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
-		// clear stale 'running' intents from a prior crash/restart (no live worker
-		// owns them) so they re-claim instead of spinning forever in the UI.
+		// On restart, reconcile orphaned 'running' intents smartly: intents that
+		// already persisted completion/facts settle cleanly to 'done' instead of
+		// re-running from scratch, while unfinished orphans return to 'open'.
+		reopened, closed := s.engine.ReconcileZombieIntents(t, 0)
+		if reopened > 0 || closed > 0 {
+			log.Printf("[engine] task %s 重启对账残留 running 意图：回退 open=%d，已产出收口 done=%d", t.ID, reopened, closed)
+		}
+		// Fallback safety net in case any clock-skewed running row had updated_at > now().
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
-			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+			log.Printf("[engine] task %s 兜底重置 %d 个残留 running 意图为 open", t.ID, n)
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)

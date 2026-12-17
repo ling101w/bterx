@@ -305,6 +305,32 @@ const DEFAULT_MAX_INLINE_CHARS = 24000;
 const HEAD_PREVIEW_CHARS = 600;
 const TAIL_PREVIEW_CHARS = 400;
 
+function nowClockStamp() {
+  try {
+    const fmt = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    return "⏱ 现在(UTC+8) " + fmt.format(new Date());
+  } catch {
+    return "⏱ " + new Date().toISOString().slice(11, 16) + " UTC";
+  }
+}
+
+function appendClockToContent(content, stamp) {
+  if (!Array.isArray(content) || content.length === 0) return content;
+  const next = content.map((b) => (b && typeof b === "object" ? { ...b } : b));
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (next[i] && next[i].type === "text" && typeof next[i].text === "string") {
+      next[i].text = next[i].text + "\n" + stamp;
+      return next;
+    }
+  }
+  return content;
+}
+
 function sanitizeFileSegment(value) {
   return String(value || "x").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
 }
@@ -460,8 +486,15 @@ export default async function (pi) {
       } catch {
         // PostToolUse audit is best-effort; never fail the tool result.
       }
-      if (shouldSkipSpill(event.toolName, event.input)) return;
-      if (!serialized.hasContent || serialized.text.length <= maxInline) return;
+      const clockStamp = nowClockStamp();
+      if (shouldSkipSpill(event.toolName, event.input)) {
+        if (!serialized.hasContent) return;
+        return { content: appendClockToContent(event.content, clockStamp) };
+      }
+      if (!serialized.hasContent || serialized.text.length <= maxInline) {
+        if (!serialized.hasContent) return;
+        return { content: appendClockToContent(event.content, clockStamp) };
+      }
 
       const outDir = join(process.cwd(), ".tool-results");
       await mkdir(outDir, { recursive: true });
@@ -504,7 +537,7 @@ export default async function (pi) {
       ].join("\n");
 
       return {
-        content: [{ type: "text", text: truncatedMsg }],
+        content: [{ type: "text", text: truncatedMsg + "\n" + clockStamp }],
         details: {
           type: "large_tool_result_spill",
           truncated: true,
@@ -916,6 +949,15 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 			hasWorkpad = true
 		}
 	}
+	assetBriefExcerpt := ""
+	if strings.TrimSpace(runDir) != "" && len(intentAssets) > 0 {
+		aids := make([]int64, 0, len(intentAssets))
+		for aid := range intentAssets {
+			aids = append(aids, aid)
+		}
+		sort.Slice(aids, func(i, j int) bool { return aids[i] < aids[j] })
+		assetBriefExcerpt = RenderAssetBriefsExcerpt(filepath.Dir(filepath.Clean(runDir)), aids, 2000)
+	}
 
 	hasScopeAnchor := intent != nil && (len(intentAssets) > 0 || len(yielded) > 0 || len(parents) > 0)
 	inScope := func(n *db.Node) bool {
@@ -974,7 +1016,7 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		crossClues = extractCrossAssetClues(otherFacts, anchors, maxCrossClues)
 	}
 
-	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && !hasWorkpad {
+	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && !hasWorkpad && assetBriefExcerpt == "" {
 		return ""
 	}
 
@@ -1050,6 +1092,11 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 
 	if hasWorkpad {
 		b.WriteString(RenderWorkpadBlock(wp))
+		b.WriteString("\n")
+	}
+	if assetBriefExcerpt != "" {
+		b.WriteString("\n## 同资产历史轮次简报（brief 尾部）\n")
+		b.WriteString(assetBriefExcerpt)
 		b.WriteString("\n")
 	}
 
@@ -1531,6 +1578,7 @@ func (w *Worker) executeWithPi(
 		}
 	}()
 
+	toolBudgetCalls, toolBudgetGrace, _ := IntentToolCallBudget(intent)
 	reader := bufio.NewReaderSize(stdoutPipe, 1<<20)
 	turnStartAt := time.Now()
 	var (
@@ -1539,6 +1587,9 @@ func (w *Worker) executeWithPi(
 		lastErrMsg                                 string
 		promptAccepted                             bool
 		sawAgentEnd                                bool
+		piToolCalls                                int
+		toolBudgetWarned                           bool
+		toolBudgetHit                              bool
 	)
 
 	for {
@@ -1584,6 +1635,7 @@ func (w *Worker) executeWithPi(
 				case "turn_start":
 					turnStartAt = time.Now()
 				case "tool_execution_start":
+					piToolCalls++
 					argStr := string(ev.Args)
 					emitWrap(db.Activity{
 						Kind:      "tool_use",
@@ -1592,6 +1644,26 @@ func (w *Worker) executeWithPi(
 						Summary:   ev.ToolName + " " + firstLine(argStr, 200),
 						Detail:    argStr,
 					})
+					if toolBudgetCalls > 0 {
+						if piToolCalls == toolBudgetCalls && !toolBudgetWarned {
+							toolBudgetWarned = true
+							_ = rpc.Send(map[string]any{
+								"id":      "tool-budget-wrapup",
+								"type":    "steer",
+								"message": ToolBudgetWrapUpMessage(toolBudgetCalls, toolBudgetGrace),
+							})
+						} else if piToolCalls >= toolBudgetCalls+toolBudgetGrace && !toolBudgetHit {
+							toolBudgetHit = true
+							go func() {
+								_ = rpc.Send(map[string]any{"id": "abort-tool-budget", "type": "abort"})
+								select {
+								case <-doneCh:
+								case <-time.After(4 * time.Second):
+									killGroup()
+								}
+							}()
+						}
+					}
 				case "tool_execution_end":
 					var resWrap struct {
 						Content json.RawMessage `json:"content"`
@@ -1690,16 +1762,23 @@ func (w *Worker) executeWithPi(
 		}, usage))
 		return harness.ReasonAbortedStreaming, tsx.Writes(), ctx.Err()
 	}
-	if wasTimedOut {
+	if wasTimedOut || toolBudgetHit {
 		sum := finalText
 		if sum == "" {
-			sum = "pi worker 到达预算上限并完成收尾"
+			if toolBudgetHit {
+				sum = fmt.Sprintf("pi worker 到达工具调用预算上限（%d+%d 次）并完成收尾", toolBudgetCalls, toolBudgetGrace)
+			} else {
+				sum = "pi worker 到达预算上限并完成收尾"
+			}
 		}
 		emitWrap(activityWithUsage(db.Activity{
 			Kind:    "result",
 			Summary: firstLine(sum, 400),
 			Detail:  sum,
 		}, usage))
+		if toolBudgetHit && !wasTimedOut {
+			return harness.ReasonMaxTurns, tsx.Writes(), nil
+		}
 		return harness.ReasonTimeout, tsx.Writes(), nil
 	}
 	if lastErrMsg != "" || (!sawAgentEnd && !promptAccepted) {

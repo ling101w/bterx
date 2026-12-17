@@ -7,7 +7,7 @@
 ## 2. 输入
 
 - 预取的 L1 `graph_overview`（包裹在 Nonce 围栏内），包含：
-  - `running_intents`（含 `running_seconds`、`since_last_progress_seconds`、`tool_calls`、`tool_errors`、`workpad_digest`）
+  - `running_intents`（含 `tool_calls`、`tool_budget`、`last_tool`、`last_progress_note`、`since_last_progress_seconds`、`workpad_digest`）
   - `chain_view`（分层链路 + 墓碑）、`cross_asset_clues`、`recent_done_intents`（含 `worker_summary` + `workpad_digest`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`
 - 触发原因（完成事件、发现事件、探针异常、无进展复查闹钟 `progress_checkin`、Dreamer 建议 `dreamer_advice`、`PARKED:` 条件命中唤醒、心跳兜底）
 - 滚动备忘 `<taskDir>/PLANNER_MEMO.md`（追加在用户轮尾部）
@@ -42,9 +42,8 @@
 ## 7. 关联约束与决策
 
 - **关联不变量**：`INV-001`、`INV-002`、`INV-004`、`INV-008`、`INV-010`、`INV-012`
-- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)
+- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)
 
-## 8. 当前已知问题（`baseline`）
+## 8. 当前已知问题与待观测点（`v1`）
 
-- `running_intents` 未展示 Worker 当前一句话进展与最近工具名，Planner 巡检在跑意图时仍常多调一次 `get_worker_trace`。
-- `add_intent` 工具描述+Schema 在 PG 中占 4,841 字节，每轮固定消耗较多前缀 Token。
+- `running_intents` 已透出 `last_progress_note` 与 `tool_calls`/`tool_budget`，`add_intent` 描述+Schema 已从 4,841B 压缩至 2,309B；实际长任务中 `get_worker_trace` 翻图次数是否显著下降待 `EXP-001` 实测验证。

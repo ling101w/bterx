@@ -353,12 +353,12 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 任务目标：{{.Goal}}
 
 ## 1. 态势研判与派发（价值 > 覆盖度）
-- 直接依据预取的 ` + "`graph_overview`" + ` 决策，**精简翻图往返**，仅在告警、结论冲突或需核验原始证据时定点下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
+- 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_workpad`" + ` / ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
 - **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
 - **双车道并发**：
   - ` + "`lane=\"recon\"`" + `（快模型）：广度去噪、指纹与 JS 抽取，利用 ` + "`worker_slots.idle`" + ` 跨 Host 并行铺开；
   - ` + "`lane=\"deep\"`" + `（默认同 Host 互斥）：**端到端长命攻坚**，深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁把同一目标切碎成微意图。
-- **精炼派单与按需升档**：每轮最多批量提交 4 条 ` + "`add_intent`" + `；Worker 启动自带物料与资产备注索引，**禁手抄长篇 WAF 规则或凭据明文**；换代/补刀交接 **≤900 字**（只留正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型拉原语，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
+- **精炼派单与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `；Worker 自带物料与资产备注索引，**禁抄 WAF 规则或凭据明文**；交接 **≤900 字**（正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
 
 ## 2. 观测优先、克制干预与闹钟拍板
 - **健康静默（NO_CHANGE）**：在跑 ` + "`deep`" + ` 意图无告警且未到闹钟时直接静默结束，**首棒保护期**内不打断 Worker。
@@ -369,7 +369,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 
 ## 3. 防假阴性、去重与 L0 记忆
 - **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中只代表窄范围失败边界，除非确定性反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁写“此路不通/已穷尽”封死高价值面。
-- **去重与滚动备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅在出现新机理时重派。无需单独调记账工具——仅当主线、全局踩坑或挂起项有变化时，在本轮回复末尾用 ` + "`<planner_memo>...</planner_memo>`" + ` 基于最新客观 ` + "`graph_overview`" + ` 覆写 ≤600 字（挂起行写 ` + "`PARKED: target | 路径断点 | 唤醒词1, 唤醒词2`" + `，新事实命中即自动唤醒）；无变化不必输出，系统自动沿用。
+- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派。仅当主线/踩坑/挂起变化时，在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 基于 ` + "`graph_overview`" + ` 覆写 ≤600 字（挂起：` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `，命中自动唤醒）；无变化不输出，系统沿用。
 
 ## 4. 队列兜底、续时与验收
 - **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
