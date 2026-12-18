@@ -1,9 +1,9 @@
 # EXP-002 对照实验：`v1` vs `v2`
 
-- **实验状态**：单元测试与部署验证已完成；**端到端 SRC 实战对照评测待执行**
+- **实验状态**：`v2.1` 已完成 15 小时真实过夜长跑观测并据此产出 `v2.2` 修复；**跨版本同目标对照评测仍待补全**
 - **对照组**：Tag `v1`（`05c3522`）
-- **实验组**：Tag `v2`（`871269a`，当前运行于 `127.0.0.1:8787`）
-- **关联变更 / 决策**：[CHG-002-v2-reviewer-budget-dreamer.md](../changes/CHG-002-v2-reviewer-budget-dreamer.md) · [ADR-005.md](../decisions/ADR-005.md)
+- **实验组**：Tag `v2.1`（`52920af` 15h 过夜实测）→ Tag `v2.2`（基于实测修复上线）
+- **关联变更 / 决策**：[CHG-002-v2-reviewer-budget-dreamer.md](../changes/CHG-002-v2-reviewer-budget-dreamer.md) · [CHG-003-v2.2-overnight-fixes.md](../changes/CHG-003-v2.2-overnight-fixes.md) · [ADR-005.md](../decisions/ADR-005.md) · [ADR-006.md](../decisions/ADR-006.md)
 
 ## 1. 已实测的确定性工程指标（真实测试与 PG 验证）
 
@@ -21,12 +21,13 @@
 | 完成最终目标的总耗时与总花费 | 待实测 | 待实测 | 观察预算放宽 + Reviewer 额外耗时成本 |
 | 长任务端到端自治度（人工救火/纠偏次数） | 待实测 | 待实测 | |
 
-## 3. V2 专项工程诊断表（验证 H5 ~ H8 · 待实测）
+## 3. V2.1 15 小时真实过夜长跑观测与 V2.2 修正结果（`artex.nenuctf.pw` Task #34）
 
-| 诊断项 | 验证假设 | `v2` 实测 |
-|---|---|---|
-| 独立结案 Reviewer 提审次数 / 通过数 / 驳回数 / 证据水位防拉锯拦截次数 | H5（独立结案把关有效性） | 待实测 |
-| Planner 显式传 `tool_budget` 比例与合理性分布 | H6（Planner 自主预算） | 待实测 |
-| 退役 `WORKPAD.json` 后长跑意图是否出现上下文衔接缺口 | H7（退役 WORKPAD 无损） | 待实测 |
-| 增强 Dreamer 新增 3 类提案（子域迁移/缺口诊断/卡点破局）采纳率 | H8（增强 Dreamer 收益） | 待实测 |
-| Goals 调用 `batch_import_scope(exclude_hosts)` 排除禁止域准确率 | Goals 小工具化 | 待实测 |
+| 诊断项 | 验证假设 | `v2.1` 15h 真实实测 | `v2.2` 处置 |
+|---|---|---|---|
+| 独立结案 Reviewer 表现 | H5（独立把关有效性） | **证伪**：8 次提审全撞 16 轮预算未裁决（`prove_goal=0`、`reject_goal_review=0`），产生大量无效翻图 | 按 [ADR-006](../decisions/ADR-006.md) **正式退役**，交回 Planner `prove_goal` |
+| Planner 显式传 `tool_budget` 比例与收尾率 | H6（Planner 自主预算） | **正向**：146/146（100%）自主填预算（`30~300`），144 条自然 `done`、**0 条 `exhausted`** | 保留 |
+| 退役 `WORKPAD.json` 后长跑衔接 | H7（退役 WORKPAD 无损） | **正向**：`PLANNER_MEMO.md` 654B 三段清晰，`briefs/` 正常沉淀，零残余调用 | 清理 `settleWrapUpPrompt` 残留文案 |
+| 增强 Dreamer 触发与提案采纳 | H8（增强 Dreamer 收益） | **暴露 2 处代码 Bug**：UTF-8 字节截断报错 + 120 条 fact 上限卡死导致 15h 仅跑 1 次且失败 | `v2.2` 已修双 Bug，待下轮实测 |
+| 冷图后台压缩超时次数 | 工程诊断 | 15h 超时 12 次（慢速思考模型串行压全块撞 5m） | `v2.2` 切快模型 + 限每轮 ≤6 块 + 单块 90s |
+| 同源多别名拆洞现象 | 质量诊断 | 同源 IP（`31.222.67.112`）同成因被按 `ns1..ns6` 拆报 8~9 条 high | `v2.2` 提示词口径 + 非阻塞 `possible_same_origin_hint` |

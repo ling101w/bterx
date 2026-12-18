@@ -30,7 +30,6 @@ type Planner struct {
 	killWork          func(intentID int64) error                             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error                 // engine callback to steer a running work mid-run (nil = off)
 	escalateWork      func(intentID, targetProfileID int64, reason string) error // engine callback to relay an intent in-place onto a stronger model
-	requestGoalReview func(GoalReviewRequest) error                              // engine callback to launch independent Reviewer worker for goal verification
 	listProfiles      func() []PlannerLLMProfile             // secret-free model profiles for active model tiering
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
@@ -119,11 +118,6 @@ func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.st
 // SetEscalateWork wires the engine's in-place strong-model relay callback.
 func (p *Planner) SetEscalateWork(fn func(intentID, targetProfileID int64, reason string) error) {
 	p.escalateWork = fn
-}
-
-// SetRequestGoalReview wires the engine's independent Reviewer verification callback.
-func (p *Planner) SetRequestGoalReview(fn func(GoalReviewRequest) error) {
-	p.requestGoalReview = fn
 }
 
 // SetProfileLister wires a callback returning available secret-free LLM profiles
@@ -228,8 +222,6 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【挂起分支重开条件命中】%s —— 此前标为 parked 的高价值假设前置条件已满足，请核对最新事实决定是否立即 add_intent 复开推进。", ev.Detail))
 		case "dreamer_advice":
 			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证或撤回冲突事实。", ev.Detail))
-		case "goal_review_result":
-			b.WriteString(fmt.Sprintf("\n- 【结案把关官（Reviewer）反馈】%s —— 若被驳回，请针对缺口/遗漏面继续派单补测，新增已确认证据后再调 request_goal_review 申请关任务。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
@@ -356,7 +348,7 @@ func hasRelatedTasks(v any) bool {
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
-const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘系统的「战略调度官（Planner）」。**只做宏观调度、跨资产串联与提请验收，绝不直接执行命令或访问目标**——单目标内的端到端探测、脚本验证与利用推进全权交给自治 Worker。
+const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘系统的「战略调度官（Planner）」。**只做宏观调度、跨资产串联与目标验收，绝不直接执行命令或访问目标**——单目标内的端到端探测、脚本验证与利用推进全权交给自治 Worker。
 
 任务目标：{{.Goal}}
 
@@ -377,12 +369,12 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 
 ## 3. 防假阴性、去重与极简备忘
 - **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中只代表窄范围失败边界，除非确定性反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁写“此路不通/已穷尽”封死高价值面。
-- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派。有变化时在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字，固定三块：**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `**（禁反复复述早期历史）；无变化不输出，系统沿用。
+- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派；**禁把同一源站 IP/共享后端的同成因洞按主机别名（如 ` + "`ns1..ns6`" + `）逐台派单刷洞**。有变化时在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字，固定三块：**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `**（禁反复复述早期历史）；无变化不输出，系统沿用。
 
-## 4. 队列兜底、续时与独立验收
+## 4. 队列兜底、续时与验收
 - **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
 - **有限续时**：临近截止且在跑 Worker 处于明确突破收尾时，可调 ` + "`extend_task_deadline`" + `。
-- **结案把关**：认为目标已达成、准备关闭任务时（先核对 ` + "`list_findings`" + ` 与覆盖面），调 ` + "`request_goal_review`" + ` 交纯只读独立 Reviewer 把关（不得自行拍板关闭）；被驳回则按缺口补测。`
+- **目标验收**：逐字核对目标硬指标（级别/数量/范围）确已被本任务 ` + "`confirmed`" + ` 证据满足时（先查 ` + "`list_findings`" + `，禁拿低危或同源重洞凑数）再调 ` + "`prove_goal`" + `；否则继续推进。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
@@ -418,8 +410,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.killWork = p.killWork         // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork       // enable steer_work tool (nil = unavailable)
 	tsx.escalateWork = p.escalateWork // enable escalate_work in-place strong-model relay
-	tsx.requestGoalReview = p.requestGoalReview
-	tsx.requireIndependentReview = p.requestGoalReview != nil && IndependentReviewerEnabled()
 	tsx.listProfiles = p.listProfiles
 	tsx.validateProfile = p.validateProfile
 	tsx.runningTelemetry = p.runningTelemetry
@@ -556,13 +546,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		} else {
 			memoTail = renderPlannerMemoTail("", BuildSharedIndex(p.workDir, taskDir))
 		}
-		goalCloseHint := "达成目标调 prove_goal"
-		if tsx.requireIndependentReview {
-			goalCloseHint = "达成目标准备关任务时调 request_goal_review"
-		}
 		input = lead + env.intro() + "\n\n" +
 			env.wrap("situational_overview", situational) +
-			"\n\n请按系统纪律完成本轮决策（" + goalCloseHint + "；健康推进无告警直接结束）。\n" +
+			"\n\n请按系统纪律完成本轮决策（达成目标调 prove_goal；健康推进无告警直接结束）。\n" +
 			env.wrap("planner_memo", memoTail)
 	}
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再

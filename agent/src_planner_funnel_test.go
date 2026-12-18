@@ -19,13 +19,13 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
 		t.Fatal("triage_assets must not be exposed to planner")
 	}
-	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook", WorkpadGetToolName} {
+	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook", WorkpadGetToolName, "request_goal_review", "reject_goal_review"} {
 		if plannerToolNames[pruned] || plannerToolAllowed(pruned, false) || plannerToolAllowed(pruned, true) {
 			t.Fatalf("pruned redundant planner tool %q must not be allowed", pruned)
 		}
 	}
-	if !plannerToolAllowed(RequestGoalReviewToolName, false) || !plannerToolAllowed(RequestGoalReviewToolName, true) {
-		t.Fatalf("independent goal review tool %q must be allowed for planner", RequestGoalReviewToolName)
+	if !plannerToolAllowed("prove_goal", false) || !plannerToolAllowed("prove_goal", true) {
+		t.Fatal("planner must directly own prove_goal after retiring experimental Reviewer")
 	}
 	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
 		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == WorkpadGetToolName {

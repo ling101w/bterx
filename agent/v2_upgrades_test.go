@@ -167,65 +167,28 @@ func TestV2PlannerExplicitToolBudgetAndIndependentReviewerContractPG(t *testing.
 		t.Fatalf("IntentToolCallBudget = (%d,%d), want (240,15)", calls, grace)
 	}
 
-	// 2. When independent Reviewer is active, Planner cannot self-approve prove_goal and must call request_goal_review.
-	var captured GoalReviewRequest
-	plannerTS.requireIndependentReview = true
-	plannerTS.requestGoalReview = func(req GoalReviewRequest) error {
-		captured = req
-		return nil
-	}
-	selfProve, _ := plannerTS.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"reason":"自批"}`, goalID, findID)), nil)
-	if !selfProve.IsError || !strings.Contains(selfProve.Flatten(), RequestGoalReviewToolName) {
-		t.Fatalf("expected planner self prove_goal blocked, got: %+v", selfProve)
-	}
-	reqRes, err := plannerTS.requestGoalReviewTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"extra_evidence_ids":[%d],"summary":"已核对高危实锤并覆盖目标范围，申请关任务"}`, goalID, findID, findID)), nil)
-	if err != nil || reqRes.IsError || captured.GoalID != goalID || captured.EvidenceID != findID {
-		t.Fatalf("request_goal_review failed: err=%v res=%+v captured=%+v", err, reqRes, captured)
-	}
-
-	// 3. Independent task-closing Reviewer is strictly read-only + verdict-only (zero Bash/verify_poc/dispatch/material tools, includes list_untested_assets).
-	revTS := NewToolSet(es, "reviewer")
-	seenTools := map[string]bool{}
-	for _, tool := range revTS.ReviewerTools() {
-		seenTools[tool.Name()] = true
-		switch tool.Name() {
-		case "Bash", "bash", VerifyPoCToolName, "add_intent", "kill_work", "steer_work", EscalateWorkToolName, "report_finding", "record_fact", GetMaterialToolName, SaveMaterialToolName:
-			t.Fatalf("ReviewerTools must not include execution/dispatch/secret tool %q", tool.Name())
-		}
-	}
-	if !seenTools["list_untested_assets"] || !seenTools["expand_digest"] || !seenTools["prove_goal"] || !seenTools[RejectGoalReviewToolName] {
-		t.Fatalf("ReviewerTools missing expected read-only/verdict tools: %+v", seenTools)
-	}
-	// Hard PreToolUse allowlist blocks execution tools like Bash & verify_poc, permits read-only traffic_get.
-	hooks := reviewerReadOnlyHooks()
-	for _, blocked := range []string{"Bash", VerifyPoCToolName, "add_intent", GetMaterialToolName} {
-		isBlocked, msg, _ := hooks.PreToolUse(t.Context(), blocked, []byte(`{}`))
-		if !isBlocked {
-			t.Fatalf("expected reviewerReadOnlyHooks to block %q, got msg=%q", blocked, msg)
-		}
-	}
-	for _, allowed := range []string{"list_untested_assets", "traffic_get", "get_worker_trace", "prove_goal", RejectGoalReviewToolName} {
-		isBlocked, msg, _ := hooks.PreToolUse(t.Context(), allowed, []byte(`{}`))
-		if isBlocked {
-			t.Fatalf("expected reviewerReadOnlyHooks to allow %q, got blocked=%v msg=%q", allowed, isBlocked, msg)
-		}
-	}
-	rejRes, err := revTS.rejectGoalReviewTool().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"reason":"缺少跨账号读回流量","missing_evidence":"账号B越权响应包"}`, goalID)), nil)
-	if err != nil || rejRes.IsError || !revTS.ReviewRejected || revTS.ReviewMissing != "账号B越权响应包" {
-		t.Fatalf("reject_goal_review failed: err=%v res=%+v", err, rejRes)
-	}
-	// Goal must remain open after rejection.
-	gAfterRej, _ := es.GetNode(goalID)
-	if gAfterRej.State != "open" {
-		t.Fatalf("goal state after rejection = %q, want open", gAfterRej.State)
-	}
-	// Reviewer approves via prove_goal -> marks goal met & sets GoalProven + GoalMet.
-	appRes, err := revTS.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"reason":"独立复现证实高危越权"}`, goalID, findID)), nil)
-	if err != nil || appRes.IsError || !revTS.GoalProven || !revTS.GoalMet {
-		t.Fatalf("reviewer prove_goal failed: err=%v res=%+v proven=%v met=%v", err, appRes, revTS.GoalProven, revTS.GoalMet)
+	// 2. Planner directly owns prove_goal (experimental independent Reviewer retired in v2.2).
+	appRes, err := plannerTS.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"reason":"已核对高危实锤满足目标"}`, goalID, findID)), nil)
+	if err != nil || appRes.IsError || !plannerTS.GoalProven || !plannerTS.GoalMet {
+		t.Fatalf("planner prove_goal failed: err=%v res=%+v proven=%v met=%v", err, appRes, plannerTS.GoalProven, plannerTS.GoalMet)
 	}
 	gAfterApp, _ := es.GetNode(goalID)
 	if gAfterApp.State != "met" {
-		t.Fatalf("goal state after reviewer approval = %q, want met", gAfterApp.State)
+		t.Fatalf("goal state after planner prove_goal = %q, want met", gAfterApp.State)
+	}
+
+	// 3. Same-origin multi-host finding soft hint reminds Worker without blocking ingestion (INV-009).
+	workerTS := NewToolSet(es, "work#1")
+	workerTS.SetTaskID(task.ID)
+	r1, err := workerTS.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"ato","name":"bma-ato-ns1","severity":"high","summary":"ns1.corp.test /webapi.phtml 经源站 31.222.67.112 存在账号接管","evidence":"POST /webapi.phtml -> 200"}`), nil)
+	if err != nil || r1.IsError {
+		t.Fatalf("first report_finding failed: err=%v res=%+v", err, r1)
+	}
+	r2, err := workerTS.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"ato","name":"bma-ato-ns2","severity":"high","summary":"ns2.corp.test /webapi.phtml 经源站 31.222.67.112 存在账号接管","evidence":"POST /webapi.phtml -> 200"}`), nil)
+	if err != nil || r2.IsError {
+		t.Fatalf("second report_finding must still succeed (non-blocking): err=%v res=%+v", err, r2)
+	}
+	if !strings.Contains(r2.Flatten(), "possible_same_origin_hint") || !strings.Contains(r2.Flatten(), "31.222.67.112") {
+		t.Fatalf("expected non-blocking same-origin hint on second finding, got: %s", r2.Flatten())
 	}
 }

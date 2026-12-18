@@ -36,9 +36,11 @@ type Compactor struct {
 	prov     llm.Provider
 	model    string
 	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown time.Duration // min gap between compactions per task (§7 60s)
-	maxDur   time.Duration // hard cap on one background compaction
+	n, m            int           // minor / major thresholds (§7 N=20, M=8)
+	cooldown        time.Duration // min gap between compactions per task (§7 60s)
+	maxDur          time.Duration // hard cap on one background compaction
+	blockTimeout    time.Duration // per-block LLM timeout so one slow block never eats the whole run
+	maxBlocksPerRun int           // cap blocks compressed per run so giant tasks finish incrementally
 
 	mu           sync.Mutex
 	running      map[int64]bool
@@ -53,12 +55,14 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		prov:     prov,
 		model:    model,
 		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		n:               20,
+		m:               8,
+		cooldown:        60 * time.Second,
+		maxDur:          8 * time.Minute,
+		blockTimeout:    90 * time.Second,
+		maxBlocksPerRun: 6,
+		running:         map[int64]bool{},
+		lastRun:         map[int64]time.Time{},
 	}
 }
 
@@ -181,11 +185,22 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
+	if c.maxBlocksPerRun > 0 && len(blocks) > c.maxBlocksPerRun {
+		blocks = blocks[:c.maxBlocksPerRun]
+	}
 	for _, b := range blocks {
 		if ctx.Err() != nil {
 			return
 		}
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+		bctx := ctx
+		var cancel context.CancelFunc
+		if c.blockTimeout > 0 {
+			bctx, cancel = context.WithTimeout(ctx, c.blockTimeout)
+		}
+		c.foldBlock(bctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+		if cancel != nil {
+			cancel()
+		}
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
@@ -240,13 +255,34 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		}
 		toCreate = append(toCreate, b)
 	}
-	// Supersede stale digests FIRST (atomic drop of their covers edges) so a member
-	// is never covered by both an old and a new digest (§5.1 one-member-one-digest).
+	if c.maxBlocksPerRun > 0 && len(toCreate) > c.maxBlocksPerRun {
+		toCreate = toCreate[:c.maxBlocksPerRun]
+	}
+	// Supersede stale digests ONLY when they either overlap a block we are
+	// recreating in this bounded batch or no longer match any desired block
+	// (when we didn't truncate toCreate). That way bounded incremental runs
+	// never wipe digests we aren't rebuilding yet.
+	rebuildMembers := map[int64]bool{}
+	for _, b := range toCreate {
+		for _, mid := range b.Members {
+			rebuildMembers[mid] = true
+		}
+	}
 	var stale []int64
 	for _, d := range active {
 		sig, _ := digestSigGen(d)
-		if !desired[sig] {
+		if desired[sig] {
+			continue
+		}
+		if len(rebuildMembers) == 0 || c.maxBlocksPerRun <= 0 || len(blocks) <= c.maxBlocksPerRun {
 			stale = append(stale, d.ID)
+			continue
+		}
+		for _, mid := range digestMemberIDs(d) {
+			if rebuildMembers[mid] {
+				stale = append(stale, d.ID)
+				break
+			}
 		}
 	}
 	if err := ts.SupersedeDigests(stale); err != nil {
@@ -256,7 +292,15 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		if ctx.Err() != nil {
 			return
 		}
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		bctx := ctx
+		var cancel context.CancelFunc
+		if c.blockTimeout > 0 {
+			bctx, cancel = context.WithTimeout(ctx, c.blockTimeout)
+		}
+		c.foldBlock(bctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		if cancel != nil {
+			cancel()
+		}
 	}
 }
 

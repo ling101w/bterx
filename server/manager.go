@@ -2762,27 +2762,6 @@ func (t *Task) NotifyDreamerAdvice(detail string) {
 	)
 }
 
-// NotifyGoalReviewResult wakes Planner with the independent Reviewer worker's
-// verification verdict (approval of a partial goal or rejection with gaps).
-func (t *Task) NotifyGoalReviewResult(goalID int64, approved bool, detail string) {
-	detail = strings.TrimSpace(detail)
-	if detail == "" {
-		return
-	}
-	status := "驳回"
-	if approved {
-		status = "通过"
-	}
-	t.enqueueRuntimeTrigger(
-		agent.TriggerEvent{
-			Kind:   "goal_review_result",
-			Detail: fmt.Sprintf("目标 #%d 独立验收%s：%s", goalID, status, detail),
-		},
-		fmt.Sprintf("goal_review:%d:%v:%s", goalID, approved, detail),
-		30*time.Second,
-	)
-}
-
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v10"
+	const flag = "src_planner_funnel_v11"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -730,13 +730,13 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("planner", []string{
 		agent.EscalateWorkToolName,
 		agent.ListMaterialsToolName,
-		agent.RequestGoalReviewToolName,
+		"prove_goal",
 	})
-	// Unbind retired or overlapping tools from planner (including WORKPAD and direct prove_goal, now owned by independent Reviewer).
+	// Unbind retired or overlapping tools from planner (WORKPAD, request_goal_review, etc.).
 	for _, k := range []string{
 		agent.TriageAssetsToolName,
 		agent.WorkpadGetToolName,
-		"prove_goal",
+		"request_goal_review",
 		"get_worker_output",
 		"list_companies",
 		"diff_identity",
@@ -763,32 +763,18 @@ func (s *Server) seedSRCPlannerTools() {
 		agent.ParseScopeTargetsToolName,
 		agent.BatchImportScopeToolName,
 	})
-	// Independent task-closing Reviewer agent: strictly read-only blackboard/asset/traffic/trace + verdict tools only.
-	const reviewerDesc = "独立于 Planner 与执行 Worker 的任务结案/目标达成把关官：仅基于黑板、资产覆盖、已录流量与轨迹做纯只读把关（禁止执行命令或向目标发请求），排他裁决 prove_goal 或 reject_goal_review。"
-	if exist, _ := s.m.pg.GetAgentByKey("reviewer"); exist == nil {
-		if a, err := s.m.pg.CreateAgent("reviewer", "独立结案把关官", reviewerDesc); err == nil && a != nil {
-			if tmpl := agent.BuiltinPromptSeeds()["reviewer"]; tmpl != "" {
-				_ = s.m.pg.SeedPromptIfEmpty(a.ID, tmpl)
-			}
-		}
-	} else {
-		_, _ = s.m.pg.Exec(`UPDATE agents SET name=$1, description=$2, updated_at=now() WHERE id=$3`, "独立结案把关官", reviewerDesc, exist.ID)
-		if tmpl := agent.BuiltinPromptSeeds()["reviewer"]; tmpl != "" {
-			if cur, err := s.m.pg.CurrentPrompt(exist.ID); err == nil && cur != tmpl {
-				_, _ = s.m.pg.ResetPromptToDefault(exist.ID, tmpl)
-			}
+	// Retire V2 experimental independent Reviewer (ADR-006): Planner directly owns prove_goal again.
+	if res, err := s.m.pg.Exec(`UPDATE agents SET enabled=false, updated_at=now() WHERE key='reviewer' AND enabled=true`); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("[reviewer] 已停用实验性独立 reviewer agent（目标验收交回 planner prove_goal）")
 		}
 	}
-	_ = s.m.pg.AddAgentToToolBinding("reviewer", []string{
+	for _, k := range []string{
 		"graph_overview", "list_goals", "list_findings", "list_facts", "node_detail", "expand_digest",
 		"get_worker_trace", "search_all_worker_traces", "list_assets", "list_untested_assets",
 		"diff_identity", "traffic_search", "traffic_get", "traffic_blob",
-		"prove_goal", agent.RejectGoalReviewToolName,
-	})
-	for _, k := range []string{
-		agent.VerifyPoCToolName,
-		agent.ListMaterialsToolName,
-		agent.GetMaterialToolName,
+		"prove_goal", "reject_goal_review", "request_goal_review",
+		agent.VerifyPoCToolName, agent.ListMaterialsToolName, agent.GetMaterialToolName,
 	} {
 		_ = s.m.pg.RemoveAgentFromTool("reviewer", k)
 	}
@@ -799,8 +785,6 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.RemoveAgentFromTool("worker", agent.VerifyPoCToolName)
 	refreshKeys := map[string]bool{
 		agent.EscalateWorkToolName:      true,
-		agent.RequestGoalReviewToolName: true,
-		agent.RejectGoalReviewToolName:  true,
 		agent.ParseScopeTargetsToolName: true,
 		agent.BatchImportScopeToolName:  true,
 		agent.ListMaterialsToolName:     true,
@@ -1000,7 +984,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_src_commander_v10"
+	const flag = "planner_prompt_src_commander_v11"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -1030,7 +1014,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v7"
+	const flag = "worker_prompt_compact_v8"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

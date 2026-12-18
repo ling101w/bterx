@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -27,8 +28,22 @@ const (
 
 type dreamerTaskState struct {
 	lastRunAt     time.Time
-	lastFactCount int
+	lastMaxFactID int64
 	proposals     []agent.DreamerProposal
+}
+
+// truncateUTF8Bytes safely truncates s to at most maxBytes without ever splitting
+// a multi-byte UTF-8 rune (e.g. Chinese text), preventing utf8.ValidString failures.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func dreamerBackgroundEnabled() bool {
@@ -82,13 +97,20 @@ func (e *Engine) maybeTriggerDreamer(ctx context.Context, t *Task) {
 	if err != nil {
 		return
 	}
-	confirmedCount := 0
+	newConfirmedCount := 0
+	maxFactID := prev.lastMaxFactID
 	for _, f := range facts {
-		if f != nil && f.State == db.StateFactConfirmed {
-			confirmedCount++
+		if f == nil || f.State != db.StateFactConfirmed {
+			continue
+		}
+		if f.ID > prev.lastMaxFactID {
+			newConfirmedCount++
+			if f.ID > maxFactID {
+				maxFactID = f.ID
+			}
 		}
 	}
-	if confirmedCount-prev.lastFactCount < dreamerMinNewFacts {
+	if newConfirmedCount < dreamerMinNewFacts {
 		return
 	}
 	if _, loaded := e.dreamerInFlight.LoadOrStore(t.ID, true); loaded {
@@ -96,11 +118,11 @@ func (e *Engine) maybeTriggerDreamer(ctx context.Context, t *Task) {
 	}
 	go func() {
 		defer e.dreamerInFlight.Delete(t.ID)
-		e.runDreamerOnce(ctx, t, facts, confirmedCount)
+		e.runDreamerOnce(ctx, t, facts, maxFactID)
 	}()
 }
 
-func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, confirmedCount int) {
+func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, maxFactID int64) {
 	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
 		return
 	}
@@ -126,7 +148,7 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 		// Stamp cooldown even on transient parse errors to avoid hot retry loops.
 		e.dreamerStates.Store(t.ID, dreamerTaskState{
 			lastRunAt:     time.Now(),
-			lastFactCount: confirmedCount,
+			lastMaxFactID: maxFactID,
 			proposals:     e.DreamerProposalsForTask(t.ID),
 		})
 		return
@@ -137,7 +159,7 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 	}
 	e.dreamerStates.Store(t.ID, dreamerTaskState{
 		lastRunAt:     time.Now(),
-		lastFactCount: confirmedCount,
+		lastMaxFactID: maxFactID,
 		proposals:     props,
 	})
 	if len(props) == 0 {
@@ -203,9 +225,7 @@ func buildDreamerSnapshotWithContext(taskID int64, facts []*db.Node, ts *db.Expl
 		if ev, _ := fp["evidence"].(string); strings.TrimSpace(ev) != "" {
 			text += " | evidence: " + strings.TrimSpace(ev)
 		}
-		if len(text) > 1000 {
-			text = text[:1000]
-		}
+		text = truncateUTF8Bytes(text, 1000)
 		origin := strings.TrimSpace(f.Origin)
 		if origin == "" {
 			origin = "worker"
@@ -251,10 +271,7 @@ func buildDreamerSnapshotWithContext(taskID int64, facts []*db.Node, ts *db.Expl
 				if a.StatusCode != nil && *a.StatusCode > 0 {
 					parts = append(parts, fmt.Sprintf("status=%d", *a.StatusCode))
 				}
-				text := strings.Join(parts, " | ")
-				if len(text) > 400 {
-					text = text[:400]
-				}
+				text := truncateUTF8Bytes(strings.Join(parts, " | "), 400)
 				if totalBytes+len(text)+128 > dreamerWindowMaxByte {
 					break
 				}
@@ -314,10 +331,7 @@ func buildDreamerSnapshotWithContext(taskID int64, facts []*db.Node, ts *db.Expl
 					if sm == "" {
 						continue
 					}
-					text := fmt.Sprintf("stalled_asset#%d (%d轮已结) intent#%d [%s]: %s", aid, len(list), n.ID, n.State, sm)
-					if len(text) > 400 {
-						text = text[:400]
-					}
+					text := truncateUTF8Bytes(fmt.Sprintf("stalled_asset#%d (%d轮已结) intent#%d [%s]: %s", aid, len(list), n.ID, n.State, sm), 400)
 					if totalBytes+len(text)+128 > dreamerWindowMaxByte {
 						break
 					}
@@ -348,9 +362,7 @@ func buildDreamerSnapshotWithContext(taskID int64, facts []*db.Node, ts *db.Expl
 				if len(txt) < 12 {
 					continue
 				}
-				if len(txt) > 800 {
-					txt = txt[:800]
-				}
+				txt = truncateUTF8Bytes(txt, 800)
 				origin := strings.TrimSpace(a.Worker)
 				if origin == "" {
 					origin = "worker"

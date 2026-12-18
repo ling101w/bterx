@@ -23,8 +23,8 @@ var plannerToolNames = map[string]bool{
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
 	"steer_work": true, "list_assets": true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, bounded deadline extension, independent goal review request).
-	"list_llm_profiles": true, EscalateWorkToolName: true, RequestGoalReviewToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, bounded deadline extension).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
 	// Experience retrieval is optional and never grants target execution.
 	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
@@ -39,7 +39,7 @@ func PlannerToolAuthority(name string) string {
 		return AuthorityExecutionControl
 	case "retract_fact":
 		return AuthorityEvidenceRevision
-	case "prove_goal", "goal_met", RequestGoalReviewToolName:
+	case "prove_goal", "goal_met":
 		return AuthorityGoalVerification
 	default:
 		return "read_or_advisory"
@@ -59,7 +59,7 @@ func plannerToolAllowed(name string, final bool) bool {
 	case "graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
 		"get_worker_trace", ListMaterialsToolName,
 		"search_all_worker_traces", "list_goals",
-		RequestGoalReviewToolName, "prove_goal", "goal_met", "planner_decision":
+		"prove_goal", "goal_met", "planner_decision":
 		return true
 	}
 	return false

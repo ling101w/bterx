@@ -79,22 +79,17 @@ type ToolSet struct {
 	ownerNode int64
 	goalMu                   sync.Mutex // serializes the result of concurrent proof tools
 	GoalProven               bool       // true when prove_goal succeeded for at least one goal in this run
-	GoalMet                  bool
-	Reason                   string
-	ReviewRejected           bool
-	ReviewReason             string
-	ReviewMissing            string
-	requireIndependentReview bool // when true, prove_goal directs Planner to request_goal_review
-	writes                   WriteCounts
+	GoalMet          bool
+	Reason           string
+	writes           WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
-	steerWork         func(intentID int64, msg string) error
-	escalateWork      func(intentID, targetProfileID int64, reason string) error
-	requestGoalReview func(GoalReviewRequest) error
+	steerWork        func(intentID int64, msg string) error
+	escalateWork     func(intentID, targetProfileID int64, reason string) error
 	// Commander callbacks wired by Planner for active model tiering and live
 	// runtime anomaly visibility. nil = unavailable / no-op.
 	listProfiles     func() []PlannerLLMProfile
@@ -1651,9 +1646,6 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			t.goalMu.Lock()
 			defer t.goalMu.Unlock()
-			if t.requireIndependentReview {
-				return actool.Errorf("独立 Reviewer 验收已启用：Planner 不得自行调用 prove_goal 裁决通过，请改调 request_goal_review(goal_id, evidence_id, summary) 提交独立验收官核验"), nil
-			}
 			all, err := t.ts.ProveGoal(ctx, goal, ev)
 			if err != nil {
 				return actool.Errorf("prove_goal: " + err.Error()), nil
@@ -1743,7 +1735,7 @@ func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 }
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "登记已实锤漏洞并优先入库（下游 Agent 接手流量补绑与成文）。任务内传 intent_id；返回 finding_id 与 finding_node_id。", obj(map[string]any{
+	return writeTool("report_finding", "登记已实锤漏洞并优先入库（下游 Agent 接手流量补绑与成文）。任务内传 intent_id；多子域/别名指向同一源站 IP 或共享后端的同根因漏洞应合并为 1 条并列出受影响主机，勿按主机名拆报。返回 finding_id 与 finding_node_id。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("可复现证据/PoC"),
@@ -1803,11 +1795,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
 			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
 		}
+		sameOriginHint := t.detectSameOriginFindingHint(recorded.NodeID, a.VulnClass, a.Summary, a.Evidence)
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			EvidenceStatus         string `json:"evidence_status"`
+			EvidenceNote           string `json:"evidence_note,omitempty"`
+			PossibleSameOriginHint string `json:"possible_same_origin_hint,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", PossibleSameOriginHint: sameOriginHint}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -2737,7 +2731,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.requestGoalReviewTool(), t.proveGoal(), t.goalMet(),
+		t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(), t.escalateWorkTool(),
 		t.listMaterialsTool(),
 		// A planner cannot create its own findings or widen the task scope.

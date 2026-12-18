@@ -1,6 +1,6 @@
-# BTERX 当前系统架构（v2 · 独立验收 + 自定预算 + 退役 WORKPAD + 增强 Dreamer + Goals 小工具）
+# BTERX 当前系统架构（v2.2 · 自定预算 + 退役 WORKPAD/Reviewer + 修复 Dreamer + 快模型冷图压缩 + 同源防拆洞）
 
-> **权威性声明**：本文件严格对应 `v2` 标签时刻的真实代码实现（`871269a`），每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
+> **权威性声明**：本文件严格对应 `v2.2` 标签时刻的真实代码实现，每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
 
 ## 1. 整体架构图
 
@@ -12,14 +12,11 @@ flowchart TD
 
     API --> Engine["任务引擎 Engine<br/>server/engine.go"]
     Engine --> QGate{"Quiet Gate + 探针直出<br/>last_progress_note / tool_budget<br/>server/supervisor_probe.go"}
-    QGate -->|事件/闹钟/完成/验收驳回触发| Planner["Planner（统一任务指挥官）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
+    QGate -->|事件/闹钟/完成触发| Planner["Planner（统一任务指挥官）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
     Planner -->|add_intent(自定 tool_budget 30~600) / steer / kill / escalate| Engine
     Planner -->|极简三段备忘: 上轮要点/本轮动作/PARKED| Memo[("<taskDir>/PLANNER_MEMO.md")]
-    Planner -->|request_goal_review 申请关任务| RevCoord["独立 Reviewer 结案调度<br/>单飞 + 证据水位防拉锯<br/>server/reviewer.go"]
-
-    RevCoord -->|"全新隔离只读会话<br/>严禁执行命令或联网"| Reviewer["Reviewer 结案把关官<br/>agent/reviewer.go<br/>纯只读查黑板/资产覆盖/流量/轨迹<br/>排他裁决 prove_goal / reject_goal_review"]
-    Reviewer -->|全部达标 -> completePlannerTask| Engine
-    Reviewer -. 驳回含缺失证据 -> 唤醒 Planner .-> QGate
+    Planner -->|核对硬指标与 confirmed 证据 -> prove_goal| Engine
+    Planner -. "后台冷图分批压缩(快模型, 每轮≤6块)" .-> Compactor["冷图压缩 Compactor<br/>agent/compaction.go"]
 
     Engine -->|"claimNext (双车道 + 同Host互斥 + WAF冷却)<br/>Planner 自定 tool_budget 或兜底 80/180/300/400"| Worker["Worker 执行池<br/>agent/worker.go"]
     Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>实时UTC+8时钟戳<br/>agent/worker_pi.go"]
@@ -28,7 +25,7 @@ flowchart TD
     Pi -->|本地 HTTP /llm/*| PiProxy["Go 本地 LLM Proxy<br/>并发闸门 + 429退避 + 配额故障转移<br/>server/pi_llm_proxy.go"]
     PiProxy --> LLM["上游 LLM API"]
     Planner --> LLM
-    Reviewer --> LLM
+    Compactor --> LLM
 
     Pi -->|PreToolUse / PostToolUse 桥接| Guard["Guard + Intercept/Judge<br/>guard/ · intercept/"]
     Guard --> Tools["原生 Bash/Read/Write + 黑板/可选物料/KB 工具<br/>agent/tools.go · tools_insert.go · kb_query.go"]
@@ -36,13 +33,13 @@ flowchart TD
     Tools --> LocalFiles[("<taskDir>/briefs/asset_<id>.md<br/><taskDir>/i<id>/ (真实产物 + .tool-results/)")]
     Tools -. "全量录包(默认) 或 bterx-capture" .-> MITM["MITM 流量录制与归档<br/>traffic/"]
 
-    PG -. "≥6新confirmed事实 & 10m冷却" .-> Dreamer["后台 Dreamer 增强拼图<br/>跨资产链/冲突/子域迁移/缺口诊断/卡点破局<br/>server/dreamer.go · agent/dreamer.go"]
+    PG -. "≥6新confirmed事实(按ID) & 10m冷却" .-> Dreamer["后台 Dreamer 增强拼图<br/>UTF-8安全截断 + 6类提案<br/>server/dreamer.go · agent/dreamer.go"]
     Dreamer -. "严格引用校验 -> dreamer_advice" .-> Engine
 
     PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 纯Go验真器<br/>evidence/verifier.go · traffic/identity_diff.go"]
 ```
 
-## 2. 主循环时序图（`v2`：含独立 Reviewer 验收闭环）
+## 2. 主循环时序图（`v2.2`）
 
 ```mermaid
 sequenceDiagram
@@ -51,7 +48,6 @@ sequenceDiagram
     participant E as Engine (server/engine.go)
     participant P as Planner (agent/planner.go)
     participant W as Worker / Pi (agent/worker_pi.go)
-    participant R as Reviewer 结案把关官 (agent/reviewer.go)
     participant DB as PG 黑板 & 磁盘
 
     U->>G: 创建任务（目标 + 描述）
@@ -64,16 +60,15 @@ sequenceDiagram
     loop 工具调用主循环
         W->>E: 工具前输出 1 句进展摘要 -> 更新 telemetry.lastProgressNote
         W->>W: PreToolUse 护栏 -> 执行 -> PostToolUse 审计 + ⏱ 现在(UTC+8) HH:MM
-        W->>DB: 边发现边写 insert_assets / record_fact / report_finding
+        W->>DB: 边发现边写 insert_assets / record_fact / report_finding(附同源软提醒)
     end
     W->>DB: 轮末自动汇总 findings/facts/目录真实产物写入 briefs/asset_<id>.md
 
-    P->>R: 认为目标达成准备关任务 -> request_goal_review(goal_id, evidence_id, extra_evidence_ids, summary)
-    R->>DB: 全新纯只读会话核对目标原文、list_untested_assets 覆盖度、findings/trace/已录流量（严禁执行命令或发请求）
-    alt 达标且结案合理
-        R->>E: prove_goal -> 标记 met；若全部目标 met 则关闭任务
-    else 未达标或过早关任务
-        R->>P: reject_goal_review(reason, missing_evidence) -> 记录证据水位并唤醒 Planner 继续推进
+    P->>DB: 逐字核对目标硬指标与 confirmed 证据 -> prove_goal
+    alt 全部目标均 met
+        P->>E: 正式结案 completePlannerTask
+    else 仍有未达标目标
+        P->>DB: 继续派发正交高价值意图
     end
 ```
 
@@ -104,11 +99,11 @@ stateDiagram-v2
 | `cmd/artex/` | 入口与版本注入（构建须加 `-tags embedui`） | `main` |
 | `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账 | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
 | `server/engine.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收 | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
-| `server/reviewer.go` & `agent/reviewer.go` | 独立结案把关官（纯只读硬白名单、单飞 + 证据水位防拉锯、排他裁决） | `Engine.RequestGoalReview`, `Worker.ReviewGoal`, `reviewerReadOnlyHooks`, `requestGoalReviewTool`, `rejectGoalReviewTool` |
+| `agent/compaction.go` & `server/task_llm.go` | 冷图后台分批压缩（优先快模型、`maxBlocksPerRun=6`、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
 | `server/supervisor_probe.go` | 零成本内存遥测、单行进展与工具预算透出、WAF 冷却、复查闹钟 | `intentTelemetry.observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner` |
 | `server/pi_llm_proxy.go` | Pi 子进程本地 Go LLM 代理、并发闸门、429 退避、配额切换 | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
-| `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + 严格原文引用校验） | `maybeTriggerDreamer`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
-| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V2 标志 `v10`/`v7` + `reviewer` 预置） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
+| `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + UTF-8 安全截断 + `lastMaxFactID` 触发 + 严格原文引用校验） | `maybeTriggerDreamer`, `truncateUTF8Bytes`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
+| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V2.2 标志 `v11`/`v8` + 停用实验性 `reviewer`） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
 | `agent/goals.go` | 目标拆解与轻量小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go` & `agent/planner_policy.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook | `plannerDefaultTmpl`, `plannerToolNames`, `plannerRoundPolicy` |
 | `agent/planner_memo.go` | 零工具极简三段备忘 `<planner_memo>` 与 `PARKED:` 唤醒 | `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
@@ -118,7 +113,7 @@ stateDiagram-v2
 | `agent/asset_brief.go` | 按资产跨轮 Markdown 简报（含真实目录产物）与第 2 轮起换面纪律 | `LoadAssetBrief`, `AppendAssetBrief`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
 | `agent/capture.go` | 执行轨迹记录与信号感知型智能摘要 | `smartToolResultSummary` |
 | `agent/data_envelope.go` | 单消息随机 Nonce 围栏，防目标数据反注入 | `newDataEnvelope` |
-| `agent/tools.go` & `agent/tools_insert.go` | 黑板与资产工具集（已退役 `WORKPAD` 工具；`prove_goal` 归属 Reviewer） | `graphOverviewData`, `addIntent`, `addFinding`, `insertAssets` |
+| `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集（已退役 `WORKPAD` 与独立 `Reviewer`；`report_finding` 附非阻塞同源软提醒） | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
 | `evidence/verifier.go` & `traffic/` | 纯 Go 确定性验真器（归属下游 Reporter/Retester）、身份差异比对、MITM 录包 | `Verifier.Verify`, `IdentityDiff` |
 | `guard/` & `intercept/` | 范围守卫、静态 Shell/Python 分析与模型 Judge 审查 | `Guard`, `Interceptor` |
 | `db/` | PostgreSQL 表结构与探索/资产/流量/配置存储 | `db/schema.sql`, `ExplorationStore`, `AssetStore` |
@@ -128,6 +123,6 @@ stateDiagram-v2
 | 旧文档位置 | 旧文档描述 | `v2` 实际代码实现 |
 |---|---|---|
 | `docs/supervisor.md` | 称 Planner 使用 `triage_assets`、`update_playbook` 与 `get_worker_workpad` | 三者均已退场；改为极简三段 `<planner_memo>` + `last_progress_note` + `briefs/` |
-| `docs/architecture.md` | 仍列 `chain_reviewer` 且无独立 `reviewer` 验收官 | `chain_reviewer` 已停用，由增强版 `Dreamer` 接替；新增独立 `reviewer` 验收官接管 `prove_goal` |
+| `docs/architecture.md` | 仍列 `chain_reviewer` | `chain_reviewer` 已停用并由后台 `Dreamer` 接替；V2 曾试水的独立 `reviewer` 亦已按 `ADR-006` 退役 |
 | `docs/worker-runtime-and-mechanisms.md` | 称默认关闭全量 MITM、`seed_first_intent` 无条件为 `true` | 默认全量 MITM（设置可切回按需）；多主机自动关闭 `seed_first_intent`；Pi 与 Norma 双运行时均保留 |
-| `docs/model-constraints.md` | 称 Planner 直接 `prove_goal`、`record_fact` 一律直接写 `confirmed` | 独立 Reviewer 启用时 Planner 仅能 `request_goal_review`；缺证据高影响事实降级 `unverified` |
+| `docs/model-constraints.md` | 称 `record_fact` 一律直接写 `confirmed` | 缺证据的 `observed` 或高影响事实写入口自动降级为 `unverified` |

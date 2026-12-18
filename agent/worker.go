@@ -234,7 +234,7 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "本轮租约预算即将用尽，停止执行新命令。请依次：(1) 把已识别但尚未写回的成果逐条落库——新资产用 insert_assets、探索结论/事实用 record_fact、确认发现用 report_finding；(2) 若本意图尚未彻底解决且后续可能自动续跑，务必调用一次 update_workpad，把当前阶段（stage）、局部假设图（upsert_nodes）、工作目录关键脚本（artifacts）、已证伪死路（dead_ends）与下一棒起手动作（next_actions）写入 WORKPAD.json，便于下一轮清爽换班无缝衔接；(3) **最后单独用一句话纯文本**总结本轮进展与关键结论。"
+const settleWrapUpPrompt = "本轮租约预算即将用尽，停止执行新命令。请依次：(1) 把已识别但尚未写回的成果逐条落库——新资产用 insert_assets、探索结论/事实用 record_fact、确认发现用 report_finding；(2) **最后单独用一句话纯文本**总结本轮进展与关键结论（系统会自动将本轮 findings/facts 与工作目录真实产物归档到资产简报）。"
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -484,7 +484,7 @@ const workerDefaultTmpl = `你是授权安全测试系统的执行者（Worker�
 ## 边发现边写回（写进图才算数，勿攒到步数耗尽）
 - **` + "`insert_assets`" + `（资产图）**：只登记子域/服务/接口/指纹/凭据等资产本体。
 - **` + "`record_fact`" + `（探索图，传 ` + "`intent_id`" + `）**：尽早落首条并持续增量写回；**多个观察合并成一条事实**（` + "`summary`" + ` 一句概括 + ` + "`detail`" + ` 写细节，仅彼此独立时用 ` + "`facts`" + ` 数组），只写增量与真实看到的结果，附一行 ` + "`evidence`" + ` 并标 ` + "`confidence`" + `（` + "`observed`" + `/` + "`inferred`" + `）。**反假阴性红线**：失败或未命中时严禁写“此路不通/已穷尽/不存在/勿再试”，必须客观写明窄范围失败边界（“已试 X、观察到 Y、未达成 Z”）。
-- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），同主机同端点同成因勿重复上报（打通更高危链或新影响面时写清新增突破点）。
+- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），**同主机同端点同成因、或多个域名别名（如 ` + "`ns1..ns6`" + `）指向同一源站 IP/共享后端的同根因漏洞，必须合并登记为 1 条并在摘要列出受影响主机清单，严禁按主机名拆成多条重复报洞**（仅打通新成因或更高危利用链时另报）。
 
 完成后用一句话总结关键动作与写回结果。`
 

@@ -1,8 +1,8 @@
-# Worker 模块（自治执行者 · 同步承载 Reviewer 运行时）
+# Worker 模块（自治执行者）
 
 ## 1. 设计目的
 
-围绕领到的单条探索意图，在隔离目录 `<workDir>/tasks/<taskID>/i<intentID>/` 内端到端自主推进“指纹/入口采集 → JS 与配置分析 → 批量脚本探测 → 漏洞验证与纵深利用”，边发现边增量写回黑板，达成目标或走完可行变体后再收尾。同时，`v2` 的独立结案 Reviewer 也复用 `Worker` 持有的 LLM Provider 与会话封装，在进程内以**纯只读模式**执行关任务把关。
+围绕领到的单条探索意图，在隔离目录 `<workDir>/tasks/<taskID>/i<intentID>/` 内端到端自主推进“指纹/入口采集 → JS 与配置分析 → 批量脚本探测 → 漏洞验证与纵深利用”，边发现边增量写回黑板（同源 IP/共享后端的多别名漏洞合并登记为 1 条），达成目标或走完可行变体后再收尾。
 
 ## 2. 输入
 
@@ -27,19 +27,18 @@
 | 大输出溢出 | `>24KB` 落 `.tool-results/`（头 600 + 尾 400 预览） | SDK `ToolOutputDir` 落 `cmd-output/` |
 | 上下文压缩 | `session_before_compact` 调本地 `/checkpoint` 走确定性 `buildPiCheckpoint`（按意图/同资产隔离 + 含 `briefs/asset_<id>.md` 尾部，不再注入 `WORKPAD`） | `compactionConfig` / 可选 `noa` |
 | 实时时间感知 | `tool_result` 在 `PostToolUse` 审计之后追加 `⏱ 现在(UTC+8) HH:MM` | 仅 System Prompt 启动时间 |
-| Reviewer 复用（`v2`） | 独立结案把关官不启 Pi 子进程、零 Bash/联网，直接进程内纯只读复用 `Worker` 的 Provider 与 `agentcore.NewSession` | 同左（`Worker.ReviewGoal`，硬限只读工具白名单 + `prove_goal`/`reject_goal_review`） |
 
 ## 5. 上下游依赖关系
 
-- **上游**：`server/engine.go` (`runIntent`)、`server/reviewer.go` (`Engine.RequestGoalReview`)、`agent/budget.go`、`agent/asset_brief.go`
+- **上游**：`server/engine.go` (`runIntent`)、`agent/budget.go`、`agent/asset_brief.go`
 - **下游**：`server/pi_llm_proxy.go`（Pi 模型请求）、`guard/` & `intercept/`（PreToolUse 门禁）、`agent/tools.go` & `tools_insert.go`（写黑板/资产）、`agent/subtask.go`（1 层快模型副手 `delegate_subtask`）
 
 ## 6. 核心实现映射
 
 | 能力 | 源码位置 | 关键符号 |
 |---|---|---|
-| Worker 装配、预算接入与退出落盘 | `agent/worker.go` | `workerDefaultTmpl`, `renderIntentTask`, `Worker.execute`, `renderObjectiveTerminalHandoff`, `SetVerifier` |
-| Reviewer 复用执行入口 | `agent/reviewer.go` | `Worker.ReviewGoal`, `ReviewerTools`, `reviewerDefaultTmpl` |
+| Worker 装配、预算接入与退出落盘 | `agent/worker.go` | `workerDefaultTmpl`, `settleWrapUpPrompt`（已清 `WORKPAD` 残留）, `renderIntentTask`, `Worker.execute`, `renderObjectiveTerminalHandoff` |
+| 同源多别名非阻塞去重软提醒（`v2.2`） | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
 | Pi RPC 适配、桥接扩展、预算收尾与检查点 | `agent/worker_pi.go` | `bterxPiBridgeJS`, `executeWithPi`, `buildPiCheckpoint`, `buildPiModelsJSON`, `buildPiEnv` |
 | 工具调用主预算与墙钟安全上限 | `agent/budget.go` | `MinToolBudget`(30), `MaxToolBudget`(600), `NormalizeToolBudget`, `ToolCallBudget`, `IntentToolCallBudget`, `graceForToolBudget` |
 | 同资产跨轮简报、目录产物提取与换面纪律 | `agent/asset_brief.go` | `LoadAssetBrief`, `AppendAssetBrief`, `listRunDirArtifacts`, `CountPriorAssetRounds`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
@@ -47,7 +46,7 @@
 ## 7. 关联约束与决策
 
 - **关联不变量**：`INV-003`、`INV-004`、`INV-005`、`INV-006`、`INV-007`、`INV-008`、`INV-009`
-- **关联决策**：[ADR-002](../decisions/ADR-002.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)、[ADR-005](../decisions/ADR-005.md)
+- **关联决策**：[ADR-002](../decisions/ADR-002.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)、[ADR-005](../decisions/ADR-005.md)、[ADR-006](../decisions/ADR-006.md)
 
 ## 8. 当前已知问题与待观测点（`v2`）
 

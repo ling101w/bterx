@@ -663,9 +663,6 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetEscalateWork(func(intentID, targetProfileID int64, reason string) error {
 		return s.engine.EscalateWork(t, intentID, targetProfileID, reason)
 	})
-	pl.SetRequestGoalReview(func(req agent.GoalReviewRequest) error {
-		return s.engine.RequestGoalReview(s.ctx, t, req)
-	})
 	pl.SetProfileLister(s.plannerLLMProfiles)
 	pl.SetProfileValidator(func(id int64) (string, bool) {
 		_, cfg, ok := s.providerForProfile(id)
@@ -694,10 +691,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetProxyProvider(s.m.ProxyAddr)
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
-	// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
-	// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
-	// 同模型,随任务 LLM 链解析),压缩用 Complete 一次性生成 body。
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	// cold-digest §7: 冷节点后台压缩优先走快模型，减少慢速思考模型阻塞与超时；
+	// 无独立快模型时自动回退 plannerRuntime。
+	pl.SetCompactor(agent.NewCompactor(&fastFallbackProvider{
+		fast:     s.subtaskFastProvider,
+		fallback: plannerRuntime,
+	}, "compactor-fast"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
@@ -795,6 +794,41 @@ func (s *Server) subtaskFastProvider() (llm.Provider, string) {
 		return nil, ""
 	}
 	return prov, cfg.Model
+}
+
+// fastFallbackProvider routes non-critical background summarization (such as
+// cold-graph compaction) to the fast provider when available, falling back to
+// the task's planner runtime if no fast global provider is ready.
+type fastFallbackProvider struct {
+	fast     func() (llm.Provider, string)
+	fallback llm.Provider
+}
+
+func (p *fastFallbackProvider) resolve() llm.Provider {
+	if p.fast != nil {
+		if fp, _ := p.fast(); fp != nil {
+			return fp
+		}
+	}
+	return p.fallback
+}
+
+func (p *fastFallbackProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	prov := p.resolve()
+	if prov == nil {
+		return llm.Message{}, "", llm.Usage{}, errors.New("compactor: no LLM provider available")
+	}
+	return prov.Complete(ctx, req)
+}
+
+func (p *fastFallbackProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	prov := p.resolve()
+	if prov == nil {
+		return func(yield func(llm.StreamEvent, error) bool) {
+			yield(llm.StreamEvent{}, errors.New("compactor: no LLM provider available"))
+		}
+	}
+	return prov.Stream(ctx, req)
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {

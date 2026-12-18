@@ -22,14 +22,15 @@
    - `parse_scope_targets`（只读预览批量域名/IP/CIDR 及抽取任务描述中的排除/限制语句）；
    - `batch_import_scope(exclude_hosts)`（由 Goals Agent 先理解“禁止测试某域”等语义约束后，按需一次批量入库并显式排除禁测主机）。
 4. **信号感知型工具摘要（`agent/capture.go`）**：取代朴素截断首行，优先抽取 HTTP 状态码/跳转、JSON 错误码/关键字段、报错栈、匹配计数与高价值线索生成 `summary`。
-5. **精简工具集与权限隔离（`v2` · `src_planner_funnel_v10`）**：
-   - 彻底解绑退役 `update_workpad` / `get_worker_workpad`（PG 绑定清空为 `[]`），移除 `graph_overview` 中的 `workpad_*` 字段；
-   - `request_goal_review` 归属 `["planner"]`，`prove_goal` 与 `reject_goal_review` 排他归属纯只读结案把关官 `["reviewer"]`（含 `list_untested_assets` / `expand_digest`，不含 `verify_poc` / `get_material` / Bash）；
-   - 保留 `v1` 对 `insert_assets` / `add_intent` / `report_finding` 等重型工具 Schema 的瘦身，并在 `add_intent` 开放 `tool_budget`（30~600）。
+5. **精简工具集与权限隔离（`v2.2` · `src_planner_funnel_v11`）**：
+   - 彻底解绑退役 `update_workpad` / `get_worker_workpad` 与 V2 实验性 `request_goal_review` / `reject_goal_review`（PG 绑定清空，停用 `reviewer` agent）；
+   - `prove_goal` 恢复归属 `["planner"]`；
+   - `report_finding` 落库后运行非阻塞 `detectSameOriginFindingHint`（[agent/finding_dedup_hint.go](../../agent/finding_dedup_hint.go)），命中同源 IP/端点时返回 `possible_same_origin_hint` 软提醒；
+   - 保留 `v1` 对重型工具 Schema 的瘦身与 `add_intent` 自主 `tool_budget`（30~600）。
 
 ## 4. 上下游依赖关系
 
-- **上游**：`agent/goals.go`、`agent/worker.go`、`agent/planner.go`、`agent/reviewer.go`、`enrich/`（异步 DNS/HTTP 补全）
+- **上游**：`agent/goals.go`、`agent/worker.go`、`agent/planner.go`、`enrich/`（异步 DNS/HTTP 补全）
 - **下游**：`agent/commander.go`（L1 视图）、`server/dreamer.go`、`agent/asset_brief.go`、`evidence/` & `report/`
 
 ## 5. 核心实现映射
@@ -46,7 +47,7 @@
 ## 6. 关联约束与决策
 
 - **关联不变量**：`INV-002`、`INV-003`、`INV-005`、`INV-008`、`INV-009`、`INV-012`
-- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)、[ADR-005](../decisions/ADR-005.md)
+- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)、[ADR-005](../decisions/ADR-005.md)、[ADR-006](../decisions/ADR-006.md)
 
 ## 7. 当前已知问题（`v2`）
 
