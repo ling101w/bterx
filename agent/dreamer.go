@@ -117,19 +117,35 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 	env := newDataEnvelope()
 	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	msg, stop, usage, err := d.Provider.Complete(rctx, llm.CompletionRequest{
-		System:    []string{dreamerSystem},
-		Messages:  []llm.Message{llm.UserText(env.intro() + "\n" + env.wrap("dreamer_sources", string(raw)))},
-		MaxTokens: 2048,
-	})
-	if ctx.Err() != nil {
-		return nil, usage, ctx.Err()
-	}
-	if err != nil {
-		return nil, usage, fmt.Errorf("dreamer: completion failed: %w", err)
+	userPrompt := env.intro() + "\n" + env.wrap("dreamer_sources", string(raw))
+	var msg llm.Message
+	var stop string
+	var callUsage llm.Usage
+	budgets := []int{4096, 8192}
+	for i, maxTok := range budgets {
+		msg, stop, callUsage, err = d.Provider.Complete(rctx, llm.CompletionRequest{
+			System:    []string{dreamerSystem},
+			Messages:  []llm.Message{llm.UserText(userPrompt)},
+			MaxTokens: maxTok,
+			Thinking:  "disabled",
+		})
+		usage.InputTokens += callUsage.InputTokens
+		usage.OutputTokens += callUsage.OutputTokens
+		usage.CacheReadTokens += callUsage.CacheReadTokens
+		usage.CacheWriteTokens += callUsage.CacheWriteTokens
+		if ctx.Err() != nil {
+			return nil, usage, ctx.Err()
+		}
+		if err != nil {
+			return nil, usage, fmt.Errorf("dreamer: completion failed: %w", err)
+		}
+		if stop == "max_tokens" && i+1 < len(budgets) {
+			continue
+		}
+		break
 	}
 	if stop != "end_turn" && stop != "stop" && stop != "" {
-		return nil, usage, errors.New("dreamer: incomplete or non-text completion")
+		return nil, usage, fmt.Errorf("dreamer: incomplete or non-text completion (stop=%q)", stop)
 	}
 	for _, block := range msg.Content {
 		if block.Type == llm.BlockToolUse {

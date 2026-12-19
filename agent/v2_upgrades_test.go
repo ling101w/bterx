@@ -80,6 +80,56 @@ func TestV2DreamerExpandedProposalsAndCitationVerification(t *testing.T) {
 	}
 }
 
+type dreamerEscalatingProvider struct {
+	reqs []llm.CompletionRequest
+}
+
+func (p *dreamerEscalatingProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.reqs = append(p.reqs, req)
+	if len(p.reqs) == 1 {
+		// Simulate an always-thinking gateway hitting max_tokens on the first 4096 pass.
+		return llm.Message{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "long reasoning..."}},
+		}, "max_tokens", llm.Usage{InputTokens: 100, OutputTokens: 4096}, nil
+	}
+	return llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: `{"proposals":[]}`}},
+	}, "end_turn", llm.Usage{InputTokens: 100, OutputTokens: 20}, nil
+}
+
+func (p *dreamerEscalatingProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {}
+}
+
+func TestV2DreamerDisablesThinkingAndEscalatesOnMaxTokens(t *testing.T) {
+	snap := DreamerSnapshot{
+		TaskID: 10,
+		Status: "running",
+		Sources: []DreamerSource{
+			{TaskID: 10, Kind: "fact", ID: 101, Origin: "work#1", Text: "a.corp.test /api/export 忽略 X-Tenant-Id 校验"},
+		},
+	}
+	prov := &dreamerEscalatingProvider{}
+	rev, usage, err := (Dreamer{Enabled: true, Provider: prov}).Reflect(t.Context(), snap)
+	if err != nil {
+		t.Fatalf("expected Dreamer to escalate 4096->8192 and succeed, got err=%v", err)
+	}
+	if rev == nil || len(prov.reqs) != 2 {
+		t.Fatalf("expected 2 requests (4096 then 8192), got %d", len(prov.reqs))
+	}
+	if prov.reqs[0].Thinking != "disabled" || prov.reqs[0].MaxTokens != 4096 {
+		t.Fatalf("req[0] = (thinking=%q, max_tokens=%d), want (disabled, 4096)", prov.reqs[0].Thinking, prov.reqs[0].MaxTokens)
+	}
+	if prov.reqs[1].Thinking != "disabled" || prov.reqs[1].MaxTokens != 8192 {
+		t.Fatalf("req[1] = (thinking=%q, max_tokens=%d), want (disabled, 8192)", prov.reqs[1].Thinking, prov.reqs[1].MaxTokens)
+	}
+	if usage.OutputTokens != 4116 {
+		t.Fatalf("accumulated output tokens = %d, want 4116", usage.OutputTokens)
+	}
+}
+
 func TestV2GoalsHelperToolsWithExclusionsPG(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()

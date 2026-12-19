@@ -28,6 +28,6 @@
 | 独立结案 Reviewer 表现 | H5（独立把关有效性） | **证伪**：8 次提审全撞 16 轮预算未裁决（`prove_goal=0`、`reject_goal_review=0`），产生大量无效翻图 | 按 [ADR-006](../decisions/ADR-006.md) **正式退役**，交回 Planner `prove_goal` |
 | Planner 显式传 `tool_budget` 比例与收尾率 | H6（Planner 自主预算） | **正向**：146/146（100%）自主填预算（`30~300`），144 条自然 `done`、**0 条 `exhausted`** | 保留 |
 | 退役 `WORKPAD.json` 后长跑衔接 | H7（退役 WORKPAD 无损） | **正向**：`PLANNER_MEMO.md` 654B 三段清晰，`briefs/` 正常沉淀，零残余调用 | 清理 `settleWrapUpPrompt` 残留文案 |
-| 增强 Dreamer 触发与提案采纳 | H8（增强 Dreamer 收益） | **暴露 2 处代码 Bug**：UTF-8 字节截断报错 + 120 条 fact 上限卡死导致 15h 仅跑 1 次且失败 | `v2.2` 已修双 Bug，待下轮实测 |
-| 冷图后台压缩超时次数 | 工程诊断 | 15h 超时 12 次（慢速思考模型串行压全块撞 5m） | `v2.2` 切快模型 + 限每轮 ≤6 块 + 单块 90s |
+| 增强 Dreamer 触发与提案采纳 | H8（增强 Dreamer 收益） | `v2.1` 15h 仅跑 1 次且 UTF-8 报错；`v2.2` 22h 触发 **70 次**且 0 UTF-8 报错，但 `MaxTokens=2048` 被思考模型截断 | `v2.3` 补 `Thinking:"disabled"` + `4096→8192` 阶梯，待观察提案产出 |
+| 冷图后台压缩超时次数 | 工程诊断 | `v2.1` 15h 超时 12 次 → **`v2.2` 22h 降至 0 次** | 已验证解决 |
 | 同源多别名拆洞现象 | 质量诊断 | 同源 IP（`31.222.67.112`）同成因被按 `ns1..ns6` 拆报 8~9 条 high | `v2.2` 提示词口径 + 非阻塞 `possible_same_origin_hint` |

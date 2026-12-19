@@ -12,7 +12,7 @@
 | **L1 共享探索黑板** | PostgreSQL (`exploration_nodes` / `assets` / `task_intelligence`) | 单任务全局（权威源） | 结构化工具写入；`graph_overview` 预取 | 写入口防幻觉降级 `unverified`；`retract_fact` 追加审计历史 |
 | **L2 资产跨轮简报** | `<taskDir>/briefs/asset_<id>.md` | 同资产跨多轮意图 | 轮末代码确定性从本轮 findings/facts + **工作目录真实产物文件清单（`listRunDirArtifacts`）** 合成追加；≤12KB UTF-8 尾截断 | 确定性合成不靠模型自由总结、也不依赖已退役的 `WORKPAD.json`；注入首轮 user 消息经 Nonce 围栏隔离；同资产 ≥ 第 2 轮自动在 system 注入换面纪律 |
 | **L3 离线机理/避坑知识库** | `knowledge/mechanisms/` + `pitfall-cards/` | 跨任务只读参考 | **默认关闭自动注入**；Worker 按需 `kb_query(query, tech, signal)` | 强制 `KBScopeAuth` 作用域隔离；返回强制附带 `source` / `applicable_when` / `invalidation_conditions` |
-| **L4 增强 Dreamer 与跨任务经验** | `server/dreamer.go` + `agent/dreamer.go` + `extensions/experience/` | 单任务跨资产/跨子域 + 跨任务方法卡 | Dreamer 每新增 ≥6 条 confirmed 事实（按单调递增 `lastMaxFactID` 计数，解除 120 上限）且满 10m 冷却跑一次；经验需 `ask_experience` 按需查 | Dreamer **无工具 + `truncateUTF8Bytes` 安全截断 + 严格逐字原文引用校验**，覆盖 6 类提案；经验卡片默认 `candidate`，仅管理员独立审核可置 `verified` |
+| **L4 增强 Dreamer 与跨任务经验** | `server/dreamer.go` + `agent/dreamer.go` + `extensions/experience/` | 单任务跨资产/跨子域 + 跨任务方法卡 | Dreamer 每新增 ≥6 条 confirmed 事实（按单调递增 `lastMaxFactID` 计数，解除 120 上限）且满 10m 冷却跑一次；`Thinking: "disabled"` + `MaxTokens 4096→8192` 阶梯防思考模型截断；经验需 `ask_experience` 按需查 | Dreamer **无工具 + `truncateUTF8Bytes` 安全截断 + 严格逐字原文引用校验**，覆盖 6 类提案；经验卡片默认 `candidate`，仅管理员独立审核可置 `verified` |
 
 > **为什么退役 `WORKPAD.json`（`v2`）**：在引入 `last_progress_note`（巡检看进度）和 `briefs/asset_<id>.md`（同资产跨轮交接）后，`WORKPAD.json` 功能已完全重叠，反而让 Worker 多维护 2 个工具和一套易失真的手写 JSON，并在强模型升档时制造低可信噪声。`v2` 已解绑 `update_workpad` / `get_worker_workpad` 并清空其 PG 工具绑定；`agent/workpad.go` 仅保留以兼容历史代码与回归测试。
 

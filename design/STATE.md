@@ -1,8 +1,8 @@
-# BTERX 项目当前状态与待办清单（STATE · v2.2）
+# BTERX 项目当前状态与待办清单（STATE · v2.3）
 
-- **当前版本标签**：`v2.2`（基于 `v2.1` 15 小时真实过夜长跑复盘完成 4 项针对性修复）
-- **最后更新**：2026-12-18
-- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `v2.2`；PG 迁移标志 `src_planner_funnel_v11`、`planner_prompt_src_commander_v11`、`worker_prompt_compact_v8` 生效，`reviewer` 已停用、`prove_goal` 已交回 `planner`。
+- **当前版本标签**：`v2.3`（基于 `v2.2` 22 小时过夜实测修复 Dreamer 思考模型 `max_tokens` 截断与升档日志残留文案）
+- **最后更新**：2026-12-19
+- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `v2.3`。
 
 ## 1. 当前阶段
 
@@ -20,6 +20,9 @@
   - [x] **修复 Dreamer 长跑双 Bug**：用 `truncateUTF8Bytes` 修复中文 UTF-8 字节截断导致的 `invalid or cross-task source`；改用 `lastMaxFactID` 彻底解除老任务 >120 条 fact 永久卡死（`-race` 回归单测 PASS）。
   - [x] **冷图后台压缩切快模型 + 分批限块**：`pl.SetCompactor` 优先走 `subtaskFastProvider` 快模型；单轮限压 `6` 块、单块 `90s` 超时、总 `8m`，且 `major()` 仅作废本轮覆盖到的旧摘要，解决一夜 12 次 `context deadline exceeded`。
   - [x] **同源 IP 多域名防拆洞**：Worker/Planner 提示词与 `report_finding` 描述明确合并同源多别名漏洞；新增 `detectSameOriginFindingHint` 返回非阻塞 `possible_same_origin_hint` 软提醒（`-race` 单测 PASS）。
+- **`v2.2` 22 小时过夜复盘与 `v2.3` 修复（`2026-12-18 11:18` → `12-19 10:02`）**：
+  - **已确认生效**：22h 零崩溃、零 `pi-llm-proxy` 报错、内存峰值从 `5.7G` 降至 `2.6G`；冷图后台压缩超时从 12 次直降至 **0 次**；Dreamer 彻底解除 UTF-8 报错与 120 上限卡死，正常触发 70 次。
+  - [x] **修复 Dreamer 思考模型 `max_tokens` 截断（`v2.3`）**：[agent/dreamer.go](../../agent/dreamer.go) 补传 `Thinking: "disabled"` 并将 `MaxTokens` 从 `2048` 提升为 `4096 → 8192` 自动升档（解决 `deepseek-v4.1-flash` 70 次因思考耗尽 2048 触发 `incomplete or non-text completion`），同时在报错中打印具体 `stop` 原因；顺手清理 `server/engine.go` `[Escalation]` 日志残留的旧 `WORKPAD` 文案（`-race` 单测 PASS）。
 
 ## 3. 下一步待办
 

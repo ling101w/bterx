@@ -1864,7 +1864,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[escalation] task %s 意图 #%d 升档回退 open 失败: %v", t.ID, intent.ID, err)
 		} else {
-			msg := fmt.Sprintf("[Escalation] 意图 #%d 已原地移交强模型接力（高可信区交接磁盘文件与客观终端结果，旧 WORKPAD 置入低可信 Nonce 围栏仅作路径参考）", intent.ID)
+			msg := fmt.Sprintf("[Escalation] 意图 #%d 已原地移交强模型接力（高可信区交接工作目录真实文件与分层客观终端输出）", intent.ID)
 			log.Printf("[escalation] task %s %s", t.ID, msg)
 			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
 		}
