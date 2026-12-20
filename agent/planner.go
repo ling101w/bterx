@@ -211,7 +211,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先看 last_progress_note，必要时 get_worker_trace 看客观终端输出）并自主拍板：仍在推进深度分析则 NO_CHANGE；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留工作目录真实文件与客观终端返回）；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先看 last_progress_note，必要时 get_worker_trace 看客观终端输出）并自主拍板：若当前仍有空闲 Worker 槽（worker_slots.idle > 0，例如首轮种子意图仍在单跑），可直接 add_intent 补派第二条机理正交的意图并行推进，不必干等单路结束；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留工作目录真实文件与客观终端返回）；仍在推进深度分析则 NO_CHANGE；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {

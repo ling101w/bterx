@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v12"
+	const flag = "src_planner_funnel_v13"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -796,8 +796,9 @@ func (s *Server) seedSRCPlannerTools() {
 	_ = s.m.pg.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity"})
 	_ = s.m.pg.RemoveAgentFromTool("worker", agent.VerifyPoCToolName)
 	refreshKeys := map[string]bool{
-		agent.EscalateWorkToolName:      true,
-		agent.ParseScopeTargetsToolName: true,
+		agent.EscalateWorkToolName:       true,
+		agent.ExtendTaskDeadlineToolName: true,
+		agent.ParseScopeTargetsToolName:  true,
 		agent.BatchImportScopeToolName:  true,
 		agent.ListMaterialsToolName:     true,
 		agent.GetMaterialToolName:       true,

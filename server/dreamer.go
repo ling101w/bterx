@@ -178,7 +178,11 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 	}
 	if len(actionable) > 0 {
 		summary := strings.Join(actionable, "；")
-		log.Printf("[dreamer] task %s 产出 %d 条跨资产合成线索 (%d 条可行动)", t.ID, len(props), len(actionable))
+		if review != nil && review.DroppedCount > 0 {
+			log.Printf("[dreamer] task %s 产出 %d 条跨资产合成线索 (%d 条可行动，已跳过 %d 条不合格提案)", t.ID, len(props), len(actionable), review.DroppedCount)
+		} else {
+			log.Printf("[dreamer] task %s 产出 %d 条跨资产合成线索 (%d 条可行动)", t.ID, len(props), len(actionable))
+		}
 		if t.Store != nil {
 			e.emitActivity(t, db.Activity{
 				Worker:  "dreamer",

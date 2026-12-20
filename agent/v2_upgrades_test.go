@@ -130,6 +130,38 @@ func TestV2DreamerDisablesThinkingAndEscalatesOnMaxTokens(t *testing.T) {
 	}
 }
 
+func TestV2DreamerPerProposalTolerantFiltering(t *testing.T) {
+	snap := DreamerSnapshot{
+		TaskID: 10,
+		Status: "running",
+		Sources: []DreamerSource{
+			{TaskID: 10, Kind: "fact", ID: 101, Origin: "work#1", Text: "a.corp.test /api/export 忽略 X-Tenant-Id 校验（SpringBoot 2.7）"},
+			{TaskID: 10, Kind: "asset", ID: 202, Origin: "assets", Text: "subdomain=b.corp.test url=https://b.corp.test"},
+		},
+	}
+	// Mixed batch: 2 valid proposals + 3 malformed ones (bad kind, candidate_fact without activity, non-verbatim quote)
+	// + 2 extra proposals beyond ceiling 6. Must keep the 2 valid proposals instead of failing the whole batch.
+	mixed := `{"proposals":[
+		{"kind":"cross_subdomain_transfer","text":"把 /api/export 校验缺陷迁移到 b.corp.test","evidence":[{"kind":"fact","id":101,"quote":"/api/export 忽略 X-Tenant-Id 校验"},{"kind":"asset","id":202,"quote":"b.corp.test"}]},
+		{"kind":"duplicate_relation","text":"非法 kind","evidence":[{"kind":"fact","id":101,"quote":"SpringBoot 2.7"}]},
+		{"kind":"candidate_fact","text":"缺少 activity 引用的 candidate_fact","evidence":[{"kind":"fact","id":101,"quote":"SpringBoot 2.7"}]},
+		{"kind":"chain_gap_diagnosis","text":"伪造引用原文","evidence":[{"kind":"fact","id":101,"quote":"不存在的原文片段"}]},
+		{"kind":"chain_gap_diagnosis","text":"补齐第二租户身份即可确认跨租户越权导出","evidence":[{"kind":"fact","id":101,"quote":"忽略 X-Tenant-Id 校验"}]},
+		{"kind":"chain_upgrade_advice","text":"合法第 6 条位置占位校验失败项","evidence":[{"kind":"fact","id":9999,"quote":"out of window"}]},
+		{"kind":"chain_upgrade_advice","text":"超过 6 条上限应被截断","evidence":[{"kind":"fact","id":101,"quote":"SpringBoot 2.7"}]}
+	]}`
+	rev, _, err := (Dreamer{Enabled: true, Provider: staticCompleteProvider{text: mixed}}).Reflect(t.Context(), snap)
+	if err != nil {
+		t.Fatalf("expected mixed batch to keep valid proposals, got err=%v", err)
+	}
+	if rev == nil || len(rev.Proposals) != 2 {
+		t.Fatalf("expected 2 surviving valid proposals, got %+v", rev)
+	}
+	if rev.DroppedCount != 5 {
+		t.Fatalf("expected DroppedCount=5 (1 truncation + 4 invalid), got %d (%v)", rev.DroppedCount, rev.DroppedReasons)
+	}
+}
+
 func TestV2GoalsHelperToolsWithExclusionsPG(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()

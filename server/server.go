@@ -2048,7 +2048,14 @@ func (s *Server) seed(t *Task, text string) {
 // a failure just falls back to the normal planner-driven flow.
 func (s *Server) seedFirstIntent(t *Task) {
 	summary := fmt.Sprintf("完成任务目标：%s（任务：%s）", t.Goal, t.Description)
-	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
+	// Seed intent is strictly bounded (100 tool calls, 15m hard wall-clock ceiling, 0 auto lease renewals)
+	// so easy targets still finish in 1~3m while harder targets hand back promptly to Planner for multi-worker fan-out.
+	id, err := t.Store.AddIntent(map[string]any{
+		"summary":     summary,
+		"seed":        true,
+		"tool_budget": 100,
+		"run_seconds": 900,
+	}, 8, nil, "seed")
 	if err != nil {
 		log.Printf("[seed] task %s: 下发种子意图失败: %v", t.ID, err)
 		return
@@ -2056,7 +2063,7 @@ func (s *Server) seedFirstIntent(t *Task) {
 	if origin, _ := t.Store.OriginFactID(); origin > 0 {
 		_ = t.Store.Link(origin, db.RelDerivedFrom, id)
 	}
-	log.Printf("[seed] task %s: 已下发种子意图 #%d", t.ID, id)
+	log.Printf("[seed] task %s: 已下发种子意图 #%d (tool_budget=100, run_seconds=900)", t.ID, id)
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {

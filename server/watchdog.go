@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -26,7 +27,8 @@ const (
 	watchdogPostWarningGrace        = 90 * time.Second
 	watchdogMaxRestartsPerIntent    = 1 // 1 auto-requeue for pure silent/infra hang; logical loops hand straight to Planner
 	watchdogQuotaReopenCooldown     = 60 * time.Second
-	workerMaxLeaseRenewals          = 3
+	workerMaxLeaseRenewals          = 2 // max auto-renewals for finding-bearing intents (escalating / multi-flag wrap-up)
+	workerNoFindingMaxLeaseRenewals = 1 // max auto-renewals for fact-only intents (prevents 40~60m silent spinning)
 	workerMinRemainingForLeaseRenew = 90 * time.Second
 )
 
@@ -109,11 +111,45 @@ func (e *Engine) bumpLeaseRenewalWithPrior(intentID int64, prior int) int {
 	}
 }
 
+// isSeedIntent reports whether an intent was auto-seeded at task creation
+// (seed_first_intent). Seed intents do not auto-renew leases so hard targets
+// hand back to Planner promptly for multi-worker orthogonal fan-out.
+func isSeedIntent(intent *db.Node) bool {
+	if intent == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(intent.Origin), "seed") {
+		return true
+	}
+	if len(intent.Payload) == 0 {
+		return false
+	}
+	var p struct {
+		Seed bool `json:"seed"`
+	}
+	_ = json.Unmarshal(intent.Payload, &p)
+	return p.Seed
+}
+
+// maxLeaseRenewalsFor returns the per-intent automatic lease renewal cap:
+//   - seed intents: 0 (must hand back to Planner after first bounded pass)
+//   - normal intents with no finding yet: 1 (prevents 40~60m low-yield loops)
+//   - finding-bearing intents: 2 (supports multi-flag / post-exploitation wrap-up)
+func maxLeaseRenewalsFor(isSeed, hasFinding bool) int {
+	if isSeed {
+		return 0
+	}
+	if hasFinding {
+		return workerMaxLeaseRenewals
+	}
+	return workerNoFindingMaxLeaseRenewals
+}
+
 // shouldRenewWorkerLease decides whether a worker intent that hit its per-run
 // wall-clock lease (ReasonTimeout) should automatically renew and resume its
-// warm transcript instead of ending as exhausted. Only intents that produced
-// concrete graph progress (facts or findings) during the lease qualify, and
-// renewals are bounded by workerMaxLeaseRenewals and remaining task deadline.
+// warm transcript instead of ending as exhausted. Only non-seed intents that
+// produced concrete graph progress (facts or findings) during the lease qualify,
+// and renewals are bounded by maxLeaseRenewalsFor and remaining task deadline.
 func shouldRenewWorkerLease(
 	reason harness.TerminalReason,
 	err error,
@@ -122,11 +158,14 @@ func shouldRenewWorkerLease(
 	settling bool,
 	deadlineUnix int64,
 	now time.Time,
+	isSeed bool,
+	hasFinding bool,
 ) bool {
 	if err != nil || reason != harness.ReasonTimeout || settling {
 		return false
 	}
-	if renewalsUsed >= workerMaxLeaseRenewals {
+	maxRenewals := maxLeaseRenewalsFor(isSeed, hasFinding || wrote.Findings > 0)
+	if maxRenewals <= 0 || renewalsUsed >= maxRenewals {
 		return false
 	}
 	if wrote.Facts <= 0 && wrote.Findings <= 0 {

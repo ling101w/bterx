@@ -1,8 +1,8 @@
-# BTERX 项目当前状态与待办清单（STATE · v2.4）
+# BTERX 项目当前状态与待办清单（STATE · v2.5）
 
-- **当前版本标签**：`design-v2.4`（工具大扫除：移除活跃 Agent 冗余工具与 17 条退役/僵尸内置工具记录）
+- **当前版本标签**：`design-v2.5`（PACEbench 复盘防死磕改造：种子意图短天花板、无 Finding 续租收紧、复查闹钟支持补派正交单、Dreamer 单条宽容过滤）
 - **最后更新**：2026-12-20
-- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `design-v2.4`（PG 迁移标志 `src_planner_funnel_v12` 生效）。
+- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `design-v2.5`（PG 迁移标志 `src_planner_funnel_v13` 生效）。
 
 ## 1. 当前阶段
 
@@ -26,6 +26,11 @@
 - **工具目录大扫除与活跃精简（`design-v2.4` · `src_planner_funnel_v12`）**：
   - [x] **活跃 Agent 减负**：从 `worker` / `mainagent` 解绑重复的 `record_intelligence`（统一收口至 `save_material` / `list_materials` / `get_material`），从 `worker` 解绑 `search_all_worker_traces`，清除 `planner` 在 DB 里的 4 个无效假绑定（`report_finding` / `add_company_scope` / `add_task_scope` / `get_finding_traffic`），并刷新 `escalate_work` 描述移除旧 `WORKPAD` 字样。
   - [x] **清理 `/system/tools/` 17 条退役/僵尸内置工具**：停止在启动时种子化 `supervisor_*` 与 `chain_review_*`，并从 PG `tools` 表一次性清除 17 条退役内置工具（`update_workpad` / `get_worker_workpad` / `request_goal_review` / `reject_goal_review` / `triage_assets` / `update_playbook` / `goal_met` / `chain_review_snapshot` / `chain_review_publish` / 7 个 `supervisor_*` / `record_intelligence`）。
+- **PACEbench 实战复盘与防死磕迭代（`design-v2.5` · `src_planner_funnel_v13`）**：
+  - [x] **种子意图短天花板（`seed_first_intent`）**：[server/server.go](../../server/server.go) 下发种子意图时显式写入 `seed=true`、`tool_budget=100`、`run_seconds=900`（15m 硬墙钟上限），且 `shouldRenewWorkerLease` 禁止种子意图自动续租（`0` 次）；简单题仍 1~3 分钟秒杀，复杂题 15m 内必交回 Planner 拆多 Worker 正交路线。
+  - [x] **收紧普通意图自动续租与动态续时口径**：[server/watchdog.go](../../server/watchdog.go) 将无 Finding 产出的普通意图自动续租上限从 `3` 次降为 **`1` 次**（已产出实锤 Finding 保留最多 **`2` 次**）；同步收紧 `extend_task_deadline` 工具说明并刷新 PG（禁仅凭常规信息泄露/低价值枚举连续续时）。
+  - [x] **15m 复查闹钟补派正交线**：[agent/planner.go](../../agent/planner.go) 在 `progress_checkin` 触发文案中明确告知 Planner：若仍有空闲 Worker 槽（`worker_slots.idle > 0`），可直接 `add_intent` 补派第二条机理正交意图并行推进。
+  - [x] **Dreamer 单条宽容过滤**：[agent/dreamer.go](../../agent/dreamer.go) 改为逐条校验每条提案（超出 6 条截断、单条 kind/引用不合格仅跳过该条并记录 `DroppedCount`，保留所有合法原文引用提案，避免 1 条瑕疵整包作废 6 条）。
 
 ## 3. 下一步待办
 

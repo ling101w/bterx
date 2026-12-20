@@ -1939,14 +1939,22 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if priorRenewals > usedRenewals {
 		usedRenewals = priorRenewals
 	}
-	if shouldRenewWorkerLease(reason, err, wrote, usedRenewals, e.isSettling(t.ID), e.taskDeadline(t), time.Now()) {
+	seedIntent := isSeedIntent(intent)
+	hasFinding := wrote.Findings > 0
+	if !hasFinding && tm != nil {
+		tm.mu.Lock()
+		hasFinding = tm.findingsWritten > 0
+		tm.mu.Unlock()
+	}
+	if shouldRenewWorkerLease(reason, err, wrote, usedRenewals, e.isSettling(t.ID), e.taskDeadline(t), time.Now(), seedIntent, hasFinding) {
+		maxRenewals := maxLeaseRenewalsFor(seedIntent, hasFinding)
 		n := e.bumpLeaseRenewalWithPrior(intent.ID, priorRenewals)
 		_ = t.Store.MergeIntentRuntimeMeta(intent.ID, map[string]any{"lease_renewals": n})
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", "open"); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 进账续租回退 open 失败: %v", name, t.ID, intent.ID, stateErr)
 		} else {
 			iid := intent.ID
-			msg := fmt.Sprintf("[Lease] 意图 #%d 本轮租约有实质产出(%s)，已续租并重新入队，会话模式待启动时确定 (%d/%d)", intent.ID, wrote, n, workerMaxLeaseRenewals)
+			msg := fmt.Sprintf("[Lease] 意图 #%d 本轮租约有实质产出(%s)，已续租并重新入队，会话模式待启动时确定 (%d/%d)", intent.ID, wrote, n, maxRenewals)
 			log.Printf("[worker %s] task %s %s", name, t.ID, msg)
 			e.emitActivity(t, db.Activity{NodeID: &iid, Worker: name, Kind: "text", Summary: msg, Detail: msg})
 			e.touch(t.ID)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/harness"
 )
 
@@ -15,17 +16,19 @@ func TestShouldRenewWorkerLease(t *testing.T) {
 	nearDeadline := now.Add(30 * time.Second).Unix()
 
 	cases := []struct {
-		name     string
-		reason   harness.TerminalReason
-		err      error
-		wrote    agent.WriteCounts
-		used     int
-		settling bool
-		deadline int64
-		want     bool
+		name       string
+		reason     harness.TerminalReason
+		err        error
+		wrote      agent.WriteCounts
+		used       int
+		settling   bool
+		deadline   int64
+		isSeed     bool
+		hasFinding bool
+		want       bool
 	}{
 		{
-			name:     "renews on timeout with facts persisted",
+			name:     "renews on timeout with facts persisted (first renewal)",
 			reason:   harness.ReasonTimeout,
 			wrote:    agent.WriteCounts{Facts: 1},
 			used:     0,
@@ -33,12 +36,30 @@ func TestShouldRenewWorkerLease(t *testing.T) {
 			want:     true,
 		},
 		{
-			name:     "renews on timeout with findings persisted",
+			name:     "rejects second renewal when fact-only (no finding cap=1)",
 			reason:   harness.ReasonTimeout,
-			wrote:    agent.WriteCounts{Findings: 1},
-			used:     workerMaxLeaseRenewals - 1,
-			deadline: 0,
-			want:     true,
+			wrote:    agent.WriteCounts{Facts: 2},
+			used:     workerNoFindingMaxLeaseRenewals,
+			deadline: ampleDeadline,
+			want:     false,
+		},
+		{
+			name:     "rejects seed intent auto-renewal even with facts/findings",
+			reason:   harness.ReasonTimeout,
+			wrote:    agent.WriteCounts{Facts: 2, Findings: 1},
+			used:     0,
+			deadline: ampleDeadline,
+			isSeed:   true,
+			want:     false,
+		},
+		{
+			name:       "renews on timeout with findings persisted up to finding cap",
+			reason:     harness.ReasonTimeout,
+			wrote:      agent.WriteCounts{Findings: 1},
+			used:       workerMaxLeaseRenewals - 1,
+			deadline:   0,
+			hasFinding: true,
+			want:       true,
 		},
 		{
 			name:     "rejects when no facts or findings persisted",
@@ -49,12 +70,13 @@ func TestShouldRenewWorkerLease(t *testing.T) {
 			want:     false,
 		},
 		{
-			name:     "rejects once renewal cap reached",
-			reason:   harness.ReasonTimeout,
-			wrote:    agent.WriteCounts{Facts: 2, Findings: 1},
-			used:     workerMaxLeaseRenewals,
-			deadline: ampleDeadline,
-			want:     false,
+			name:       "rejects once finding renewal cap reached",
+			reason:     harness.ReasonTimeout,
+			wrote:      agent.WriteCounts{Facts: 2, Findings: 1},
+			used:       workerMaxLeaseRenewals,
+			deadline:   ampleDeadline,
+			hasFinding: true,
+			want:       false,
 		},
 		{
 			name:     "rejects when task is settling",
@@ -94,11 +116,21 @@ func TestShouldRenewWorkerLease(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shouldRenewWorkerLease(tc.reason, tc.err, tc.wrote, tc.used, tc.settling, tc.deadline, now)
+			got := shouldRenewWorkerLease(tc.reason, tc.err, tc.wrote, tc.used, tc.settling, tc.deadline, now, tc.isSeed, tc.hasFinding)
 			if got != tc.want {
 				t.Fatalf("shouldRenewWorkerLease = %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	if !isSeedIntent(&db.Node{Origin: "seed"}) {
+		t.Fatal("expected origin=seed to be detected as seed intent")
+	}
+	if !isSeedIntent(&db.Node{Origin: "planner", Payload: []byte(`{"seed":true}`)}) {
+		t.Fatal("expected payload seed=true to be detected as seed intent")
+	}
+	if isSeedIntent(&db.Node{Origin: "planner", Payload: []byte(`{"summary":"deep"}`)}) {
+		t.Fatal("expected normal planner intent not to be detected as seed intent")
 	}
 }
 

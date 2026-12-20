@@ -56,12 +56,14 @@ type DreamerProposal struct {
 }
 
 type DreamerReview struct {
-	TaskID      int64             `json:"task_id"`
-	Status      string            `json:"status"`
-	Origin      string            `json:"origin"`
-	GeneratedAt time.Time         `json:"generated_at"`
-	Sources     []DreamerSource   `json:"sources"`
-	Proposals   []DreamerProposal `json:"proposals"`
+	TaskID         int64             `json:"task_id"`
+	Status         string            `json:"status"`
+	Origin         string            `json:"origin"`
+	GeneratedAt    time.Time         `json:"generated_at"`
+	Sources        []DreamerSource   `json:"sources"`
+	Proposals      []DreamerProposal `json:"proposals"`
+	DroppedCount   int               `json:"dropped_count,omitempty"`
+	DroppedReasons []string          `json:"dropped_reasons,omitempty"`
 }
 
 type dreamerSourceKey struct {
@@ -88,7 +90,8 @@ Strict rules:
   - "kind": one of "cross_asset_relation", "chain_upgrade_advice", "candidate_fact", "cross_subdomain_transfer", "chain_gap_diagnosis", "stalled_pivot_advice"
   - "text": concise actionable synthesis (<= 1024 UTF-8 bytes)
   - "evidence": 1 to 4 citations, each {"kind":"fact"|"activity"|"asset"|"intent", "id":<int>, "quote":"<exact literal substring of Text, <= 512 bytes>"}
-- Only "cross_asset_relation" may include "relation" ("supports"|"contradicts"|"duplicates"|"supersedes"|"chains_with"), "from_fact_id", and "to_fact_id", and must cite both facts.`
+- Only "cross_asset_relation" may include "relation" ("supports"|"contradicts"|"duplicates"|"supersedes"|"chains_with"), "from_fact_id", and "to_fact_id", and must cite both facts. Never invent custom kinds such as "duplicate_relation" or "duplicates".
+- For "candidate_fact", at least one evidence citation MUST have "kind":"activity" (if only facts exist, use "chain_upgrade_advice" or "chain_gap_diagnosis" instead).`
 
 // Reflect runs at most one tool-free completion with a 90s timeout and strict
 // verbatim citation validation.
@@ -152,17 +155,19 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 			return nil, usage, errors.New("dreamer: tool calls are forbidden")
 		}
 	}
-	proposals, err := parseDreamerReview(msg.Text(), index)
+	proposals, droppedReasons, err := parseDreamerReview(msg.Text(), index)
 	if err != nil {
 		return nil, usage, err
 	}
 	return &DreamerReview{
-		TaskID:      snapshot.TaskID,
-		Status:      "candidate",
-		Origin:      "dreamer",
-		GeneratedAt: time.Now().UTC(),
-		Sources:     sources,
-		Proposals:   proposals,
+		TaskID:         snapshot.TaskID,
+		Status:         "candidate",
+		Origin:         "dreamer",
+		GeneratedAt:    time.Now().UTC(),
+		Sources:        sources,
+		Proposals:      proposals,
+		DroppedCount:   len(droppedReasons),
+		DroppedReasons: droppedReasons,
 	}, usage, nil
 }
 
@@ -197,9 +202,9 @@ func dreamerText(s string, limit int) bool {
 	return len(s) <= limit && utf8.ValidString(s) && strings.TrimSpace(s) != ""
 }
 
-func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]DreamerProposal, error) {
+func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]DreamerProposal, []string, error) {
 	if len(text) > 32*1024 || !utf8.ValidString(text) {
-		return nil, errors.New("dreamer: oversized or invalid UTF-8 response")
+		return nil, nil, errors.New("dreamer: oversized or invalid UTF-8 response")
 	}
 	trimmed := strings.TrimSpace(text)
 	// Strip accidental fenced json block only if it wraps the single object.
@@ -216,61 +221,27 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 		Proposals []DreamerProposal `json:"proposals"`
 	}
 	if err := dec.Decode(&body); err != nil {
-		return nil, fmt.Errorf("dreamer: invalid JSON response: %w", err)
+		return nil, nil, fmt.Errorf("dreamer: invalid JSON response: %w", err)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("dreamer: trailing tokens after JSON object")
+		return nil, nil, errors.New("dreamer: trailing tokens after JSON object")
 	}
-	if len(body.Proposals) > 6 {
-		return nil, errors.New("dreamer: exceeds 6 proposals ceiling")
+	rawProposals := body.Proposals
+	var dropped []string
+	if len(rawProposals) > 6 {
+		dropped = append(dropped, fmt.Sprintf("truncated %d excess proposals beyond ceiling 6", len(rawProposals)-6))
+		rawProposals = rawProposals[:6]
 	}
-	out := make([]DreamerProposal, 0, len(body.Proposals))
+	out := make([]DreamerProposal, 0, len(rawProposals))
 	seen := map[string]bool{}
-	for _, p := range body.Proposals {
-		if !dreamerText(p.Text, 1024) || len(p.Evidence) == 0 || len(p.Evidence) > 4 {
-			return nil, errors.New("dreamer: invalid proposal text or citation count")
-		}
-		switch p.Kind {
-		case "cross_asset_relation":
-			switch p.Relation {
-			case "supports", "contradicts", "duplicates", "supersedes", "chains_with":
-			default:
-				return nil, fmt.Errorf("dreamer: unsupported relation %q", p.Relation)
+	var firstErr error
+	for _, p := range rawProposals {
+		if err := validateDreamerProposal(p, sources); err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			if p.FromFactID <= 0 || p.ToFactID <= 0 || p.FromFactID == p.ToFactID {
-				return nil, errors.New("dreamer: cross_asset_relation requires two distinct fact IDs")
-			}
-		case "chain_upgrade_advice", "candidate_fact", "cross_subdomain_transfer", "chain_gap_diagnosis", "stalled_pivot_advice":
-			if p.Relation != "" || p.FromFactID != 0 || p.ToFactID != 0 {
-				return nil, errors.New("dreamer: non-relation proposal must not carry relation fields")
-			}
-		default:
-			return nil, fmt.Errorf("dreamer: unknown proposal kind %q", p.Kind)
-		}
-		citedFacts := map[int64]bool{}
-		citedActs := map[int64]bool{}
-		for _, c := range p.Evidence {
-			if !dreamerText(c.Quote, 512) || len(strings.TrimSpace(c.Quote)) < 4 {
-				return nil, errors.New("dreamer: citation quote empty or too short")
-			}
-			srcText, ok := sources[dreamerSourceKey{c.Kind, c.ID}]
-			if !ok {
-				return nil, fmt.Errorf("dreamer: citation %s#%d not in source window", c.Kind, c.ID)
-			}
-			if !strings.Contains(srcText, c.Quote) {
-				return nil, fmt.Errorf("dreamer: citation quote not found verbatim in %s#%d", c.Kind, c.ID)
-			}
-			if c.Kind == "fact" {
-				citedFacts[c.ID] = true
-			} else if c.Kind == "activity" {
-				citedActs[c.ID] = true
-			}
-		}
-		if p.Kind == "cross_asset_relation" && (!citedFacts[p.FromFactID] || !citedFacts[p.ToFactID]) {
-			return nil, errors.New("dreamer: cross_asset_relation must cite both from_fact_id and to_fact_id")
-		}
-		if p.Kind == "candidate_fact" && len(citedActs) == 0 {
-			return nil, errors.New("dreamer: candidate_fact must cite at least one activity")
+			dropped = append(dropped, err.Error())
+			continue
 		}
 		dedupKey := p.Kind + "\x00" + strings.ToLower(strings.TrimSpace(p.Text))
 		if seen[dedupKey] {
@@ -279,5 +250,57 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 		seen[dedupKey] = true
 		out = append(out, p)
 	}
-	return out, nil
+	if len(out) == 0 && firstErr != nil {
+		return nil, dropped, firstErr
+	}
+	return out, dropped, nil
+}
+
+func validateDreamerProposal(p DreamerProposal, sources map[dreamerSourceKey]string) error {
+	if !dreamerText(p.Text, 1024) || len(p.Evidence) == 0 || len(p.Evidence) > 4 {
+		return errors.New("dreamer: invalid proposal text or citation count")
+	}
+	switch p.Kind {
+	case "cross_asset_relation":
+		switch p.Relation {
+		case "supports", "contradicts", "duplicates", "supersedes", "chains_with":
+		default:
+			return fmt.Errorf("dreamer: unsupported relation %q", p.Relation)
+		}
+		if p.FromFactID <= 0 || p.ToFactID <= 0 || p.FromFactID == p.ToFactID {
+			return errors.New("dreamer: cross_asset_relation requires two distinct fact IDs")
+		}
+	case "chain_upgrade_advice", "candidate_fact", "cross_subdomain_transfer", "chain_gap_diagnosis", "stalled_pivot_advice":
+		if p.Relation != "" || p.FromFactID != 0 || p.ToFactID != 0 {
+			return errors.New("dreamer: non-relation proposal must not carry relation fields")
+		}
+	default:
+		return fmt.Errorf("dreamer: unknown proposal kind %q", p.Kind)
+	}
+	citedFacts := map[int64]bool{}
+	citedActs := map[int64]bool{}
+	for _, c := range p.Evidence {
+		if !dreamerText(c.Quote, 512) || len(strings.TrimSpace(c.Quote)) < 4 {
+			return errors.New("dreamer: citation quote empty or too short")
+		}
+		srcText, ok := sources[dreamerSourceKey{c.Kind, c.ID}]
+		if !ok {
+			return fmt.Errorf("dreamer: citation %s#%d not in source window", c.Kind, c.ID)
+		}
+		if !strings.Contains(srcText, c.Quote) {
+			return fmt.Errorf("dreamer: citation quote not found verbatim in %s#%d", c.Kind, c.ID)
+		}
+		if c.Kind == "fact" {
+			citedFacts[c.ID] = true
+		} else if c.Kind == "activity" {
+			citedActs[c.ID] = true
+		}
+	}
+	if p.Kind == "cross_asset_relation" && (!citedFacts[p.FromFactID] || !citedFacts[p.ToFactID]) {
+		return errors.New("dreamer: cross_asset_relation must cite both from_fact_id and to_fact_id")
+	}
+	if p.Kind == "candidate_fact" && len(citedActs) == 0 {
+		return errors.New("dreamer: candidate_fact must cite at least one activity")
+	}
+	return nil
 }
