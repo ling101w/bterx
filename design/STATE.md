@@ -1,8 +1,8 @@
-# BTERX 项目当前状态与待办清单（STATE · v2.3）
+# BTERX 项目当前状态与待办清单（STATE · v2.4）
 
-- **当前版本标签**：`v2.3`（基于 `v2.2` 22 小时过夜实测修复 Dreamer 思考模型 `max_tokens` 截断与升档日志残留文案）
-- **最后更新**：2026-12-19
-- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `v2.3`。
+- **当前版本标签**：`design-v2.4`（工具大扫除：移除活跃 Agent 冗余工具与 17 条退役/僵尸内置工具记录）
+- **最后更新**：2026-12-20
+- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `design-v2.4`（PG 迁移标志 `src_planner_funnel_v12` 生效）。
 
 ## 1. 当前阶段
 
@@ -23,6 +23,9 @@
 - **`v2.2` 22 小时过夜复盘与 `v2.3` 修复（`2026-12-18 11:18` → `12-19 10:02`）**：
   - **已确认生效**：22h 零崩溃、零 `pi-llm-proxy` 报错、内存峰值从 `5.7G` 降至 `2.6G`；冷图后台压缩超时从 12 次直降至 **0 次**；Dreamer 彻底解除 UTF-8 报错与 120 上限卡死，正常触发 70 次。
   - [x] **修复 Dreamer 思考模型 `max_tokens` 截断（`v2.3`）**：[agent/dreamer.go](../../agent/dreamer.go) 补传 `Thinking: "disabled"` 并将 `MaxTokens` 从 `2048` 提升为 `4096 → 8192` 自动升档（解决 `deepseek-v4.1-flash` 70 次因思考耗尽 2048 触发 `incomplete or non-text completion`），同时在报错中打印具体 `stop` 原因；顺手清理 `server/engine.go` `[Escalation]` 日志残留的旧 `WORKPAD` 文案（`-race` 单测 PASS）。
+- **工具目录大扫除与活跃精简（`design-v2.4` · `src_planner_funnel_v12`）**：
+  - [x] **活跃 Agent 减负**：从 `worker` / `mainagent` 解绑重复的 `record_intelligence`（统一收口至 `save_material` / `list_materials` / `get_material`），从 `worker` 解绑 `search_all_worker_traces`，清除 `planner` 在 DB 里的 4 个无效假绑定（`report_finding` / `add_company_scope` / `add_task_scope` / `get_finding_traffic`），并刷新 `escalate_work` 描述移除旧 `WORKPAD` 字样。
+  - [x] **清理 `/system/tools/` 17 条退役/僵尸内置工具**：停止在启动时种子化 `supervisor_*` 与 `chain_review_*`，并从 PG `tools` 表一次性清除 17 条退役内置工具（`update_workpad` / `get_worker_workpad` / `request_goal_review` / `reject_goal_review` / `triage_assets` / `update_playbook` / `goal_met` / `chain_review_snapshot` / `chain_review_publish` / 7 个 `supervisor_*` / `record_intelligence`）。
 
 ## 3. 下一步待办
 

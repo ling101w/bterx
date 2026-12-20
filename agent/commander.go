@@ -1150,7 +1150,7 @@ const EscalateWorkToolName = "escalate_work"
 
 func (t *ToolSet) escalateWorkTool() actool.CoreTool {
 	return t.writeExpTool(EscalateWorkToolName,
-		"原地换强模型接力继续推进同一条意图（不删除意图、保留工作目录真实文件）。交接采用双层 Nonce 围栏：高可信区仅交接客观终端/工具原始返回与磁盘文件；前任弱模型的 WORKPAD.json 会单独包在显式低可信 Nonce 围栏内，仅作路径/脚本参考、严禁轻信其主观否定结论。适用于 S/A 级高价值资产闹钟到点或快模型卡壳（running/exhausted/blocked/open）时直接升档打穿。",
+		"原地换强模型接力继续推进同一条意图（不删除意图、保留工作目录真实文件）。交接通过高可信 Nonce 围栏仅移交客观终端/工具原始返回与目录真实文件，严禁轻信前任弱模型的主观否定结论。适用于 S/A 级高价值资产闹钟到点或快模型卡壳（running/exhausted/blocked/open）时直接升档打穿。",
 		obj(map[string]any{
 			"intent_id":         idp("要原地升档接力的意图 ID"),
 			"target_profile_id": idp("目标强模型的 LLM profile id（来自 graph_overview.llm_profiles）"),

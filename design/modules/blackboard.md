@@ -22,9 +22,9 @@
    - `parse_scope_targets`（只读预览批量域名/IP/CIDR 及抽取任务描述中的排除/限制语句）；
    - `batch_import_scope(exclude_hosts)`（由 Goals Agent 先理解“禁止测试某域”等语义约束后，按需一次批量入库并显式排除禁测主机）。
 4. **信号感知型工具摘要（`agent/capture.go`）**：取代朴素截断首行，优先抽取 HTTP 状态码/跳转、JSON 错误码/关键字段、报错栈、匹配计数与高价值线索生成 `summary`。
-5. **精简工具集与权限隔离（`v2.2` · `src_planner_funnel_v11`）**：
-   - 彻底解绑退役 `update_workpad` / `get_worker_workpad` 与 V2 实验性 `request_goal_review` / `reject_goal_review`（PG 绑定清空，停用 `reviewer` agent）；
-   - `prove_goal` 恢复归属 `["planner"]`；
+5. **精简工具集与权限隔离（`design-v2.4` · `src_planner_funnel_v12`）**：
+   - 彻底从 `/system/tools/` 清理并停种 17 条退役/冗余内置工具（7 个空绑定退役工具 + 2 个 `chain_review_*` + 7 个旧双头 `supervisor_*` + 与 `save_material` 重复的 `record_intelligence`）；
+   - 清除 `planner` 的 4 个 DB 无效绑定（`report_finding` / `add_company_scope` / `add_task_scope` / `get_finding_traffic`），从 `worker` 解绑 `search_all_worker_traces` 与 `record_intelligence`，`prove_goal` 归属 `["planner"]`；
    - `report_finding` 落库后运行非阻塞 `detectSameOriginFindingHint`（[agent/finding_dedup_hint.go](../../agent/finding_dedup_hint.go)），命中同源 IP/端点时返回 `possible_same_origin_hint` 软提醒；
    - 保留 `v1` 对重型工具 Schema 的瘦身与 `add_intent` 自主 `tool_budget`（30~600）。
 

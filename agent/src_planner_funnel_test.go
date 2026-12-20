@@ -28,13 +28,16 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 		t.Fatal("planner must directly own prove_goal after retiring experimental Reviewer")
 	}
 	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
-		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == WorkpadGetToolName {
+		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == WorkpadGetToolName || tool.Name() == "goal_met" {
 			t.Fatalf("pruned redundant tool %q still in PlannerTools()", tool.Name())
+		}
+		if tool.Name() == EscalateWorkToolName && strings.Contains(tool.Description(), "WORKPAD") {
+			t.Fatalf("escalate_work description still references retired WORKPAD: %s", tool.Description())
 		}
 	}
 	for _, tool := range NewToolSet(nil, "worker").WorkerTools() {
-		if tool.Name() == WorkpadUpdateToolName {
-			t.Fatalf("retired tool %q still in WorkerTools()", tool.Name())
+		if tool.Name() == WorkpadUpdateToolName || tool.Name() == "record_intelligence" || tool.Name() == "search_all_worker_traces" {
+			t.Fatalf("retired/pruned tool %q still in WorkerTools()", tool.Name())
 		}
 	}
 	if len([]rune(plannerDefaultTmpl+plannerDispatchInstruction+plannerCommanderInstruction)) > 2200 {

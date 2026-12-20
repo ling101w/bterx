@@ -651,16 +651,14 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
-		t.addFinding(), t.recordFact(), t.recordIntelligence(),
+		t.addFinding(), t.recordFact(),
 		t.listMaterialsTool(), t.getMaterialTool(), t.saveMaterialTool(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(), t.listAssetNotesTool(),
-		// 跨 work 回看：worker 也可复用其他 work 的观察，避免重复劳动。
-		// search_all_worker_traces：不必先知道 intent_id，按关键字全局捞命中步骤；
-		// get_worker_trace：锁定某条 work 后列步骤/就地搜/取完整内容。
-		t.searchAllWorkerTraces(), t.getWorkerTrace(),
-		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
+		// 同任务回看：锁定某条 work 后用 get_worker_trace / node_detail 按需查详情；
+		// search_all_worker_traces 与 record_intelligence 已从 worker 精简（由 briefs/ 与 save_material 承载）。
+		t.getWorkerTrace(),
 		t.nodeDetail(),
 		// delegate_subtask：1 层短命副手（独立上下文、便宜快模型、同安全拦截，支持并行派发最多 3 个）。
 		t.delegateSubtask(),
@@ -684,7 +682,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.setConstraints(),
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
-		t.addFinding(), t.recordFact(), t.recordIntelligence(),
+		t.addFinding(), t.recordFact(),
 		t.listMaterialsTool(), t.getMaterialTool(), t.saveMaterialTool(),
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。

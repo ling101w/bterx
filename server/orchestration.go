@@ -527,8 +527,8 @@ func (s *Server) seedOrchestrationTools() {
 		bindings := autoAgents
 		switch {
 		case strings.HasPrefix(t.Name(), "supervisor_") || strings.HasPrefix(t.Name(), "chain_review_"):
-			// Legacy periodic chain_reviewer is retired (replaced by Dreamer); keep tools unbound by default.
-			bindings = json.RawMessage(`[]`)
+			// Legacy supervisor_* & chain_review_* tools are retired (unified into Planner & Dreamer); do not seed into /system/tools/.
+			continue
 		case t.Name() == "bind_finding_traffic" || strings.Contains(t.Name(), "finding_case") || t.Name() == "search_finding_duplicates" || t.Name() == "get_finding_record" || t.Name() == "merge_finding_records" || t.Name() == "suggest_finding_merge":
 			bindings = json.RawMessage(`["reporter"]`)
 		}
@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v11"
+	const flag = "src_planner_funnel_v12"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -732,7 +732,7 @@ func (s *Server) seedSRCPlannerTools() {
 		agent.ListMaterialsToolName,
 		"prove_goal",
 	})
-	// Unbind retired or overlapping tools from planner (WORKPAD, request_goal_review, etc.).
+	// Unbind retired, overlapping, or policy-blocked DB bindings from planner.
 	for _, k := range []string{
 		agent.TriageAssetsToolName,
 		agent.WorkpadGetToolName,
@@ -741,6 +741,11 @@ func (s *Server) seedSRCPlannerTools() {
 		"list_companies",
 		"diff_identity",
 		"update_playbook",
+		"goal_met",
+		"report_finding",
+		"add_company_scope",
+		"add_task_scope",
+		"get_finding_traffic",
 	} {
 		_ = s.m.pg.RemoveAgentFromTool("planner", k)
 	}
@@ -750,14 +755,21 @@ func (s *Server) seedSRCPlannerTools() {
 		agent.SaveMaterialToolName,
 		"diff_identity",
 	})
-	_ = s.m.pg.RemoveAgentFromTool("worker", "get_finding_traffic")
-	_ = s.m.pg.RemoveAgentFromTool("worker", agent.WorkpadUpdateToolName)
+	for _, k := range []string{
+		"get_finding_traffic",
+		agent.WorkpadUpdateToolName,
+		"record_intelligence",
+		"search_all_worker_traces",
+	} {
+		_ = s.m.pg.RemoveAgentFromTool("worker", k)
+	}
 	_ = s.m.pg.AddAgentToToolBinding("mainagent", []string{
 		agent.ListMaterialsToolName,
 		agent.GetMaterialToolName,
 		agent.SaveMaterialToolName,
 	})
 	_ = s.m.pg.RemoveAgentFromTool("mainagent", agent.WorkpadGetToolName)
+	_ = s.m.pg.RemoveAgentFromTool("mainagent", "record_intelligence")
 	// Lightweight Goals helper tools so Goals agent decides batch scope import instead of hard-coded Go preemption.
 	_ = s.m.pg.AddAgentToToolBinding("goals", []string{
 		agent.ParseScopeTargetsToolName,
@@ -804,6 +816,22 @@ func (s *Server) seedSRCPlannerTools() {
 		schema, _ := json.Marshal(seed.Schema)
 		_, _ = s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`,
 			seed.Key, seed.Desc, schema)
+	}
+	// Remove retired/redundant built-in tool rows from /system/tools/ (no longer seeded on startup).
+	retiredSystemTools := []string{
+		"update_workpad", "get_worker_workpad",
+		"request_goal_review", "reject_goal_review",
+		"triage_assets", "update_playbook", "goal_met",
+		"chain_review_snapshot", "chain_review_publish",
+		"supervisor_board", "supervisor_dispatch_intent", "supervisor_inspect",
+		"supervisor_kill_intent", "supervisor_record_asset_note",
+		"supervisor_retract_fact", "supervisor_steer_worker",
+		"record_intelligence",
+	}
+	if res, err := s.m.pg.Exec(`DELETE FROM tools WHERE system AND key = ANY($1::text[])`, retiredSystemTools); err != nil {
+		log.Printf("[tools] 清理退役内置工具失败: %v", err)
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("[tools] 已清理 %d 条退役/冗余内置工具记录", n)
 	}
 }
 

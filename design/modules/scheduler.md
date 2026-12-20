@@ -49,7 +49,7 @@
 | 启动孤儿智能对账 | `server/server.go` | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | Pi 本地 LLM 并发闸门与重试 | `server/pi_llm_proxy.go` | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
-| Agent/Tool 种子与 V2.2 迁移 | `server/orchestration.go` | `src_planner_funnel_v11`, `planner_prompt_src_commander_v11`, `worker_prompt_compact_v8`（停用 `reviewer`） |
+| Agent/Tool 种子与迁移 | `server/orchestration.go` | `src_planner_funnel_v12`（清理 17 条退役/冗余内置工具 + 活跃解绑）, `planner_prompt_src_commander_v11`, `worker_prompt_compact_v8` |
 | 通用重试与看门狗 | `server/llmretry.go`, `server/watchdog.go` | `Watchdog` |
 
 ## 6. 关联约束与决策

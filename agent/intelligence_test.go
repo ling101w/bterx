@@ -50,25 +50,23 @@ func TestIntelligenceGateRemovesTokenOverheadAndRejectsLiveWrites(t *testing.T) 
 	if def.IntelligenceGuidance == "" {
 		t.Fatal("missing guidance")
 	}
-	input := json.RawMessage(`{"kind":"lead","title":"config path","content":"/tmp/qa","evidence":"fixture","confidence":"observed"}`)
-	found := false
+	// record_intelligence has been retired from WorkerTools in favor of save_material + record_fact.intelligence.
 	for _, tool := range tools {
-		if tool.Name() != "record_intelligence" {
-			continue
-		}
-		found = true
-		result, err := tool.Call(ctx, input, nil)
-		if err != nil || result.IsError || calls != 1 || ts.Writes().Total() != 1 {
-			t.Fatal("record failed", err, result.Flatten())
-		}
-		enabled = false
-		result, err = tool.Call(ctx, input, nil)
-		if err != nil || !result.IsError || calls != 1 {
-			t.Fatal("live disable did not block write")
+		if tool.Name() == "record_intelligence" {
+			t.Fatal("retired record_intelligence must not be exposed in WorkerTools")
 		}
 	}
-	if !found {
-		t.Fatal("missing enabled tool")
+	// Directly verify legacy recordIntelligence() handler still honors live enable/disable gate.
+	input := json.RawMessage(`{"kind":"lead","title":"config path","content":"/tmp/qa","evidence":"fixture","confidence":"observed"}`)
+	legacyTool := ts.recordIntelligence()
+	result, err := legacyTool.Call(ctx, input, nil)
+	if err != nil || result.IsError || calls != 1 || ts.Writes().Total() != 1 {
+		t.Fatal("record failed", err, result.Flatten())
+	}
+	enabled = false
+	result, err = legacyTool.Call(ctx, input, nil)
+	if err != nil || !result.IsError || calls != 1 {
+		t.Fatal("live disable did not block write")
 	}
 	enabled = true
 	tools, def, cleanup = AugmentTools(context.Background(), "worker", ts.WorkerTools())
