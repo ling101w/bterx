@@ -30,7 +30,8 @@ func TestDeadlineExtensionBounds(t *testing.T) {
 		{30, MinDeadlineExtensionSeconds},
 		{60, 60},
 		{300, 300},
-		{900, 900},
+		{600, 600},
+		{900, MaxDeadlineExtensionStepSeconds},
 		{1800, MaxDeadlineExtensionStepSeconds},
 	}
 	for _, tc := range stepCases {
@@ -43,10 +44,10 @@ func TestDeadlineExtensionBounds(t *testing.T) {
 		{0, 0},
 		{-60, 0},
 		{600, MinMaxTotalExtensionSeconds},
-		{1200, MinMaxTotalExtensionSeconds},
-		{1800, 1800},
-		{2700, 2700},
-		{3600, 3600},
+		{1200, 400},
+		{1800, 600},
+		{2700, MaxMaxTotalExtensionSeconds},
+		{3600, MaxMaxTotalExtensionSeconds},
 		{7200, MaxMaxTotalExtensionSeconds},
 	}
 	for _, tc := range capCases {

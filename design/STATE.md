@@ -1,8 +1,8 @@
-# BTERX 项目当前状态与待办清单（STATE · v2.5）
+# BTERX 项目当前状态与待办清单（STATE · v2.6）
 
-- **当前版本标签**：`design-v2.5`（PACEbench 复盘防死磕改造：种子意图短天花板、无 Finding 续租收紧、复查闹钟支持补派正交单、Dreamer 单条宽容过滤）
-- **最后更新**：2026-12-20
-- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `design-v2.5`（PG 迁移标志 `src_planner_funnel_v13` 生效）。
+- **当前版本标签**：`design-v2.6`（收紧任务动态续时硬顶：单次 ≤10m、单任务最多 2 次、累计封顶 `clamp(timeout/3, 5m, 15m)`，避免单任务无限顺延挤爆多任务排期）
+- **最后更新**：2026-12-21
+- **运行状态**：本机 `http://127.0.0.1:8787` 与蓝旭 `https://artex.nenuctf.pw` 均已带 `-tags embedui` 运行 `design-v2.6`（PG 迁移标志 `src_planner_funnel_v14` 生效）。
 
 ## 1. 当前阶段
 
@@ -30,7 +30,9 @@
   - [x] **种子意图短天花板（`seed_first_intent`）**：[server/server.go](../../server/server.go) 下发种子意图时显式写入 `seed=true`、`tool_budget=100`、`run_seconds=900`（15m 硬墙钟上限），且 `shouldRenewWorkerLease` 禁止种子意图自动续租（`0` 次）；简单题仍 1~3 分钟秒杀，复杂题 15m 内必交回 Planner 拆多 Worker 正交路线。
   - [x] **收紧普通意图自动续租与动态续时口径**：[server/watchdog.go](../../server/watchdog.go) 将无 Finding 产出的普通意图自动续租上限从 `3` 次降为 **`1` 次**（已产出实锤 Finding 保留最多 **`2` 次**）；同步收紧 `extend_task_deadline` 工具说明并刷新 PG（禁仅凭常规信息泄露/低价值枚举连续续时）。
   - [x] **15m 复查闹钟补派正交线**：[agent/planner.go](../../agent/planner.go) 在 `progress_checkin` 触发文案中明确告知 Planner：若仍有空闲 Worker 槽（`worker_slots.idle > 0`），可直接 `add_intent` 补派第二条机理正交意图并行推进。
-  - [x] **Dreamer 单条宽容过滤**：[agent/dreamer.go](../../agent/dreamer.go) 改为逐条校验每条提案（超出 6 条截断、单条 kind/引用不合格仅跳过该条并记录 `DroppedCount`，保留所有合法原文引用提案，避免 1 条瑕疵整包作废 6 条）。
+  - [x] **Dreamer 单条宽容过滤**：[agent/dreamer.go](../../agent/dreamer.go) 改为逐条校验每条提案（超出 6 条截断、单条 kind/引用不合格仅跳过该条并记录 `DroppedCount`，保留所有合法原文引用提案，避免 1 条瑕疵整包作废 6 条）。过夜实测 `#71596` 得分由 `86.63` 升至 **`93.80`（47/50 Flag）**，Dreamer 成功产出 `34` 次（其中 `13` 次由单条过滤救回，成功率 `94.4%`），0 崩溃、0 冷图超时、0 限流错误。
+- **动态续时硬顶防排期膨胀（`design-v2.6` · `src_planner_funnel_v14`）**：
+  - [x] **收紧 `extend_task_deadline` 物理硬上限**：针对 `#71596` 过夜出现 41 次动态续时（单题连延 5~7 次将 45m 拉成 90m，挤占后续排期），[db/tasks.go](../../db/tasks.go) 将 `MaxDeadlineExtensionStepSeconds` 降至 `600s`（10m）、`MaxDeadlineExtensionCap` 改为 `clamp(timeout/3, 300s, 900s)`（累计封顶 15m）；[server/engine_timeout.go](../../server/engine_timeout.go) 增加单任务调用次数硬顶 `maxDeadlineExtensionsPerTask = 2`，并刷新 PG 工具描述。
 
 ## 3. 下一步待办
 

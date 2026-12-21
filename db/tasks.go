@@ -743,13 +743,13 @@ UPDATE tasks
 }
 
 const (
-	MinDeadlineExtensionSeconds     = 60   // 单次最少续时 1 分钟
-	MaxDeadlineExtensionStepSeconds = 900  // 单次最多续时 15 分钟
-	MinMaxTotalExtensionSeconds     = 1800 // 累计总续时上限下界 30 分钟
-	MaxMaxTotalExtensionSeconds     = 3600 // 累计总续时上限上界 60 分钟
+	MinDeadlineExtensionSeconds     = 60  // 单次最少续时 1 分钟
+	MaxDeadlineExtensionStepSeconds = 600 // 单次最多续时 10 分钟
+	MinMaxTotalExtensionSeconds     = 300 // 累计总续时上限下界 5 分钟
+	MaxMaxTotalExtensionSeconds     = 900 // 累计总续时上限上界 15 分钟
 )
 
-// ClampDeadlineExtensionStep clamps one planner deadline extension request to [60s, 900s].
+// ClampDeadlineExtensionStep clamps one planner deadline extension request to [60s, 600s].
 func ClampDeadlineExtensionStep(addSeconds int) int {
 	if addSeconds < MinDeadlineExtensionSeconds {
 		return MinDeadlineExtensionSeconds
@@ -761,18 +761,21 @@ func ClampDeadlineExtensionStep(addSeconds int) int {
 }
 
 // MaxDeadlineExtensionCap computes the cumulative extension allowance for a task
-// configured with timeoutSeconds: clamp(timeoutSeconds, 1800, 3600).
+// configured with timeoutSeconds: clamp(timeoutSeconds/3, 300, 900).
+// Keeps deadline extensions bounded to at most 15 minutes so one task cannot
+// stretch a 45m budget into 90m and starve downstream schedules.
 func MaxDeadlineExtensionCap(timeoutSeconds int) int {
 	if timeoutSeconds <= 0 {
 		return 0
 	}
-	if timeoutSeconds < MinMaxTotalExtensionSeconds {
+	capSec := timeoutSeconds / 3
+	if capSec < MinMaxTotalExtensionSeconds {
 		return MinMaxTotalExtensionSeconds
 	}
-	if timeoutSeconds > MaxMaxTotalExtensionSeconds {
+	if capSec > MaxMaxTotalExtensionSeconds {
 		return MaxMaxTotalExtensionSeconds
 	}
-	return timeoutSeconds
+	return capSec
 }
 
 // ExtendDeadline atomically extends an active timeout task's deadline_at by up

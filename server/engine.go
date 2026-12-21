@@ -252,6 +252,7 @@ type Engine struct {
 	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
 	sameFamilyRotate     func(pinnedID int64) (int64, string)
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
+	deadlineExtensions   sync.Map // taskID -> int, per-task deadline extension call count (max 2)
 	dreamerProvider      func() (llm.Provider, string)
 }
 

@@ -136,23 +136,28 @@ func TestEngineExtendTaskDeadlineGuardsAndClamp(t *testing.T) {
 	if v, ok := e.deadline.Load("88"); !ok || v.(int64) != baseDL+int64(db.MinDeadlineExtensionSeconds) {
 		t.Fatalf("expected in-memory deadline updated to %d, got %v", baseDL+int64(db.MinDeadlineExtensionSeconds), v)
 	}
-	// Clamps >900 -> 900.
+	// Clamps >600 -> 600 (2nd allowed extension call).
 	res, err = e.ExtendTaskDeadline("88", 3600, "final exploit chain")
 	if err != nil {
-		t.Fatalf("expected large step to clamp to 900s and succeed, got %v", err)
+		t.Fatalf("expected large step to clamp to 600s and succeed, got %v", err)
 	}
 	if seenStep != db.MaxDeadlineExtensionStepSeconds || res.AddedSeconds != db.MaxDeadlineExtensionStepSeconds {
 		t.Fatalf("expected clamped step %d, got seen=%d res=%+v", db.MaxDeadlineExtensionStepSeconds, seenStep, res)
 	}
-	// Paused task rejected.
-	e.Pause("88", agent.AbortWorkPausedByUser)
-	if _, err := e.ExtendTaskDeadline("88", 300, "paused"); err == nil {
+	// 3rd extension call rejected by maxDeadlineExtensionsPerTask=2.
+	if _, err := e.ExtendTaskDeadline("88", 300, "third extension should be blocked"); err == nil {
+		t.Fatal("expected 3rd deadline extension call to be rejected")
+	}
+	// Paused task rejected (test on fresh task 89).
+	e.deadline.Store("89", baseDL)
+	e.Pause("89", agent.AbortWorkPausedByUser)
+	if _, err := e.ExtendTaskDeadline("89", 300, "paused"); err == nil {
 		t.Fatal("expected paused task to reject deadline extension")
 	}
-	e.paused.Delete("88")
+	e.paused.Delete("89")
 	// Settling task rejected.
-	e.markSettling("88")
-	if _, err := e.ExtendTaskDeadline("88", 300, "settling"); err == nil {
+	e.markSettling("89")
+	if _, err := e.ExtendTaskDeadline("89", 300, "settling"); err == nil {
 		t.Fatal("expected settling task to reject deadline extension")
 	}
 }

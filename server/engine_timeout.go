@@ -134,11 +134,13 @@ func (e *Engine) stampFirstRun(t *Task) {
 	}
 }
 
+const maxDeadlineExtensionsPerTask = 2
+
 // ExtendTaskDeadline extends an active timeout task's absolute deadline by a
-// bounded increment (clamped to [60s, 900s] per call; cumulative total bounded
-// by db.MaxDeadlineExtensionCap). Rejects paused, deleting, settling, terminal,
-// or unlimited tasks so a runaway planner cannot extend indefinitely or race
-// with terminal settlement.
+// bounded increment (clamped to [60s, 600s] per call; at most 2 calls per task;
+// cumulative total bounded by db.MaxDeadlineExtensionCap <= 15m). Rejects paused,
+// deleting, settling, terminal, or unlimited tasks so a runaway planner cannot
+// extend indefinitely or race with terminal settlement.
 func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string) (agent.DeadlineExtensionResult, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -152,6 +154,13 @@ func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string
 	}
 	if e.isSettling(taskID) {
 		return agent.DeadlineExtensionResult{}, fmt.Errorf("任务已进入超时收尾阶段，无法再续时")
+	}
+	usedCalls := 0
+	if v, ok := e.deadlineExtensions.Load(taskID); ok {
+		usedCalls, _ = v.(int)
+	}
+	if usedCalls >= maxDeadlineExtensionsPerTask {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("本任务已达续时次数上限（最多 %d 次），请抓紧收尾或交由下轮重开", maxDeadlineExtensionsPerTask)
 	}
 	step := db.ClampDeadlineExtensionStep(addSeconds)
 
@@ -184,6 +193,7 @@ func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string
 	if err != nil {
 		return agent.DeadlineExtensionResult{}, err
 	}
+	e.deadlineExtensions.Store(taskID, usedCalls+1)
 	if newDL > 0 {
 		e.deadline.Store(taskID, newDL)
 	}

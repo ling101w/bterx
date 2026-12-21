@@ -20,7 +20,7 @@
 3. **零成本探针、无策略复查闹钟与分级续租上限（`server/supervisor_probe.go` + `server/watchdog.go` · `v2.5`）**：
    - 实时跟踪 `toolCalls` / `toolBudget`（同步自 Planner 自定预算或兜底档 `80/180/300/400`）/ `lastTool` / `lastProgressNote`（自动忽略 `[Escalation]`/`[Watchdog]` 等系统前缀）/ `sinceLastProgress` / `consecutiveErrors` / `repeatedToolCalls`；
    - 仅在确定性异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）或无进展闹钟到点（未锁强模型 15m / 已锁强模型 25m / 或自定义 `check_in_minutes`）时唤醒 Planner，并在闹钟提示中允许 Planner 在存在空闲 Worker 槽时直接补派第二条机理正交意图；
-   - **分级自动续租（`shouldRenewWorkerLease`）**：种子意图 `0` 次、无 Finding 普通意图最多 `1` 次、已产出 Finding 意图最多 `2` 次，杜绝单意图靠写否定 fact 背着 Planner 连延 40~60 分钟。
+   - **分级自动续租与有限动态续时（`shouldRenewWorkerLease` + `ExtendTaskDeadline` · `v2.6`）**：种子意图 `0` 次、无 Finding 普通意图最多 `1` 次、已产出 Finding 意图最多 `2` 次；`extend_task_deadline` 单次 `60~600s`、单任务最多 `2` 次、累计上限 `clamp(timeout/3, 5m, 15m)`，杜绝单任务把 45m 拖成 90m 挤占排期。
 4. **控制动作（`SteerWorkByPlanner` / `EscalateWork` / `KillWork`）**：
    - `steer_work` 带 2m 冷却与单意图 3 次硬上限；
    - `escalate_work` 原地终止弱模型、保留意图 ID 与工作目录文件，切换目标 `pinned_profile_id` 强模型并标记 `_handoff.terminal_only=true` 重新入队（`v2` 不再注入弱模型 `WORKPAD`）；
@@ -50,8 +50,8 @@
 | 启动孤儿智能对账 | `server/server.go` | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | Pi 本地 LLM 并发闸门与重试 | `server/pi_llm_proxy.go` | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
-| Agent/Tool 种子与迁移 | `server/orchestration.go` | `src_planner_funnel_v13`（清理 17 条退役/冗余内置工具 + 活跃解绑 + 刷新 `extend_task_deadline` 口径）, `planner_prompt_src_commander_v11`, `worker_prompt_compact_v8` |
-| 通用重试与看门狗（`v2.5`） | `server/llmretry.go`, `server/watchdog.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent` |
+| Agent/Tool 种子与迁移 | `server/orchestration.go` | `src_planner_funnel_v14`（清理 17 条退役/冗余内置工具 + 活跃解绑 + 刷新 `extend_task_deadline` 硬顶口径）, `planner_prompt_src_commander_v11`, `worker_prompt_compact_v8` |
+| 通用重试、看门狗与续时硬顶（`v2.6`） | `server/llmretry.go`, `server/watchdog.go`, `server/engine_timeout.go`, `db/tasks.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent`, `MaxDeadlineExtensionCap`, `maxDeadlineExtensionsPerTask`(2) |
 
 ## 6. 关联约束与决策
 

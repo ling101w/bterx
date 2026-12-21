@@ -2682,9 +2682,9 @@ func (t *ToolSet) SetExtendDeadline(fn func(addSeconds int, reason string) (Dead
 
 func (t *ToolSet) extendTaskDeadlineTool() actool.CoreTool {
 	return t.writeExpTool(ExtendTaskDeadlineToolName,
-		"为当前限时任务申请有限动态续时（单次 60~900 秒，受累计总上限约束）。仅在已拿到实质利用原语、部分漏洞/Flag 或明确可验证的临门一脚、正在提取关键成果但剩余时间不足时调用；严禁仅凭常规信息泄露、低价值枚举或反复试错连续续时。",
+		"为当前限时任务申请有限动态续时（单次 60~600 秒，单任务最多 2 次、累计上限不超过原超时 1/3 且封顶 15 分钟）。仅在已拿到实质利用原语、部分发现或明确临门一脚但剩余时间不足时调用；严禁无突破时连续续时。",
 		obj(map[string]any{
-			"add_seconds": intp("本次申请延长的秒数（60~900 秒，默认 300 秒；超出范围会自动夹逼）"),
+			"add_seconds": intp("本次申请延长的秒数（60~600 秒，默认 300 秒；超出范围会自动夹逼）"),
 			"reason":      str("必填：简明说明当前已验证的关键进展及为何需要这段续时（例如：已定位目标表并正在逐行提取凭证）"),
 		}, "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {

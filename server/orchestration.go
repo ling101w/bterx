@@ -722,7 +722,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v13"
+	const flag = "src_planner_funnel_v14"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
