@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -323,9 +324,9 @@ func tailRunes(s string, maxRunes int) string {
 }
 
 // RecordIntentAssetBriefs synthesizes a deterministic round handoff from the
-// intent's yielded findings/facts and WORKPAD.json and appends it to each
-// anchored asset's <taskDir>/briefs/asset_<id>.md file.
-func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db.Node, assetIDs []int64, round int, runDir string, reason harness.TerminalReason, runErr error) {
+// intent's yielded findings/facts, optional final text fallback, and run artifacts,
+// and appends it to each anchored asset's <taskDir>/briefs/asset_<id>.md file.
+func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db.Node, assetIDs []int64, round int, runDir string, reason harness.TerminalReason, runErr error, finalSummary ...string) {
 	if strings.TrimSpace(taskDir) == "" || intent == nil || intent.ID <= 0 {
 		return
 	}
@@ -374,9 +375,13 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 	wp, _ := LoadWorkpad(runDir)
 	hasWP := WorkpadIsSubstantive(wp)
 	diskFiles := listRunDirArtifacts(runDir, 6)
+	summaryText := ""
+	if len(finalSummary) > 0 {
+		summaryText = compactBriefSummary(finalSummary[0], 420)
+	}
 	// Avoid polluting asset briefs if an intent errored/cancelled immediately
-	// before producing any graph writes, disk artifacts, or legacy workpad state.
-	if len(findings) == 0 && len(facts) == 0 && !hasWP && len(diskFiles) == 0 && runErr != nil {
+	// before producing any graph writes, disk artifacts, summary text, or legacy workpad state.
+	if len(findings) == 0 && len(facts) == 0 && !hasWP && len(diskFiles) == 0 && summaryText == "" && runErr != nil {
 		return
 	}
 
@@ -469,12 +474,20 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 			fmt.Fprintf(&body, "- `%s`\n", f)
 		}
 	}
+	if len(findings) == 0 && len(facts) == 0 && summaryText != "" {
+		body.WriteString("### 本轮退场摘要（未落库兜底）\n")
+		fmt.Fprintf(&body, "- %s\n", summaryText)
+	}
 	if body.Len() == 0 {
 		rLabel := string(reason)
 		if rLabel == "" {
 			rLabel = "finished"
 		}
-		fmt.Fprintf(&body, "- 本轮未写回新事实/发现（退出原因: %s）；下轮请避开同类入口直接换面。\n", rLabel)
+		if reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns || reason == harness.ReasonAbortedStreaming {
+			fmt.Fprintf(&body, "- 本轮未写回新事实/发现（退出原因: %s）；可能因超时或中断未能落库，请先核对终端轨迹与目录产物再决定继续深入或换面。\n", rLabel)
+		} else {
+			fmt.Fprintf(&body, "- 本轮结束但未写回新事实/发现（退出原因: %s）；请先核对终端轨迹确认覆盖边界后再决定下步方向。\n", rLabel)
+		}
 	}
 
 	heading := firstLine(strings.TrimSpace(intentSummaryText(intent)), 90)
@@ -485,8 +498,30 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 		heading += " [" + string(reason) + "]"
 	}
 	for _, aid := range ids {
-		_ = AppendAssetBrief(taskDir, aid, intent.ID, round, heading, body.String())
+		if err := AppendAssetBrief(taskDir, aid, intent.ID, round, heading, body.String()); err != nil {
+			log.Printf("[asset-brief] append asset=%d intent=%d: %v", aid, intent.ID, err)
+		}
 	}
+}
+
+func compactBriefSummary(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			parts = append(parts, ln)
+		}
+	}
+	joined := strings.Join(parts, " | ")
+	if runes := []rune(joined); len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return joined
 }
 
 func listRunDirArtifacts(runDir string, limit int) []string {

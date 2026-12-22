@@ -23,7 +23,7 @@
 | 启用条件 | 默认开启（`piWorkerEnabled() == true` 且配置了 `cfgResolver`） | `ARTEX_WORKER_RUNTIME=norma\|builtin\|off` |
 | 原生工具 | `bash` / `read` / `write` / `edit` / `grep` / `find` / `ls` | `norma` SDK 内置工具集 |
 | 护栏桥接 | `bterx-bridge.mjs` 拦截 `tool_call` / `tool_result`，经本地随机 Token HTTP 桥接调宿主机 `/hook/pre-tool` 与 `/hook/post-tool` | 直接挂接 `harness.HookRunner` |
-| 预算主控 | **工具调用次数主控**：使用 Planner 指定的 `tool_budget`（`30~600`）或兜底档（`quick 80+10` / `standard 180+15` / `deep 300+15` / `endgame 400+20`）；到达主预算时发实时 `steer` 收尾提醒，耗尽宽限触发 `abort`（`ReasonMaxTurns`）；墙钟作为安全兜底 | `opts.MaxTurns = toolBudgetCalls` + `Settlement` 收尾轮 + 墙钟安全兜底 |
+| 预算主控与收尾门禁 | **工具调用次数主控 + 硬收尾门禁**：使用 Planner 指定的 `tool_budget`（`30~600`）或兜底档（`quick 80+10` / `standard 180+15` / `deep 300+15` / `endgame 400+20`）；到达主预算或墙钟提前 60s（`>=3m` 预算）触发收尾态，**`/hook/pre-tool` 与 `/call` 同步硬拦截新命令/探测**（仅放行黑板写回、只读核对与 `flags.txt`），并给 90s 宽限；正常 `agent_end` 若已调 `>=3` 次工具但图写回为 0，自动追加 1 轮强制落库回合；退场零写回时资产简报保留末轮文本兜底且不误导换面 | `opts.MaxTurns = toolBudgetCalls` + `Settlement` 收尾轮（隐藏 `Bash`）+ 墙钟安全兜底 + 末轮摘要兜底 |
 | 大输出溢出 | `>24KB` 自动落盘 `.tool-results/`（上下文仅留头 600 + 尾 400 字符预览） | SDK `ToolOutputDir` 落 `cmd-output/` |
 | 上下文压缩 | `session_before_compact` 调本地 `/checkpoint` 走确定性 `buildPiCheckpoint` | `compactionConfig` 摘要压缩 |
 | 实时时间感知 | `tool_result` 在 `PostToolUse` 审计后追加 `⏱ 现在(UTC+8) HH:MM` | System Prompt 注入启动时间 |

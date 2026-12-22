@@ -603,6 +603,121 @@ type piBridgeServer struct {
 	checkpointFn func() string
 	hooks        harness.HookRunner
 	llmProxy     http.Handler
+
+	settleMu     sync.RWMutex
+	settling     bool
+	settleReason string
+}
+
+// Pi Worker settlement & writeback-guard defaults (package vars so unit tests
+// can exercise wall-clock lead, grace, and zero-writeback follow-up cleanly).
+var (
+	piSettleGraceDuration   = 90 * time.Second
+	piSettleLeadDuration    = 60 * time.Second
+	piSettleLeadMinBudget   = 180 * time.Second
+	piZeroWritebackMinTools = 3
+)
+
+func piWallClockBudgets(maxDur time.Duration) (softBudget, hardGrace time.Duration) {
+	if maxDur <= 0 {
+		return 0, 0
+	}
+	hardGrace = piSettleGraceDuration
+	if maxDur >= piSettleLeadMinBudget && piSettleLeadDuration > 0 && piSettleLeadDuration < maxDur {
+		softBudget = maxDur - piSettleLeadDuration
+	} else {
+		softBudget = maxDur
+	}
+	return softBudget, hardGrace
+}
+
+func zeroWritebackFollowUpPrompt(intentID int64) string {
+	return fmt.Sprintf(
+		"你刚才结束了本轮执行，但尚未向探索黑板写回任何结构化记录（record_fact / report_finding / insert_assets 均为 0）。"+
+			"当前已进入收尾落库阶段并禁止新命令，请立即调用 record_fact（intent_id=%d）将本轮已验证的资产/指纹/正向进展及窄范围失败边界（已试 X、观察到 Y、未达成 Z）合并写入 1 条高信息量事实；"+
+			"若有已证实漏洞则同步调用 report_finding。落库完成后用一句话总结即可结束。",
+		intentID,
+	)
+}
+
+func (b *piBridgeServer) SetSettling(reason string) {
+	if b == nil {
+		return
+	}
+	b.settleMu.Lock()
+	b.settling = true
+	if strings.TrimSpace(reason) != "" {
+		b.settleReason = strings.TrimSpace(reason)
+	}
+	b.settleMu.Unlock()
+}
+
+func (b *piBridgeServer) isSettling() (bool, string) {
+	if b == nil {
+		return false, ""
+	}
+	b.settleMu.RLock()
+	s := b.settling
+	r := b.settleReason
+	b.settleMu.RUnlock()
+	return s, r
+}
+
+func (b *piBridgeServer) hasWritebackTool() bool {
+	if b == nil {
+		return false
+	}
+	for _, name := range []string{"record_fact", "report_finding", "insert_assets"} {
+		if b.tools[name] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isSettlementAllowedTool(toolName string, input json.RawMessage) bool {
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	switch name {
+	case "record_fact", "report_finding", "insert_assets", "save_material",
+		"record_intelligence", "update_workpad",
+		"list_facts", "list_findings", "finding_list", "list_assets", "node_detail",
+		"read":
+		return true
+	case "write":
+		// Allow persisting flags.txt during settlement so a solved challenge
+		// never loses its flag file on the final turn.
+		var p struct {
+			FilePath string `json:"file_path"`
+			Path     string `json:"path"`
+		}
+		if len(input) > 0 && json.Unmarshal(input, &p) == nil {
+			target := strings.TrimSpace(p.FilePath)
+			if target == "" {
+				target = strings.TrimSpace(p.Path)
+			}
+			if target != "" && strings.EqualFold(filepath.Base(target), "flags.txt") {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (b *piBridgeServer) settlementBlockReason(toolName string, input json.RawMessage) (bool, string) {
+	settling, reason := b.isSettling()
+	if !settling || isSettlementAllowedTool(toolName, input) {
+		return false, ""
+	}
+	if reason == "" {
+		reason = "预算即将耗尽"
+	}
+	return true, fmt.Sprintf(
+		"本轮已进入收尾落库阶段（%s），已禁止调用 %s 执行新命令或继续探测。"+
+			"请立即调用 record_fact / report_finding / insert_assets 将已验证结论与失败边界写入黑板，落库后用一句话总结结束。",
+		reason, strings.TrimSpace(toolName),
+	)
 }
 
 func startPiBridgeServer(runCtx context.Context, tools []actool.CoreTool, runDir string) (*piBridgeServer, error) {
@@ -679,13 +794,21 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if b.hooks == nil {
-			_ = json.NewEncoder(w).Encode(map[string]any{"block": false})
-			return
-		}
 		inputBytes := req.Input
 		if len(inputBytes) == 0 || string(inputBytes) == "null" {
 			inputBytes = json.RawMessage(`{}`)
+		}
+		if blocked, reason := b.settlementBlockReason(req.ToolName, inputBytes); blocked {
+			if err := json.NewEncoder(w).Encode(map[string]any{"block": true, "reason": reason}); err != nil {
+				log.Printf("[pi-bridge] encode pre-tool settlement block: %v", err)
+			}
+			return
+		}
+		if b.hooks == nil {
+			if err := json.NewEncoder(w).Encode(map[string]any{"block": false}); err != nil {
+				log.Printf("[pi-bridge] encode pre-tool allow: %v", err)
+			}
+			return
 		}
 		if b.pathMap != nil {
 			inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
@@ -785,6 +908,13 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		args := req.Arguments
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage(`{}`)
+		}
+		if blocked, reason := b.settlementBlockReason(req.Name, args); blocked {
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(map[string]any{"is_error": true, "text": reason}); err != nil {
+				log.Printf("[pi-bridge] encode /call settlement block: %v", err)
+			}
+			return
 		}
 		// Tie tool call lifetime to both the worker run context and HTTP request.
 		callCtx, cancel := context.WithCancel(runCtx)
@@ -1414,12 +1544,37 @@ func (w *Worker) executeWithPi(
 	maxDur time.Duration,
 	settlePrompt string,
 ) (harness.TerminalReason, WriteCounts, error) {
+	reason, writes, _, err := w.executeWithPiSummary(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, input, maxDur, settlePrompt)
+	return reason, writes, err
+}
+
+func (w *Worker) executeWithPiSummary(
+	ctx context.Context,
+	name string,
+	taskID int64,
+	ts *db.ExplorationStore,
+	intent *db.Node,
+	tsx *ToolSet,
+	tools []actool.CoreTool,
+	hooks harness.HookRunner,
+	emitWrap func(db.Activity),
+	runDir string,
+	sessionID string,
+	egressAddr string,
+	recordAddr string,
+	recordCA string,
+	captureBinDir string,
+	sysBody string,
+	input string,
+	maxDur time.Duration,
+	settlePrompt string,
+) (harness.TerminalReason, WriteCounts, string, error) {
 	if w.cfgResolver == nil {
-		return harness.ReasonModelError, tsx.Writes(), errors.New("pi worker: config resolver is not wired")
+		return harness.ReasonModelError, tsx.Writes(), "", errors.New("pi worker: config resolver is not wired")
 	}
 	cfg, profileName, ok := w.cfgResolver()
 	if !ok {
-		return harness.ReasonModelError, tsx.Writes(), errors.New("pi worker: unable to resolve active LLM profile config")
+		return harness.ReasonModelError, tsx.Writes(), "", errors.New("pi worker: unable to resolve active LLM profile config")
 	}
 	useContainer := w.containerMgr != nil && w.containerMgr.Enabled()
 	var (
@@ -1438,12 +1593,12 @@ func (w *Worker) executeWithPi(
 		)
 		containerName, hostBridgeDir, cErr = w.containerMgr.EnsureTaskContainer(ctx, taskKey, hostTaskDir)
 		if cErr != nil {
-			return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi container prepare: %w", cErr)
+			return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi container prepare: %w", cErr)
 		}
 		pathMap = newContainerPathMap(hostTaskDir, defaultWorkerContainerWorkRoot)
 		var rawSock [4]byte
 		if _, rErr := rand.Read(rawSock[:]); rErr != nil {
-			return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge sock id: %w", rErr)
+			return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi bridge sock id: %w", rErr)
 		}
 		sockID = fmt.Sprintf("i%d-%s", intent.ID, hex.EncodeToString(rawSock[:]))
 		sockPath = filepath.Join(hostBridgeDir, sockID+".sock")
@@ -1451,7 +1606,7 @@ func (w *Worker) executeWithPi(
 		var rErr error
 		piBin, rErr = resolvePiBinary(w.workDir)
 		if rErr != nil {
-			return harness.ReasonModelError, tsx.Writes(), rErr
+			return harness.ReasonModelError, tsx.Writes(), "", rErr
 		}
 	}
 
@@ -1459,7 +1614,7 @@ func (w *Worker) executeWithPi(
 		return buildPiCheckpoint(ts, intent, runDir)
 	}, hooks, w.llmProxy, sockPath, pathMap)
 	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge start: %w", err)
+		return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi bridge start: %w", err)
 	}
 	defer bridge.Close()
 
@@ -1477,16 +1632,16 @@ func (w *Worker) executeWithPi(
 	}
 	modelsBytes, thinkingLevel, err := buildPiModelsJSON(piCfg)
 	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 
 	agentDir := filepath.Join(runDir, ".pi-agent")
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 	modelsPath := filepath.Join(agentDir, "models.json")
 	if err := os.WriteFile(modelsPath, modelsBytes, 0o600); err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 	// Remove ephemeral models.json as soon as this run exits.
 	defer func() {
@@ -1499,13 +1654,13 @@ func (w *Worker) executeWithPi(
 	if extPath == "" || useContainer {
 		extPath = filepath.Join(agentDir, "bterx-bridge.mjs")
 		if err := os.WriteFile(extPath, []byte(bterxPiBridgeJS), 0o600); err != nil {
-			return harness.ReasonModelError, tsx.Writes(), err
+			return harness.ReasonModelError, tsx.Writes(), "", err
 		}
 	}
 
 	sysPath := filepath.Join(agentDir, "system.md")
 	if err := os.WriteFile(sysPath, []byte(sysBody), 0o600); err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 
 	if strings.TrimSpace(sessionID) == "" {
@@ -1571,21 +1726,21 @@ func (w *Worker) executeWithPi(
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 	var stderrBuf strings.Builder
 	var stderrMu sync.Mutex
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+		return harness.ReasonModelError, tsx.Writes(), "", err
 	}
 
 	if err := cmd.Start(); err != nil {
-		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi start: %w", err)
+		return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi start: %w", err)
 	}
 
 	pidNum := cmd.Process.Pid
@@ -1621,11 +1776,12 @@ func (w *Worker) executeWithPi(
 	_ = rpc.Send(map[string]any{"id": "cfg-compact", "type": "set_auto_compaction", "enabled": true})
 	_ = rpc.Send(map[string]any{"id": "cfg-retry", "type": "set_auto_retry", "enabled": true})
 	if err := rpc.Send(map[string]any{"id": "prompt-1", "type": "prompt", "message": input}); err != nil {
-		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi prompt send: %w", err)
+		return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi prompt send: %w", err)
 	}
 
 	doneCh := make(chan struct{})
 	defer close(doneCh)
+	armHardKillCh := make(chan time.Duration, 1)
 
 	var (
 		stateMu     sync.Mutex
@@ -1633,12 +1789,14 @@ func (w *Worker) executeWithPi(
 		abortedByCt bool
 	)
 
-	// Watcher: context cancellation, wall-clock settlement grace, and live steer_work polling.
+	// Watcher: context cancellation, wall-clock settlement grace (with lead time
+	// before hard deadline and bridge tool-gate enforcement), and live steer_work polling.
+	softBudget, hardGrace := piWallClockBudgets(maxDur)
 	go func() {
 		var budgetCh <-chan time.Time
 		var budgetTimer *time.Timer
-		if maxDur > 0 {
-			budgetTimer = time.NewTimer(maxDur)
+		if softBudget > 0 {
+			budgetTimer = time.NewTimer(softBudget)
 			defer budgetTimer.Stop()
 			budgetCh = budgetTimer.C
 		}
@@ -1659,7 +1817,9 @@ func (w *Worker) executeWithPi(
 				stateMu.Lock()
 				abortedByCt = true
 				stateMu.Unlock()
-				_ = rpc.Send(map[string]any{"id": "abort-ctx", "type": "abort"})
+				if err := rpc.Send(map[string]any{"id": "abort-ctx", "type": "abort"}); err != nil {
+					log.Printf("[pi-worker %s] send abort-ctx: %v", name, err)
+				}
 				select {
 				case <-doneCh:
 				case <-time.After(3 * time.Second):
@@ -1670,16 +1830,32 @@ func (w *Worker) executeWithPi(
 				stateMu.Lock()
 				timedOut = true
 				stateMu.Unlock()
+				bridge.SetSettling("墙钟预算即将用尽")
 				msg := strings.TrimSpace(settlePrompt)
 				if msg == "" {
 					msg = settleWrapUpPrompt
 				}
-				_ = rpc.Send(map[string]any{"id": "settle-steer", "type": "steer", "message": msg})
-				hardKillTimer = time.NewTimer(45 * time.Second)
-				hardKillCh = hardKillTimer.C
+				if err := rpc.Send(map[string]any{"id": "settle-steer", "type": "steer", "message": msg}); err != nil {
+					log.Printf("[pi-worker %s] send settle-steer: %v", name, err)
+				}
+				if hardKillTimer == nil {
+					grace := hardGrace
+					if grace <= 0 {
+						grace = piSettleGraceDuration
+					}
+					hardKillTimer = time.NewTimer(grace)
+					hardKillCh = hardKillTimer.C
+				}
 				budgetCh = nil
+			case grace := <-armHardKillCh:
+				if hardKillTimer == nil && grace > 0 {
+					hardKillTimer = time.NewTimer(grace)
+					hardKillCh = hardKillTimer.C
+				}
 			case <-hardKillCh:
-				_ = rpc.Send(map[string]any{"id": "abort-timeout", "type": "abort"})
+				if err := rpc.Send(map[string]any{"id": "abort-timeout", "type": "abort"}); err != nil {
+					log.Printf("[pi-worker %s] send abort-timeout: %v", name, err)
+				}
 				select {
 				case <-doneCh:
 				case <-time.After(3 * time.Second):
@@ -1689,7 +1865,9 @@ func (w *Worker) executeWithPi(
 			case <-steerTick.C:
 				if sd != nil {
 					if sm, ok := sd.DrainSteer(); ok && strings.TrimSpace(sm) != "" {
-						_ = rpc.Send(map[string]any{"id": "steer-live", "type": "steer", "message": sm})
+						if err := rpc.Send(map[string]any{"id": "steer-live", "type": "steer", "message": sm}); err != nil {
+							log.Printf("[pi-worker %s] send steer-live: %v", name, err)
+						}
 					}
 				}
 			}
@@ -1708,6 +1886,7 @@ func (w *Worker) executeWithPi(
 		piToolCalls                                int
 		toolBudgetWarned                           bool
 		toolBudgetHit                              bool
+		zeroWritebackPrompted                      bool
 	)
 
 	for {
@@ -1765,15 +1944,20 @@ func (w *Worker) executeWithPi(
 					if toolBudgetCalls > 0 {
 						if piToolCalls == toolBudgetCalls && !toolBudgetWarned {
 							toolBudgetWarned = true
-							_ = rpc.Send(map[string]any{
+							bridge.SetSettling(fmt.Sprintf("工具调用已达 %d 次预算上限", toolBudgetCalls))
+							if err := rpc.Send(map[string]any{
 								"id":      "tool-budget-wrapup",
 								"type":    "steer",
 								"message": ToolBudgetWrapUpMessage(toolBudgetCalls, toolBudgetGrace),
-							})
+							}); err != nil {
+								log.Printf("[pi-worker %s] send tool-budget-wrapup: %v", name, err)
+							}
 						} else if piToolCalls >= toolBudgetCalls+toolBudgetGrace && !toolBudgetHit {
 							toolBudgetHit = true
 							go func() {
-								_ = rpc.Send(map[string]any{"id": "abort-tool-budget", "type": "abort"})
+								if err := rpc.Send(map[string]any{"id": "abort-tool-budget", "type": "abort"}); err != nil {
+									log.Printf("[pi-worker %s] send abort-tool-budget: %v", name, err)
+								}
 								select {
 								case <-doneCh:
 								case <-time.After(4 * time.Second):
@@ -1851,7 +2035,36 @@ func (w *Worker) executeWithPi(
 				case "extension_error":
 					log.Printf("[pi-worker %s] extension_error: %s", name, ev.Error)
 				case "agent_end":
-					sawAgentEnd = true
+					stateMu.Lock()
+					curTimedOut := timedOut
+					curAborted := abortedByCt
+					stateMu.Unlock()
+					if !curTimedOut && !curAborted && !toolBudgetHit && lastErrMsg == "" && ctx.Err() == nil &&
+						!zeroWritebackPrompted && piToolCalls >= piZeroWritebackMinTools &&
+						tsx.Writes().Total() == 0 && bridge.hasWritebackTool() {
+						zeroWritebackPrompted = true
+						bridge.SetSettling("本轮已执行多项探测但尚未向黑板写回记录")
+						select {
+						case armHardKillCh <- piSettleGraceDuration:
+						default:
+						}
+						if sendErr := rpc.Send(map[string]any{
+							"id":      "writeback-followup",
+							"type":    "prompt",
+							"message": zeroWritebackFollowUpPrompt(intent.ID),
+						}); sendErr != nil {
+							log.Printf("[pi-worker %s] send writeback-followup: %v", name, sendErr)
+							sawAgentEnd = true
+						} else {
+							emitWrap(db.Activity{
+								Kind:    "text",
+								Summary: fmt.Sprintf("[WritebackGuard] 本轮已调用 %d 次工具但图写回为 0，已触发强制落库收尾回合", piToolCalls),
+								Detail:  zeroWritebackFollowUpPrompt(intent.ID),
+							})
+						}
+					} else {
+						sawAgentEnd = true
+					}
 				}
 			}
 		}
@@ -1878,7 +2091,7 @@ func (w *Worker) executeWithPi(
 			Summary: "pi worker 被取消",
 			Detail:  fmt.Sprintf("ctx=%v", ctx.Err()),
 		}, usage))
-		return harness.ReasonAbortedStreaming, tsx.Writes(), ctx.Err()
+		return harness.ReasonAbortedStreaming, tsx.Writes(), finalText, ctx.Err()
 	}
 	if wasTimedOut || toolBudgetHit {
 		sum := finalText
@@ -1895,9 +2108,9 @@ func (w *Worker) executeWithPi(
 			Detail:  sum,
 		}, usage))
 		if toolBudgetHit && !wasTimedOut {
-			return harness.ReasonMaxTurns, tsx.Writes(), nil
+			return harness.ReasonMaxTurns, tsx.Writes(), finalText, nil
 		}
-		return harness.ReasonTimeout, tsx.Writes(), nil
+		return harness.ReasonTimeout, tsx.Writes(), finalText, nil
 	}
 	if lastErrMsg != "" || (!sawAgentEnd && !promptAccepted) {
 		stderrMu.Lock()
@@ -1916,7 +2129,7 @@ func (w *Worker) executeWithPi(
 			Summary: "pi 执行出错: " + firstLine(errMsg, 320),
 			Detail:  errMsg,
 		}, usage))
-		return harness.ReasonModelError, tsx.Writes(), errors.New(errMsg)
+		return harness.ReasonModelError, tsx.Writes(), finalText, errors.New(errMsg)
 	}
 
 	sum := finalText
@@ -1928,5 +2141,5 @@ func (w *Worker) executeWithPi(
 		Summary: firstLine(sum, 400),
 		Detail:  sum,
 	}, usage))
-	return harness.ReasonCompleted, tsx.Writes(), nil
+	return harness.ReasonCompleted, tsx.Writes(), finalText, nil
 }

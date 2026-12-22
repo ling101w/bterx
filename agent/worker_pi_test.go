@@ -917,3 +917,324 @@ for line in sys.stdin:
 		t.Fatalf("bridge auth headers must be stripped before delegating to llmProxy, got auth=%q key=%q", proxyAuth, proxyAPIKey)
 	}
 }
+
+func TestPiWallClockBudgetsLeadAndGrace(t *testing.T) {
+	soft, grace := piWallClockBudgets(10 * time.Minute)
+	if soft != 9*time.Minute || grace != 90*time.Second {
+		t.Fatalf("10m budget: got (%v, %v), want (9m, 90s)", soft, grace)
+	}
+	softShort, graceShort := piWallClockBudgets(15 * time.Second)
+	if softShort != 15*time.Second || graceShort != 90*time.Second {
+		t.Fatalf("15s budget: got (%v, %v), want (15s, 90s)", softShort, graceShort)
+	}
+	softZero, graceZero := piWallClockBudgets(0)
+	if softZero != 0 || graceZero != 0 {
+		t.Fatalf("0 budget: got (%v, %v), want (0, 0)", softZero, graceZero)
+	}
+}
+
+func TestPiBridgeSettlementBlocksExecAllowsWritebackAndFlags(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var recordCalled int
+	var reconCalled int
+	tools := []actool.CoreTool{
+		readTool("record_fact", "record fact", obj(map[string]any{"summary": str("summary")}), func(context.Context, json.RawMessage) (actool.Result, error) {
+			recordCalled++
+			return actool.Text("fact recorded"), nil
+		}),
+		readTool("recon_probe", "recon probe", obj(map[string]any{"url": str("url")}), func(context.Context, json.RawMessage) (actool.Result, error) {
+			reconCalled++
+			return actool.Text("probed"), nil
+		}),
+	}
+	srv, err := startPiBridgeServer(ctx, tools, t.TempDir())
+	if err != nil {
+		t.Fatalf("startPiBridgeServer: %v", err)
+	}
+	defer srv.Close()
+
+	postJSON := func(path string, payload map[string]any) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, srv.url+path, strings.NewReader(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+srv.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	// Before settling, bash pre-tool is allowed (hooks == nil).
+	before := postJSON("/hook/pre-tool", map[string]any{"tool_name": "bash", "input": map[string]any{"command": "id"}})
+	if before["block"] != false {
+		t.Fatalf("expected bash allowed before settling, got %v", before)
+	}
+
+	// Enter settlement mode.
+	srv.SetSettling("墙钟预算即将用尽")
+
+	// Exec/probe/arbitrary-write tools must be hard-blocked.
+	for _, tc := range []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"bash", map[string]any{"command": "curl http://127.0.0.1"}},
+		{"recon_probe", map[string]any{"url": "http://127.0.0.1"}},
+		{"write", map[string]any{"file_path": "/work/i1/exploit.py", "content": "print(1)"}},
+	} {
+		got := postJSON("/hook/pre-tool", map[string]any{"tool_name": tc.tool, "input": tc.input})
+		if got["block"] != true {
+			t.Fatalf("expected %s blocked during settlement, got %v", tc.tool, got)
+		}
+	}
+
+	// Bridge /call must also reject non-writeback bridge tools during settlement.
+	callBlocked := postJSON("/call", map[string]any{"name": "recon_probe", "arguments": map[string]any{"url": "http://127.0.0.1"}})
+	if callBlocked["is_error"] != true || reconCalled != 0 {
+		t.Fatalf("expected /call recon_probe rejected during settlement, got %v calls=%d", callBlocked, reconCalled)
+	}
+
+	// Writeback, read-only graph lookup, and flags.txt persistence must stay allowed.
+	for _, tc := range []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"record_fact", map[string]any{"summary": "verified boundary"}},
+		{"report_finding", map[string]any{"title": "finding"}},
+		{"list_findings", map[string]any{}},
+		{"write", map[string]any{"file_path": "/app/data/tasks/56/flags.txt", "content": "flag{demo}"}},
+	} {
+		got := postJSON("/hook/pre-tool", map[string]any{"tool_name": tc.tool, "input": tc.input})
+		if got["block"] != false {
+			t.Fatalf("expected %s allowed during settlement, got %v", tc.tool, got)
+		}
+	}
+	callOK := postJSON("/call", map[string]any{"name": "record_fact", "arguments": map[string]any{"summary": "ok"}})
+	if callOK["is_error"] != false || recordCalled != 1 {
+		t.Fatalf("expected /call record_fact allowed during settlement, got %v calls=%d", callOK, recordCalled)
+	}
+}
+
+func TestExecuteWithPiZeroWritebackFollowUpEnforcesWriteback(t *testing.T) {
+	workDir := t.TempDir()
+	runDir := filepath.Join(workDir, "tasks", "t1", "i19")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePi := filepath.Join(workDir, "fake-pi-wb")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+bridge = os.environ["BTERX_BRIDGE_URL"]
+token = os.environ["BTERX_BRIDGE_TOKEN"]
+
+def post(path, obj):
+    req = urllib.request.Request(
+        bridge + path,
+        data=json.dumps(obj).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    t = cmd.get("type")
+    if t in ("set_auto_compaction", "set_auto_retry"):
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": t, "success": True}), flush=True)
+    elif t == "prompt":
+        turn += 1
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        if turn == 1:
+            for k in range(3):
+                print(json.dumps({"type": "tool_execution_start", "toolCallId": f"c{k}", "toolName": "bash", "args": {"command": "echo hi"}}), flush=True)
+                print(json.dumps({"type": "tool_execution_end", "toolCallId": f"c{k}", "toolName": "bash", "result": {"content": [{"type": "text", "text": "hi"}]}, "isError": False}), flush=True)
+            print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "done without writeback"}]}}), flush=True)
+            print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        elif turn == 2:
+            assert cmd.get("id") == "writeback-followup", f"unexpected follow-up id: {cmd}"
+            hook_res = post("/hook/pre-tool", {"tool_name": "bash", "input": {"command": "id"}})
+            assert hook_res.get("block") is True, f"bash should be blocked in follow-up: {hook_res}"
+            wb_res = post("/call", {"name": "record_fact", "arguments": {"summary": "persisted on followup"}})
+            assert wb_res.get("is_error") is False, f"record_fact should succeed: {wb_res}"
+            print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "已补充落库事实"}]}}), flush=True)
+            print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+            break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	var recordedSummary string
+	tools := []actool.CoreTool{
+		readTool("record_fact", "record fact", obj(map[string]any{"summary": str("summary")}), func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+			var p struct {
+				Summary string `json:"summary"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return actool.Result{}, err
+			}
+			recordedSummary = p.Summary
+			return actool.Text("ok"), nil
+		}),
+	}
+
+	w := NewWorker(nil, "deepseek-v4.1-flash", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "https://upstream.example/v1",
+			APIKey:  "sk-test",
+			Model:   "deepseek-v4.1-flash",
+		}, "DeepSeek-V4.1-Flash", true
+	})
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 19, Payload: json.RawMessage(`{"summary":"test zero writeback follow-up"}`)}
+	var sawGuardActivity bool
+	reason, _, summary, err := w.executeWithPiSummary(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		tools, nil, func(a db.Activity) {
+			if strings.Contains(a.Summary, "[WritebackGuard]") {
+				sawGuardActivity = true
+			}
+		},
+		runDir, "exp1-worker-i19", "", "", "", "", "sys", "go", 15*time.Second, settleWrapUpPrompt,
+	)
+	if err != nil || reason != harness.ReasonCompleted {
+		t.Fatalf("executeWithPiSummary failed: reason=%q err=%v", reason, err)
+	}
+	if !sawGuardActivity {
+		t.Fatalf("expected [WritebackGuard] activity to be emitted")
+	}
+	if recordedSummary != "persisted on followup" {
+		t.Fatalf("expected record_fact called on follow-up, got %q", recordedSummary)
+	}
+	if summary != "已补充落库事实" {
+		t.Fatalf("expected finalText summary, got %q", summary)
+	}
+}
+
+func TestExecuteWithPiWallClockSettleBlocksExecAndPersistsFact(t *testing.T) {
+	origGrace, origLead, origMin := piSettleGraceDuration, piSettleLeadDuration, piSettleLeadMinBudget
+	piSettleGraceDuration = 5 * time.Second
+	piSettleLeadDuration = 100 * time.Millisecond
+	piSettleLeadMinBudget = 200 * time.Millisecond
+	t.Cleanup(func() {
+		piSettleGraceDuration = origGrace
+		piSettleLeadDuration = origLead
+		piSettleLeadMinBudget = origMin
+	})
+
+	workDir := t.TempDir()
+	runDir := filepath.Join(workDir, "tasks", "t1", "i20")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePi := filepath.Join(workDir, "fake-pi-timeout-settle")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+bridge = os.environ["BTERX_BRIDGE_URL"]
+token = os.environ["BTERX_BRIDGE_TOKEN"]
+
+def post(path, obj):
+    req = urllib.request.Request(
+        bridge + path,
+        data=json.dumps(obj).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    t = cmd.get("type")
+    if t in ("set_auto_compaction", "set_auto_retry"):
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": t, "success": True}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_start"}), flush=True)
+    elif t == "steer" and cmd.get("id") == "settle-steer":
+        hook_res = post("/hook/pre-tool", {"tool_name": "bash", "input": {"command": "sleep 10"}})
+        assert hook_res.get("block") is True, f"bash must be blocked during wall-clock settle: {hook_res}"
+        wb_res = post("/call", {"name": "record_fact", "arguments": {"summary": "saved before hard kill"}})
+        assert wb_res.get("is_error") is False, f"record_fact must succeed: {wb_res}"
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "收尾落库完成"}]}}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	var saved string
+	tools := []actool.CoreTool{
+		readTool("record_fact", "record fact", obj(map[string]any{"summary": str("summary")}), func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+			var p struct {
+				Summary string `json:"summary"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return actool.Result{}, err
+			}
+			saved = p.Summary
+			return actool.Text("ok"), nil
+		}),
+	}
+
+	w := NewWorker(nil, "deepseek-v4.1-flash", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "https://upstream.example/v1",
+			APIKey:  "sk-test",
+			Model:   "deepseek-v4.1-flash",
+		}, "DeepSeek-V4.1-Flash", true
+	})
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 20, Payload: json.RawMessage(`{"summary":"test wall clock settle"}`)}
+	reason, _, summary, err := w.executeWithPiSummary(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		tools, nil, func(db.Activity) {},
+		runDir, "exp1-worker-i20", "", "", "", "", "sys", "go", 250*time.Millisecond, settleWrapUpPrompt,
+	)
+	if err != nil || reason != harness.ReasonTimeout {
+		t.Fatalf("expected ReasonTimeout with nil err, got reason=%q err=%v", reason, err)
+	}
+	if saved != "saved before hard kill" {
+		t.Fatalf("expected record_fact persisted during settle grace, got %q", saved)
+	}
+	if summary != "收尾落库完成" {
+		t.Fatalf("expected finalText preserved, got %q", summary)
+	}
+}

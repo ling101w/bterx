@@ -988,9 +988,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				Detail:  WorkpadDigest(workpad),
 			})
 		}
-		reason, writes, err := w.executeWithPi(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
+		reason, writes, finalText, err := w.executeWithPiSummary(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
 		if message == "" {
-			RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err)
+			RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err, finalText)
 		}
 		return reason, writes, err
 	}
@@ -1052,9 +1052,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	finalText, reason, err := captureRunSession(ctx, s, input, emitWrap)
 	if message == "" {
-		RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err)
+		RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err, finalText)
 	}
 	return reason, tsx.Writes(), err
 }

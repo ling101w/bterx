@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -161,5 +162,49 @@ func TestAssetBriefCountRoundsAndRecordPG(t *testing.T) {
 	ckpt := buildPiCheckpoint(es, i2Node, runDir2)
 	if !strings.Contains(ckpt, "同资产历史轮次简报") || !strings.Contains(ckpt, "换 GraphQL 端点测跨租户变更") {
 		t.Fatalf("buildPiCheckpoint missing asset brief excerpt:\n%s", ckpt)
+	}
+}
+
+func TestRecordIntentAssetBriefsZeroWritebackFallbackNoFalseNegative(t *testing.T) {
+	taskDir := t.TempDir()
+	runDir1 := filepath.Join(taskDir, "i101")
+	if err := os.MkdirAll(runDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	intent1 := &db.Node{ID: 101, Payload: json.RawMessage(`{"summary":"首轮验证接口鉴权"}`)}
+
+	// Case 1: 0 facts/findings, but worker produced final summary text before timeout.
+	RecordIntentAssetBriefs(
+		taskDir, nil, intent1, []int64{77}, 1, runDir1,
+		harness.ReasonTimeout, nil,
+		"已确认 /api/v1/export 返回 401，发现 X-Debug 头存在差异\n下一步测租户隔离",
+	)
+	brief1, err := LoadAssetBrief(taskDir, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(brief1, "本轮退场摘要（未落库兜底）") || !strings.Contains(brief1, "/api/v1/export") {
+		t.Fatalf("expected fallback summary in brief:\n%s", brief1)
+	}
+	if strings.Contains(brief1, "避开同类入口") {
+		t.Fatalf("brief must not mislead next round to avoid entry:\n%s", brief1)
+	}
+
+	// Case 2: 0 facts/findings AND empty summary on timeout -> anti-false-negative guidance.
+	runDir2 := filepath.Join(taskDir, "i102")
+	if err := os.MkdirAll(runDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	intent2 := &db.Node{ID: 102, Payload: json.RawMessage(`{"summary":"二轮复测"}`)}
+	RecordIntentAssetBriefs(taskDir, nil, intent2, []int64{78}, 1, runDir2, harness.ReasonTimeout, nil, "")
+	brief2, err := LoadAssetBrief(taskDir, 78)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(brief2, "避开同类入口") {
+		t.Fatalf("timeout brief must not instruct avoiding entry:\n%s", brief2)
+	}
+	if !strings.Contains(brief2, "核对终端轨迹与目录产物") {
+		t.Fatalf("expected neutral trace-check guidance in brief:\n%s", brief2)
 	}
 }
