@@ -17,12 +17,18 @@ func TestVersionMatchesRange(t *testing.T) {
 		want bool
 	}{
 		{"10.4.0", ">=10.0.0, <10.4.1", true},
+		{"10.4.1-rc1", ">=10.0.0, <10.4.1", true},
+		{"10.4.1-rc1", ">=10.4.1", false},
 		{"10.4.1", ">=10.0.0, <10.4.1", false},
 		{"9.5.9", ">=10.0.0, <10.4.1", false},
 		{"v15.1.0-canary.1", ">=15.0.0, <=15.1.0", true},
 		{"3.0.2", "<=2.4.58 || >=3.0.0, <3.0.4", true},
 		{"3.0.4", "<=2.4.58 || >=3.0.0, <3.0.4", false},
 		{"2.4.58", "<=2.4.58 || >=3.0.0, <3.0.4", true},
+		{"5.3.20", "<5.2.20.RELEASE || >=5.3.0, <5.3.18", false},
+		{"5.2.19.RELEASE", "<5.2.20.RELEASE || >=5.3.0, <5.3.18", true},
+		{"6.0.10", "<5.2.18 || >=6.0a1, <6.0.9", false},
+		{"6.0.8", "<5.2.18 || >=6.0a1, <6.0.9", true},
 	}
 	for _, tc := range cases {
 		if got := VersionMatchesRange(tc.ver, tc.expr); got != tc.want {
@@ -159,5 +165,90 @@ func TestCVELookupJSONLFallbackAndMissingIndexHint(t *testing.T) {
 	res2, err := emptyTool.Call(context.Background(), in2, nil)
 	if err != nil || res2.IsError || !strings.Contains(res2.Flatten(), "CVE-2025-9999") {
 		t.Fatalf("jsonl fallback failed: err=%v out=%s", err, res2.Flatten())
+	}
+
+	// Alias expansion works on JSONL too ("nextjs" -> "Next.js").
+	in3, _ := json.Marshal(map[string]any{"product": "nextjs", "version": "15.1.0"})
+	res3, err := emptyTool.Call(context.Background(), in3, nil)
+	if err != nil || res3.IsError || !strings.Contains(res3.Flatten(), "CVE-2025-9999") {
+		t.Fatalf("jsonl alias query failed: err=%v out=%s", err, res3.Flatten())
+	}
+}
+
+func TestCVELookupProductAliasesAndCLIHintAutoHide(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ARTEX_CVE_DB", "")
+	t.Setenv("ARTEX_CVE_DIR", "")
+	t.Setenv("ARTEX_KB_DIR", "")
+
+	// Without mounted CVE index, workerAvailableCLIHint omits cve_lookup.
+	hintBefore := workerAvailableCLIHint(dir, false)
+	if strings.Contains(hintBefore, "cve_lookup") {
+		t.Fatalf("expected cve_lookup hidden from CLI hint when no index mounted, got: %s", hintBefore)
+	}
+
+	dbPath := filepath.Join(dir, "cve-index.db")
+	records := []AdvisoryRecord{
+		{
+			ID:               "CVE-2025-29927",
+			Product:          "Next.js",
+			Vendor:           "Vercel",
+			AffectedVersions: ">=14.0.0, <14.2.25 || >=15.0.0, <15.2.3",
+			Severity:         "critical",
+			KEV:              true,
+			Summary:          "Next.js middleware authorization bypass",
+			References:       []string{"https://nvd.nist.gov/vuln/detail/CVE-2025-29927"},
+			Source:           "cisa-kev+osv:npm",
+		},
+		{
+			ID:               "CVE-2022-22965",
+			Product:          "Spring Framework",
+			Vendor:           "org.springframework:spring-webmvc",
+			AffectedVersions: ">=5.3.0, <5.3.18",
+			Severity:         "critical",
+			KEV:              true,
+			Summary:          "Spring4Shell remote code execution via data binding",
+			Source:           "cisa-kev+osv:maven",
+		},
+		{
+			ID:               "CVE-2021-41773",
+			Product:          "HTTP Server",
+			Vendor:           "Apache",
+			AffectedVersions: "2.4.49",
+			Severity:         "critical",
+			KEV:              true,
+			Summary:          "Apache HTTP Server path traversal",
+			Source:           "cisa-kev",
+		},
+	}
+	if err := BuildAdvisoryIndex(records, dbPath); err != nil {
+		t.Fatalf("BuildAdvisoryIndex: %v", err)
+	}
+
+	// Once cve-index.db exists in workDir, ResolveAdvisoryIndexInfo.Ready is true and CLI hint includes cve_lookup.
+	if !ResolveAdvisoryIndexInfo(dir).Ready {
+		t.Fatalf("expected ResolveAdvisoryIndexInfo(%s).Ready == true", dir)
+	}
+	hintAfter := workerAvailableCLIHint(dir, false)
+	if !strings.Contains(hintAfter, "cve_lookup") {
+		t.Fatalf("expected cve_lookup included in CLI hint when index ready, got: %s", hintAfter)
+	}
+
+	tool := NewCVELookupTool(dir)
+	cases := []struct {
+		product string
+		version string
+		wantCVE string
+	}{
+		{"nextjs", "15.1.0", "CVE-2025-29927"},
+		{"spring-framework", "5.3.17", "CVE-2022-22965"},
+		{"httpd", "2.4.49", "CVE-2021-41773"},
+	}
+	for _, tc := range cases {
+		in, _ := json.Marshal(map[string]any{"product": tc.product, "version": tc.version})
+		res, err := tool.Call(context.Background(), in, nil)
+		if err != nil || res.IsError || !strings.Contains(res.Flatten(), tc.wantCVE) {
+			t.Fatalf("alias lookup (%s %s) failed: err=%v out=%s", tc.product, tc.version, err, res.Flatten())
+		}
 	}
 }

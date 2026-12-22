@@ -797,10 +797,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	base := append(tsx.WorkerTools(), w.extraTools...)
 	base = append(base,
 		NewKBQueryToolWithScope(w.workDir, kbScope),
-		NewCVELookupTool(w.workDir),
 		NewReconProbeTool(as, taskID, func() string { return egressAddr }),
 		NewJSExtractTool(as, taskID, func() string { return egressAddr }),
 	)
+	if ResolveAdvisoryIndexInfo(w.workDir).Ready {
+		base = append(base, NewCVELookupTool(w.workDir))
+	}
 	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)

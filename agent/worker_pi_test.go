@@ -1238,3 +1238,26 @@ for line in sys.stdin:
 		t.Fatalf("expected finalText preserved, got %q", summary)
 	}
 }
+
+func TestExtractShadowedBashHints(t *testing.T) {
+	bashWithCustom := readTool("Bash",
+		"Execute bash commands.\n\n以下工具已安装在此 bash 环境中，可直接通过 Bash 调用：\n\n- sqlmap：SQL 注入自动化检测\n- nuclei：模板扫描\n\n需要【交互输入】的程序（如 ssh、msfconsole）请使用 tmux。",
+		obj(map[string]any{"command": str("cmd")}),
+		func(_ context.Context, _ json.RawMessage) (actool.Result, error) {
+			return actool.Text("ok"), nil
+		},
+	)
+	got := extractShadowedBashHints([]actool.CoreTool{bashWithCustom})
+	if !strings.Contains(got, "- sqlmap：SQL 注入自动化检测") || !strings.Contains(got, "- nuclei：模板扫描") || !strings.Contains(got, "需要【交互输入】的程序") {
+		t.Fatalf("extractShadowedBashHints missed expected custom shell hints: %q", got)
+	}
+
+	plainBash := readTool("Bash", "Execute bash commands.", obj(map[string]any{"command": str("cmd")}),
+		func(_ context.Context, _ json.RawMessage) (actool.Result, error) {
+			return actool.Text("ok"), nil
+		},
+	)
+	if empty := extractShadowedBashHints([]actool.CoreTool{plainBash}); empty != "" {
+		t.Fatalf("expected empty hints for plain Bash description, got %q", empty)
+	}
+}

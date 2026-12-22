@@ -290,6 +290,40 @@ func buildPiArgs(
 	return args
 }
 
+// extractShadowedBashHints recovers user-defined kind="shell" CLI declarations
+// (and optional interactive-shell guidance) that server/assembly.go appends to
+// Norma's "Bash" tool description. Because Pi uses its own native `bash` tool
+// and shadows Norma's "Bash", forwarding these blocks into Pi's system prompt
+// ensures custom `kind="shell"` tools configured in /system/tools/ work in Pi mode.
+func extractShadowedBashHints(tools []actool.CoreTool) string {
+	const (
+		shellMarker       = "以下工具已安装在此 bash 环境中，可直接通过 Bash 调用："
+		interactiveMarker = "需要【交互输入】的程序"
+	)
+	for _, t := range tools {
+		if t == nil || t.Name() != "Bash" {
+			continue
+		}
+		desc := t.Description()
+		var blocks []string
+		if idx := strings.Index(desc, shellMarker); idx >= 0 {
+			rest := desc[idx:]
+			if cut := strings.Index(rest, "\n\n"+interactiveMarker); cut >= 0 {
+				rest = rest[:cut]
+			}
+			blocks = append(blocks, strings.TrimSpace(rest))
+		}
+		if idx := strings.Index(desc, interactiveMarker); idx >= 0 {
+			blocks = append(blocks, strings.TrimSpace(desc[idx:]))
+		}
+		if len(blocks) == 0 {
+			return ""
+		}
+		return "\n\n" + strings.Join(blocks, "\n\n")
+	}
+	return ""
+}
+
 // isPiNativeShadowedTool identifies norma built-in shell/file tools that pi
 // already provides natively (read, bash, edit, write, grep, find, ls), so we
 // avoid registering duplicate overlapping tools over the HTTP bridge.
@@ -1666,6 +1700,9 @@ func (w *Worker) executeWithPiSummary(
 		}
 	}
 
+	if shellHints := extractShadowedBashHints(tools); shellHints != "" {
+		sysBody += shellHints
+	}
 	sysPath := filepath.Join(agentDir, "system.md")
 	if err := os.WriteFile(sysPath, []byte(sysBody), 0o600); err != nil {
 		return harness.ReasonModelError, tsx.Writes(), "", err

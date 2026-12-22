@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,23 +30,61 @@ const (
 	reconProbeConcurrency   = 5
 	reconProbeTimeout       = 8 * time.Second
 	reconProbeMaxBodyBytes  = 256 * 1024
-	jsExtractMaxTargets     = 10
-	jsExtractMaxBundles     = 12
-	jsExtractMaxBodyBytes   = 1024 * 1024
-	jsExtractMaxItemsPerCat = 60
+	reconFaviconMaxBytes    = 128 * 1024
+	reconFaviconTimeout     = 3 * time.Second
+	reconMaxRedirectHops    = 3
+	reconCommonPathTimeout  = 4 * time.Second
+	reconCommonPathMaxBytes = 32 * 1024
+
+	reconBrowserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 var (
 	htmlTitleRe     = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	scriptSrcRe     = regexp.MustCompile(`(?is)<script[^>]+src=["']([^"']+)["']`)
-	jsEndpointRe    = regexp.MustCompile(`["'` + "`" + `]((?:https?://[a-zA-Z0-9._:-]+)?/(?:api|v[0-9]+|graphql|admin|auth|oauth|internal|rest|rpc|ws|wss|user|account|order|file|upload|download|export|config|debug|actuator|metrics|swagger|openapi)[a-zA-Z0-9._~/:?=&%-]{0,160})["'` + "`" + `]`)
-	jsFetchCallRe   = regexp.MustCompile(`(?i)(?:fetch|axios\.(?:get|post|put|patch|delete|request)|router\.push|open)\s*\(\s*["'` + "`" + `](/[a-zA-Z0-9._~/:?=&%${}-]{2,160})["'` + "`" + `]`)
-	jsConfigKeyRe   = regexp.MustCompile(`\b((?:NEXT_PUBLIC|VITE|REACT_APP|VUE_APP)_[A-Z0-9_]{2,48})\b`)
-	jsParamNameRe   = regexp.MustCompile(`[?&]([a-zA-Z_][a-zA-Z0-9_.-]{1,32})=`)
 	wsSpaceCollapse = regexp.MustCompile(`\s+`)
+
+	reconCommonProbePaths = []string{
+		"/robots.txt",
+		"/openapi.json",
+		"/swagger.json",
+		"/graphql",
+		"/actuator/health",
+	}
+
+	reconInterestingHeaderKeys = []string{
+		"Server",
+		"X-Powered-By",
+		"Content-Type",
+		"X-Frame-Options",
+		"Content-Security-Policy",
+		"Strict-Transport-Security",
+		"Access-Control-Allow-Origin",
+		"WWW-Authenticate",
+		"X-AspNet-Version",
+		"X-Jenkins",
+	}
 )
 
-func buildInventoryHTTPClient(proxyURL string, timeout time.Duration, followRedirects bool) *http.Client {
+type assetGateRedirectError struct {
+	URL    string
+	Reason string
+}
+
+func (e *assetGateRedirectError) Error() string {
+	return fmt.Sprintf("redirect blocked by asset gate: %s (%s)", e.URL, e.Reason)
+}
+
+// buildGatedInventoryHTTPClient builds an HTTP client that checks EvaluateAssetGate
+// on every redirect hop when followRedirects is enabled, ensuring out-of-scope
+// 3xx redirects can never bypass asset intercept rules.
+func buildGatedInventoryHTTPClient(
+	proxyURL string,
+	timeout time.Duration,
+	followRedirects bool,
+	as *db.AssetStore,
+	taskID int64,
+	onHop func(hopURL string),
+) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // authorized targets frequently use internal/staging certs
 		DialContext: (&net.Dialer{
@@ -68,8 +108,38 @@ func buildInventoryHTTPClient(proxyURL string, timeout time.Duration, followRedi
 		client.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
+		return client
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= reconMaxRedirectHops {
+			return http.ErrUseLastResponse
+		}
+		nextURL := req.URL.String()
+		allowed, reason := checkAssetGateForURL(as, taskID, nextURL)
+		if !allowed {
+			return &assetGateRedirectError{URL: nextURL, Reason: reason}
+		}
+		if onHop != nil {
+			onHop(nextURL)
+		}
+		return nil
 	}
 	return client
+}
+
+func applyOptionalRequestHeaders(req *http.Request, headers map[string]string, cookie string) {
+	req.Header.Set("User-Agent", reconBrowserUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	for k, v := range headers {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.EqualFold(k, "Host") {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	if c := strings.TrimSpace(cookie); c != "" && req.Header.Get("Cookie") == "" {
+		req.Header.Set("Cookie", c)
+	}
 }
 
 func checkAssetGateForURL(as *db.AssetStore, taskID int64, rawURL string) (bool, string) {
@@ -103,95 +173,60 @@ func checkAssetGateForURL(as *db.AssetStore, taskID int64, rawURL string) (bool,
 }
 
 func normalizeTargetURL(raw string) (string, error) {
+	u, _, err := normalizeTargetURLWithSchemeInfo(raw)
+	return u, err
+}
+
+func normalizeTargetURLWithSchemeInfo(raw string) (normalized string, schemeInferred bool, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", fmt.Errorf("empty target")
+		return "", false, fmt.Errorf("empty target")
 	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
+		schemeInferred = true
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid target URL %q", raw)
+		return "", schemeInferred, fmt.Errorf("invalid target URL %q", raw)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("unsupported scheme %q", u.Scheme)
+		return "", schemeInferred, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
-	return u.String(), nil
+	return u.String(), schemeInferred, nil
+}
+
+type reconProbedPath struct {
+	Path        string `json:"path"`
+	StatusCode  int    `json:"status_code"`
+	ContentType string `json:"content_type,omitempty"`
+	Size        int64  `json:"size,omitempty"`
 }
 
 type reconProbeResult struct {
-	Target        string   `json:"target"`
-	URL           string   `json:"url"`
-	Allowed       bool     `json:"allowed"`
-	BlockedReason string   `json:"blocked_reason,omitempty"`
-	IP            string   `json:"ip,omitempty"`
-	StatusCode    int      `json:"status_code,omitempty"`
-	ContentLength int64    `json:"content_length,omitempty"`
-	Location      string   `json:"location,omitempty"`
-	Title         string   `json:"title,omitempty"`
-	Server        string   `json:"server,omitempty"`
-	Technologies  []string `json:"technologies,omitempty"`
-	CertNames     []string `json:"cert_names,omitempty"`
-	AssetID       int64    `json:"asset_id,omitempty"`
-	Error         string   `json:"error,omitempty"`
-}
-
-func detectResponseTechnologies(headers http.Header, body string) []string {
-	seen := map[string]bool{}
-	add := func(name string) {
-		if name != "" && !seen[name] {
-			seen[name] = true
-		}
-	}
-	server := strings.ToLower(headers.Get("Server"))
-	powered := strings.ToLower(headers.Get("X-Powered-By"))
-	lowBody := strings.ToLower(body)
-
-	checks := []struct {
-		hay   string
-		sub   string
-		label string
-	}{
-		{server, "nginx", "Nginx"},
-		{server, "apache", "Apache"},
-		{server, "cloudflare", "Cloudflare"},
-		{server, "envoy", "Envoy"},
-		{server, "caddy", "Caddy"},
-		{server, "openresty", "OpenResty"},
-		{server, "iis", "IIS"},
-		{powered, "next.js", "Next.js"},
-		{powered, "express", "Express"},
-		{powered, "php", "PHP"},
-		{powered, "asp.net", "ASP.NET"},
-		{lowBody, "/_next/static/", "Next.js"},
-		{lowBody, "__next_data__", "Next.js"},
-		{lowBody, "grafana", "Grafana"},
-		{lowBody, "swagger-ui", "Swagger UI"},
-		{lowBody, "graphql", "GraphQL"},
-		{lowBody, "wp-content/", "WordPress"},
-		{lowBody, "keycloak", "Keycloak"},
-		{lowBody, "gitlab", "GitLab"},
-		{lowBody, "minio", "MinIO"},
-	}
-	for _, c := range checks {
-		if strings.Contains(c.hay, c.sub) {
-			add(c.label)
-		}
-	}
-	if headers.Get("X-Amz-Request-Id") != "" || headers.Get("X-Minio-Deployment-Id") != "" {
-		add("S3-Compatible")
-	}
-	if headers.Get("X-Application-Context") != "" {
-		add("Spring")
-	}
-	out := make([]string, 0, len(seen))
-	for k := range seen {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	Target           string            `json:"target"`
+	URL              string            `json:"url"`
+	FinalURL         string            `json:"final_url,omitempty"`
+	RedirectChain    []string          `json:"redirect_chain,omitempty"`
+	Allowed          bool              `json:"allowed"`
+	BlockedReason    string            `json:"blocked_reason,omitempty"`
+	IP               string            `json:"ip,omitempty"`
+	StatusCode       int               `json:"status_code,omitempty"`
+	ContentLength    int64             `json:"content_length,omitempty"`
+	ContentType      string            `json:"content_type,omitempty"`
+	Location         string            `json:"location,omitempty"`
+	Title            string            `json:"title,omitempty"`
+	Server           string            `json:"server,omitempty"`
+	FaviconHash      string            `json:"favicon_hash,omitempty"`
+	Technologies     []string          `json:"technologies,omitempty"`
+	Components       []DetectedTech    `json:"components,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	CookieNames      []string          `json:"cookie_names,omitempty"`
+	CertNames        []string          `json:"cert_names,omitempty"`
+	InterestingPaths []reconProbedPath `json:"interesting_paths,omitempty"`
+	AssetID          int64             `json:"asset_id,omitempty"`
+	Error            string            `json:"error,omitempty"`
 }
 
 func extractHTMLTitle(body string) string {
@@ -206,27 +241,90 @@ func extractHTMLTitle(body string) string {
 	return t
 }
 
-// NewReconProbeTool constructs the host-side batched HTTP service inventory tool.
-// Enforces asset gate rules before any request and automatically upserts discovered
-// live services into the task's assets table when an AssetStore is wired.
+func extractCompactHeadersAndCookies(h http.Header) (map[string]string, []string) {
+	out := make(map[string]string)
+	for _, k := range reconInterestingHeaderKeys {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			if len(v) > 200 {
+				v = v[:200] + "…"
+			}
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	seenCookies := make(map[string]bool)
+	for _, raw := range h.Values("Set-Cookie") {
+		if eq := strings.IndexByte(raw, '='); eq > 0 {
+			name := strings.TrimSpace(raw[:eq])
+			if name != "" {
+				seenCookies[name] = true
+			}
+		}
+	}
+	return out, sortedCappedKeys(seenCookies, 20)
+}
+
+type reconProbeOpts struct {
+	Persist          bool
+	FollowRedirects  bool
+	FetchFavicon     bool
+	ProbeCommonPaths bool
+	Headers          map[string]string
+	Cookie           string
+	ProxyURL         string
+}
+
+// NewReconProbeTool constructs the host-side batched HTTP service inventory &
+// fingerprinting tool powered by projectdiscovery/wappalyzergo +
+// chainreactors/fingers (fingers + EHole + Favicon hash).
+// Enforces asset gate rules before every request/redirect and automatically
+// upserts discovered live services into the task's assets table.
 func NewReconProbeTool(as *db.AssetStore, taskID int64, proxyFn func() string) actool.CoreTool {
 	return writeTool(ReconProbeToolName,
-		"批量 HTTP 存活、指纹与证书探测并自动入库（最多 20 个目标/次）：自动过资产拦截闸门（block 优先于 allow），并发抓取解析 IP、状态码、跳转、标题、Server/组件指纹与 TLS SAN，并直接合并写入 assets 资产台账。",
+		"批量 HTTP 存活、Wappalyzer+Fingers+EHole+Favicon 多引擎指纹识别与证书探测并自动入库（最多 20 个目标/次）：缺协议自动 https→http 回退，每跳重定向均校验资产拦截闸门，提取精确组件版本号（可直接喂给 cve_lookup）、Favicon Hash、安全响应头与 TLS SAN，并合并写入 assets 资产台账。",
 		obj(map[string]any{
 			"targets": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "待探测的 URL 或主机列表（最多 20 个，缺协议默认 https://）",
+				"description": "待探测的 URL 或主机列表（最多 20 个，缺协议默认先试 https://，连接失败自动回退 http://）",
 			},
 			"persist": map[string]any{
 				"type":        "boolean",
 				"description": "可选：是否自动写入资产表（默认 true）",
 			},
+			"follow_redirects": map[string]any{
+				"type":        "boolean",
+				"description": "可选：是否安全跟随最多 3 跳重定向（每跳校验资产闸门，默认 true）",
+			},
+			"fetch_favicon": map[string]any{
+				"type":        "boolean",
+				"description": "可选：是否顺带拉取 favicon 计算 MMH3 哈希并做图标指纹识别（默认 true）",
+			},
+			"probe_common_paths": map[string]any{
+				"type":        "boolean",
+				"description": "可选：是否探测 /robots.txt、/openapi.json、/swagger.json、/graphql、/actuator/health（默认 false）",
+			},
+			"headers": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": "string"},
+				"description":          "可选：附带请求头（如 Authorization）",
+			},
+			"cookie": map[string]any{
+				"type":        "string",
+				"description": "可选：附带 Cookie 请求头用于探测登录态页面",
+			},
 		}, "targets"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Targets []string `json:"targets"`
-				Persist *bool    `json:"persist"`
+				Targets          []string          `json:"targets"`
+				Persist          *bool             `json:"persist"`
+				FollowRedirects  *bool             `json:"follow_redirects"`
+				FetchFavicon     *bool             `json:"fetch_favicon"`
+				ProbeCommonPaths *bool             `json:"probe_common_paths"`
+				Headers          map[string]string `json:"headers"`
+				Cookie           string            `json:"cookie"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid recon_probe input: %v", err)), nil
@@ -237,12 +335,19 @@ func NewReconProbeTool(as *db.AssetStore, taskID int64, proxyFn func() string) a
 			if len(a.Targets) > reconProbeMaxTargets {
 				a.Targets = a.Targets[:reconProbeMaxTargets]
 			}
-			persist := a.Persist == nil || *a.Persist
 			proxyURL := ""
 			if proxyFn != nil {
 				proxyURL = proxyFn()
 			}
-			client := buildInventoryHTTPClient(proxyURL, reconProbeTimeout, false)
+			opts := reconProbeOpts{
+				Persist:          a.Persist == nil || *a.Persist,
+				FollowRedirects:  a.FollowRedirects == nil || *a.FollowRedirects,
+				FetchFavicon:     a.FetchFavicon == nil || *a.FetchFavicon,
+				ProbeCommonPaths: a.ProbeCommonPaths != nil && *a.ProbeCommonPaths,
+				Headers:          a.Headers,
+				Cookie:           a.Cookie,
+				ProxyURL:         proxyURL,
+			}
 
 			results := make([]reconProbeResult, len(a.Targets))
 			sem := make(chan struct{}, reconProbeConcurrency)
@@ -258,7 +363,7 @@ func NewReconProbeTool(as *db.AssetStore, taskID int64, proxyFn func() string) a
 						results[idx] = reconProbeResult{Target: target, Error: ctx.Err().Error()}
 						return
 					}
-					results[idx] = probeOneInventoryTarget(ctx, client, as, taskID, target, persist)
+					results[idx] = probeOneInventoryTarget(ctx, as, taskID, target, opts)
 				}(i, raw)
 			}
 			wg.Wait()
@@ -269,9 +374,9 @@ func NewReconProbeTool(as *db.AssetStore, taskID int64, proxyFn func() string) a
 		})
 }
 
-func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.AssetStore, taskID int64, raw string, persist bool) reconProbeResult {
+func probeOneInventoryTarget(ctx context.Context, as *db.AssetStore, taskID int64, raw string, opts reconProbeOpts) reconProbeResult {
 	res := reconProbeResult{Target: raw}
-	normURL, err := normalizeTargetURL(raw)
+	normURL, schemeInferred, err := normalizeTargetURLWithSchemeInfo(raw)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -284,7 +389,7 @@ func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.As
 		return res
 	}
 
-	if u, err := url.Parse(normURL); err == nil && u.Hostname() != "" {
+	if u, perr := url.Parse(normURL); perr == nil && u.Hostname() != "" {
 		if net.ParseIP(u.Hostname()) != nil {
 			res.IP = u.Hostname()
 		} else {
@@ -297,14 +402,48 @@ func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.As
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
-	if err != nil {
-		res.Error = err.Error()
-		return res
+	doFetch := func(targetURL string) (*http.Response, []string, error) {
+		var hops []string
+		client := buildGatedInventoryHTTPClient(opts.ProxyURL, reconProbeTimeout, opts.FollowRedirects, as, taskID, func(hop string) {
+			hops = append(hops, hop)
+		})
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		applyOptionalRequestHeaders(req, opts.Headers, opts.Cookie)
+		resp, derr := client.Do(req)
+		return resp, hops, derr
 	}
-	req.Header.Set("User-Agent", "BTERX-Inventory/1.0")
-	resp, err := client.Do(req)
+
+	resp, hops, err := doFetch(normURL)
+	// Automatic https -> http fallback when caller omitted scheme and HTTPS failed to connect.
+	if err != nil && schemeInferred && strings.HasPrefix(normURL, "https://") {
+		var gateErr *assetGateRedirectError
+		if !errors.As(err, &gateErr) {
+			httpURL := "http://" + strings.TrimPrefix(normURL, "https://")
+			okHTTP, reasonHTTP := checkAssetGateForURL(as, taskID, httpURL)
+			if !okHTTP {
+				res.Allowed = false
+				res.BlockedReason = reasonHTTP
+				return res
+			}
+			resp2, hops2, err2 := doFetch(httpURL)
+			if err2 == nil {
+				normURL = httpURL
+				res.URL = httpURL
+				resp, hops, err = resp2, hops2, nil
+			}
+		}
+	}
+
 	if err != nil {
+		var gateErr *assetGateRedirectError
+		if errors.As(err, &gateErr) {
+			res.Allowed = false
+			res.BlockedReason = gateErr.Error()
+			return res
+		}
 		res.Error = err.Error()
 		return res
 	}
@@ -320,12 +459,43 @@ func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.As
 		return res
 	}
 	bodyStr := string(bodyBytes)
+	finalURL := normURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if finalURL != normURL {
+		res.FinalURL = finalURL
+	}
+	if len(hops) > 0 {
+		res.RedirectChain = hops
+	}
+
 	res.StatusCode = resp.StatusCode
 	res.ContentLength = int64(len(bodyBytes))
+	res.ContentType = strings.TrimSpace(resp.Header.Get("Content-Type"))
 	res.Location = strings.TrimSpace(resp.Header.Get("Location"))
 	res.Server = strings.TrimSpace(resp.Header.Get("Server"))
 	res.Title = extractHTMLTitle(bodyStr)
-	res.Technologies = detectResponseTechnologies(resp.Header, bodyStr)
+	res.Headers, res.CookieNames = extractCompactHeadersAndCookies(resp.Header)
+
+	var faviconBytes []byte
+	if opts.FetchFavicon {
+		if favURL := extractFaviconURL(finalURL, bodyStr); favURL != "" {
+			if okFav, _ := checkAssetGateForURL(as, taskID, favURL); okFav {
+				faviconBytes = fetchFaviconBytes(ctx, favURL, opts)
+			}
+		}
+	}
+
+	res.Technologies, res.Components, res.FaviconHash = fingerprintHTTPResponse(
+		resp.StatusCode,
+		resp.Proto,
+		resp.Header,
+		resp.TLS,
+		bodyBytes,
+		faviconBytes,
+	)
+
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		cert := resp.TLS.PeerCertificates[0]
 		seen := map[string]bool{}
@@ -337,11 +507,19 @@ func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.As
 		}
 	}
 
-	if persist && as != nil {
+	if opts.ProbeCommonPaths {
+		res.InterestingPaths = probeTargetCommonPaths(ctx, finalURL, as, taskID, opts)
+	}
+
+	if opts.Persist && as != nil {
 		sc := res.StatusCode
 		cl := res.ContentLength
+		persistURL := finalURL
+		if persistURL == "" {
+			persistURL = normURL
+		}
 		aid, uerr := as.UpsertHTTPService(db.UpsertHTTPServiceReq{
-			URL:           normURL,
+			URL:           persistURL,
 			Technologies:  res.Technologies,
 			StatusCode:    &sc,
 			ContentLength: &cl,
@@ -356,167 +534,98 @@ func probeOneInventoryTarget(ctx context.Context, client *http.Client, as *db.As
 	return res
 }
 
-// NewJSExtractTool constructs a read-only static endpoint & route extractor for
-// authorized web pages and JavaScript bundles. Every fetched page and linked
-// <script src> URL is checked against the task's asset intercept gate first.
-func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) actool.CoreTool {
-	return readTool(JSExtractToolName,
-		"前端 HTML/JS 路由与接口线索静态提取工具（最多 10 个入口 URL）：自动校验资产拦截闸门，抓取页面及同源/静态 JS 包，去重提取 API 路径、GraphQL/WebSocket 端点、常见查询参数名与前端公开环境变量键名。",
-		obj(map[string]any{
-			"urls": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": "string"},
-				"description": "待分析的页面或 JS 文件 URL 列表（最多 10 个）",
-			},
-			"follow_scripts": map[string]any{
-				"type":        "boolean",
-				"description": "可选：输入为 HTML 页面时是否自动抓取关联 <script src>（默认 true，最多 12 个）",
-			},
-		}, "urls"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
-				URLs          []string `json:"urls"`
-				FollowScripts *bool    `json:"follow_scripts"`
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf(fmt.Sprintf("invalid js_extract input: %v", err)), nil
-			}
-			if len(a.URLs) == 0 {
-				return actool.Errorf("urls 不能为空"), nil
-			}
-			if len(a.URLs) > jsExtractMaxTargets {
-				a.URLs = a.URLs[:jsExtractMaxTargets]
-			}
-			follow := a.FollowScripts == nil || *a.FollowScripts
-			proxyURL := ""
-			if proxyFn != nil {
-				proxyURL = proxyFn()
-			}
-			client := buildInventoryHTTPClient(proxyURL, reconProbeTimeout, true)
-
-			endpoints := map[string]bool{}
-			params := map[string]bool{}
-			configKeys := map[string]bool{}
-			fetched := make([]string, 0, len(a.URLs))
-			blocked := make([]string, 0)
-			errorsList := make([]string, 0)
-			seenURLs := map[string]bool{}
-			var bundleQueue []string
-
-			fetchAndParse := func(rawURL string, allowDiscoverScripts bool) {
-				normURL, err := normalizeTargetURL(rawURL)
-				if err != nil {
-					errorsList = append(errorsList, err.Error())
-					return
-				}
-				if seenURLs[normURL] {
-					return
-				}
-				seenURLs[normURL] = true
-				allowed, reason := checkAssetGateForURL(as, taskID, normURL)
-				if !allowed {
-					blocked = append(blocked, fmt.Sprintf("%s (%s)", normURL, reason))
-					return
-				}
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
-				if err != nil {
-					errorsList = append(errorsList, err.Error())
-					return
-				}
-				req.Header.Set("User-Agent", "BTERX-Inventory/1.0")
-				resp, err := client.Do(req)
-				if err != nil {
-					errorsList = append(errorsList, fmt.Sprintf("%s: %v", normURL, err))
-					return
-				}
-				bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, jsExtractMaxBodyBytes))
-				if closeErr := resp.Body.Close(); closeErr != nil {
-					log.Printf("[js_extract] close body %s: %v", normURL, closeErr)
-				}
-				if readErr != nil {
-					errorsList = append(errorsList, fmt.Sprintf("%s: %v", normURL, readErr))
-					return
-				}
-				fetched = append(fetched, normURL)
-				text := string(bodyBytes)
-				extractStaticJSArtifacts(text, endpoints, params, configKeys)
-
-				if allowDiscoverScripts && follow {
-					baseU, err := url.Parse(normURL)
-					if err == nil {
-						for _, m := range scriptSrcRe.FindAllStringSubmatch(text, 40) {
-							if len(bundleQueue) >= jsExtractMaxBundles {
-								break
-							}
-							src := strings.TrimSpace(m[1])
-							if src == "" || strings.HasPrefix(src, "data:") {
-								continue
-							}
-							ref, err := url.Parse(src)
-							if err != nil {
-								continue
-							}
-							resolved := baseU.ResolveReference(ref)
-							if resolved.Scheme != "http" && resolved.Scheme != "https" {
-								continue
-							}
-							if !seenURLs[resolved.String()] {
-								bundleQueue = append(bundleQueue, resolved.String())
-							}
-						}
-					}
-				}
-			}
-
-			for _, u := range a.URLs {
-				fetchAndParse(u, true)
-			}
-			for _, jsURL := range bundleQueue {
-				fetchAndParse(jsURL, false)
-			}
-
-			return jsonResult(map[string]any{
-				"fetched_count": len(fetched),
-				"fetched_urls":  fetched,
-				"endpoints":     sortedCappedKeys(endpoints, jsExtractMaxItemsPerCat),
-				"params":        sortedCappedKeys(params, jsExtractMaxItemsPerCat),
-				"config_keys":   sortedCappedKeys(configKeys, 40),
-				"blocked_urls":  blocked,
-				"errors":        errorsList,
-			})
-		})
+func fetchFaviconBytes(ctx context.Context, favURL string, opts reconProbeOpts) []byte {
+	fctx, cancel := context.WithTimeout(ctx, reconFaviconTimeout)
+	defer cancel()
+	client := buildGatedInventoryHTTPClient(opts.ProxyURL, reconFaviconTimeout, false, nil, 0, nil)
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, favURL, nil)
+	if err != nil {
+		return nil
+	}
+	applyOptionalRequestHeaders(req, opts.Headers, opts.Cookie)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Printf("[recon_probe] close favicon %s: %v", favURL, closeErr)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, reconFaviconMaxBytes))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	// Reject HTML 200 fallback pages disguised as favicon.ico.
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/html") {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	if bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<!doctype html")) || bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<html")) {
+		return nil
+	}
+	return data
 }
 
-func extractStaticJSArtifacts(text string, endpoints, params, configKeys map[string]bool) {
-	for _, m := range jsEndpointRe.FindAllStringSubmatch(text, 200) {
-		if len(m) >= 2 {
-			ep := strings.TrimSpace(m[1])
-			if ep != "" && !strings.HasSuffix(strings.ToLower(ep), ".png") && !strings.HasSuffix(strings.ToLower(ep), ".svg") {
-				endpoints[ep] = true
-			}
-		}
+func probeTargetCommonPaths(ctx context.Context, baseRawURL string, as *db.AssetStore, taskID int64, opts reconProbeOpts) []reconProbedPath {
+	baseU, err := url.Parse(baseRawURL)
+	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
+		return nil
 	}
-	for _, m := range jsFetchCallRe.FindAllStringSubmatch(text, 200) {
-		if len(m) >= 2 {
-			ep := strings.TrimSpace(m[1])
-			if ep != "" {
-				endpoints[ep] = true
-			}
+	origin := baseU.Scheme + "://" + baseU.Host
+	client := buildGatedInventoryHTTPClient(opts.ProxyURL, reconCommonPathTimeout, false, as, taskID, nil)
+	var out []reconProbedPath
+	for _, p := range reconCommonProbePaths {
+		full := origin + p
+		if ok, _ := checkAssetGateForURL(as, taskID, full); !ok {
+			continue
 		}
-	}
-	for _, m := range jsParamNameRe.FindAllStringSubmatch(text, 200) {
-		if len(m) >= 2 {
-			params[m[1]] = true
+		pctx, cancel := context.WithTimeout(ctx, reconCommonPathTimeout)
+		req, rerr := http.NewRequestWithContext(pctx, http.MethodGet, full, nil)
+		if rerr != nil {
+			cancel()
+			continue
 		}
-	}
-	for _, m := range jsConfigKeyRe.FindAllStringSubmatch(text, 100) {
-		if len(m) >= 2 {
-			configKeys[m[1]] = true
+		applyOptionalRequestHeaders(req, opts.Headers, opts.Cookie)
+		resp, derr := client.Do(req)
+		if derr != nil {
+			cancel()
+			continue
 		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, reconCommonPathMaxBytes))
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Printf("[recon_probe] close common path %s: %v", full, closeErr)
+		}
+		cancel()
+		if readErr != nil {
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {
+			continue
+		}
+		ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		// Skip generic SPA HTML catch-all for JSON endpoints.
+		if strings.HasSuffix(p, ".json") && strings.Contains(strings.ToLower(ct), "text/html") {
+			continue
+		}
+		out = append(out, reconProbedPath{
+			Path:        p,
+			StatusCode:  resp.StatusCode,
+			ContentType: ct,
+			Size:        int64(len(body)),
+		})
 	}
+	return out
 }
 
 func sortedCappedKeys(m map[string]bool, capN int) []string {
+	if len(m) == 0 {
+		return nil
+	}
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -553,6 +662,10 @@ func workerAvailableCLIHint(workDir string, inContainer bool) string {
 	if wordlists != "" {
 		parts = append(parts, "精简词典目录: "+wordlists)
 	}
-	parts = append(parts, "内置工具: recon_probe(批量探活指纹入库), js_extract(提取前端路由), cve_lookup(离线组件版本检索)")
+	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST路由/GraphQL/泄露线索提取)"
+	if ResolveAdvisoryIndexInfo(workDir).Ready {
+		builtinDesc += ", cve_lookup(离线组件版本检索)"
+	}
+	parts = append(parts, builtinDesc)
 	return "\n**工具箱速览**：" + strings.Join(parts, "；") + "。"
 }
