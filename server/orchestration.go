@@ -348,9 +348,9 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				}
 			}
 			// 共享的建后流程,与 HTTP 建任务(server.go createTask)复用同一段 launchTask:
-			// seed + 后台可见地做目标分解(第0轮/LLM步骤/逐条goal) + engine.Run。
-			// seed_first_intent 省略时智能判断:单目标默认 true,多资产清单(>=2 独立主机)自动 false 交由 Planner 首轮并行拆单。
-			s.launchTask(t, a.Description+" "+a.Goal, resolveSeedFirstIntentForTask(a.SeedFirstIntent, a.Description, a.Goal))
+			// seed + 后台可见地做目标分解(第0轮/LLM步骤/逐条goal + Goal 判定 worker_first/planner_first) + engine.Run。
+			// seed_first_intent 省略(nil)时交由第 0 轮 Goal Agent 结合附件清单/范围/目标数与代码硬护栏共同判定。
+			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
 }

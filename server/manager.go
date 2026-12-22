@@ -78,6 +78,7 @@ type Task struct {
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
+	seedFirstIntent      *bool // nil=auto(Goal+guardrails), true/false=explicit user override
 	llmMu                sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding /

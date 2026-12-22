@@ -77,11 +77,13 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	goalMu                   sync.Mutex // serializes the result of concurrent proof tools
-	GoalProven               bool       // true when prove_goal succeeded for at least one goal in this run
-	GoalMet          bool
-	Reason           string
-	writes           WriteCounts
+	goalMu              sync.Mutex // serializes the result of concurrent proof/goal tools
+	GoalProven          bool       // true when prove_goal succeeded for at least one goal in this run
+	GoalMet             bool
+	Reason              string
+	goalStartMode       string // optional worker_first | planner_first emitted by Goals agent
+	goalStartModeReason string
+	writes              WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -2130,19 +2132,31 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			"★优先批量:多个目标放进 goals 数组一次提交,返回 ids 与之等长同序(失败项 id=0,详情见 errors)。单条则省略 goals 直接给顶层 text。\n"+
 			"vulnclass 可选:对应漏洞类(如 SQLi/IDOR),业务逻辑类目标留空。目标是否达成由系统判定标记 met,本工具只负责新增。",
 		obj(map[string]any{
-			"goals":     map[string]any{"type": "array", "description": "【优先用这个】要新增的目标数组,按顺序处理。每个元素:text(必填,一个独立可验证的最终目标)+ vulnclass(可选)。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"text":      str("[单条] 一个独立可验证的最终目标"),
-			"vulnclass": str("[单条] 对应漏洞类(若明确),如 SQLi/IDOR;业务逻辑目标可留空"),
+			"goals":             map[string]any{"type": "array", "description": "【优先用这个】要新增的目标数组,按顺序处理。每个元素:text(必填,一个独立可验证的最终目标)+ vulnclass(可选)。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"text":              str("[单条] 一个独立可验证的最终目标"),
+			"vulnclass":         str("[单条] 对应漏洞类(若明确),如 SQLi/IDOR;业务逻辑目标可留空"),
+			"start_mode":        str("可选（仅目标拆解阶段使用）：worker_first=单目标单资产先派 1 个受限开路 Worker 抢跑一轮再交 Planner；planner_first=多资产/附件清单/网段/企业资产/多独立目标时跳过单 Worker 抢跑，直接由 Planner 首轮并行拆单"),
+			"start_mode_reason": str("可选：选择 worker_first 或 planner_first 的简短理由"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
 				return actool.Errorf("set_goals 未启用: ExplorationStore 未初始化"), nil
 			}
 			var a struct {
-				Goals    []goalItem `json:"goals"`
-				goalItem            // 单条模式:顶层 text/vulnclass
+				Goals           []goalItem `json:"goals"`
+				StartMode       string     `json:"start_mode"`
+				StartModeReason string     `json:"start_mode_reason"`
+				goalItem                   // 单条模式:顶层 text/vulnclass
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			if mode := normalizeGoalStartMode(a.StartMode); mode != "" {
+				t.goalMu.Lock()
+				t.goalStartMode = mode
+				t.goalStartModeReason = strings.TrimSpace(a.StartModeReason)
+				t.goalMu.Unlock()
+			}
 			batch := len(a.Goals) > 0
 			items := a.Goals
 			if !batch {

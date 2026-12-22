@@ -70,10 +70,47 @@ const goalsScopeTail = `
 - 若目标/描述中没有任何明确资产范围，则**不要**调用 add_task_scope。
 先用 add_task_scope 登记范围（如有），再调用 set_goals 提交目标。`
 
+// goalsDispatchTail is the code-owned tail teaching the Goals decomposer to
+// choose between single-worker fast start (worker_first) and immediate Planner
+// parallel fan-out (planner_first) in set_goals without an extra LLM round.
+const goalsDispatchTail = `
+
+**启动策略判定（随 set_goals 一并填写 start_mode / start_mode_reason）**：
+完成约束、范围与目标拆解后，根据任务规模在 ` + "`set_goals`" + ` 中同时给出 ` + "`start_mode`" + `：
+- ` + "`worker_first`" + `：仅单一明确目标且单一资产/服务入口（适合先派 1 个受限开路 Worker 抢跑一轮，再交 Planner 接管）。
+- ` + "`planner_first`" + `：只要存在 ≥2 个独立主机/URL/IP（包括上传附件中的资产清单、CIDR 网段、通配/根域多子系统或关联企业多资产）、拆出 ≥2 个独立最终目标、或任务需要多路线并行协同，就选 ` + "`planner_first`" + `，跳过单 Worker 抢跑直接由 Planner 首轮并行拆单。`
+
+const (
+	StartModeAuto         = ""
+	StartModeWorkerFirst  = "worker_first"
+	StartModePlannerFirst = "planner_first"
+)
+
+func normalizeGoalStartMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case StartModeWorkerFirst, "worker", "seed", "seed_first":
+		return StartModeWorkerFirst
+	case StartModePlannerFirst, "planner", "plan_first":
+		return StartModePlannerFirst
+	default:
+		return StartModeAuto
+	}
+}
+
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
 	Text      string `json:"text"`
 	VulnClass string `json:"vulnclass,omitempty"`
+}
+
+// GoalDecomposeResult captures both the decomposed goals and the round-0
+// startup dispatch recommendation produced by the Goals agent.
+type GoalDecomposeResult struct {
+	Goals           []GoalSpec
+	StartMode       string // "" | "worker_first" | "planner_first"
+	StartModeReason string
+	AttachmentHosts int
+	AttachmentFiles int
 }
 
 // DecomposeGoals asks the LLM to break a pentest task goal into discrete,
@@ -112,8 +149,20 @@ func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, d
 // letting the caller own provider selection/failover. maxTokens is the profile's
 // per-reply output cap (0 = send none).
 func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) []GoalSpec {
+	return DecomposeGoalsDetailed(ctx, prov, dataDir, goalText, desc, as, ts, taskID, nonStreaming, maxTokens, emit).Goals
+}
+
+// DecomposeGoalsDetailed runs the round-0 Goals agent (constraints, scope/uploads,
+// goals, and startup dispatch recommendation) and returns both decomposed goals and
+// structured start_mode metadata for post-goal engine dispatch.
+func DecomposeGoalsDetailed(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) GoalDecomposeResult {
+	attReport := ExtractUploadedScopeSources(dataDir, desc)
+	res := GoalDecomposeResult{
+		AttachmentHosts: attReport.TotalAttachmentHosts,
+		AttachmentFiles: len(attReport.Files),
+	}
 	if prov == nil {
-		return nil
+		return res
 	}
 	// 目标拆解是一次性调用：不挂 transcript store，所以 agentcore 不会往 ctx 上挂
 	// session id（它只在有 writer 时才挂，见 agentcore.Prompt）。而按 session-id 头
@@ -135,17 +184,20 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints 始终可用(不依赖 asset store):正文已含「先抽操作约束再拆目标」这步
 	// (可在 agent 编辑页改措辞),这里只需接上工具。
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
+	scopeSourceText := attReport.CombinedText
 	parsedEntries, nonHostProse, parsedSummary := parseLargeHostList(desc)
 	hasLargeHostList := len(parsedEntries) >= autoScopeLargeListMinHosts
 	if as != nil && taskID > 0 {
 		tools = append(tools,
 			tsx.addTaskScope(),
-			tsx.parseScopeTargetsTool(desc),
-			tsx.batchImportScopeTool(desc),
+			tsx.parseScopeTargetsTool(scopeSourceText),
+			tsx.batchImportScopeTool(scopeSourceText),
 		)
 		sys += goalsScopeTail
-		sys += "\n- **批量目标小工具（按需调用，由你决策）**：当任务描述包含大批量主机/URL/IP/CIDR 清单时，先调 `parse_scope_targets` 核查解析预览与文字约束，确认后调 `batch_import_scope`（可在 `exclude_hosts` 排除禁止测试的主机）一次性批量登记范围，无需逐条手抄 `add_task_scope`。"
+		sys += "\n- **批量目标小工具（按需调用，由你决策）**：当任务描述或上传的文本附件包含大批量主机/URL/IP/CIDR 清单时，先调 `parse_scope_targets` 核查解析预览与文字约束，确认后调 `batch_import_scope`（可在 `exclude_hosts` 排除禁止测试的主机）一次性批量登记范围，无需逐条手抄 `add_task_scope`。"
 	}
+	sys += goalsDispatchTail
+
 	userMsg := "任务目标：\n" + goalText
 	if hasLargeHostList && as != nil && taskID > 0 {
 		var descBuf strings.Builder
@@ -155,10 +207,31 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		}
 		descBuf.WriteString("[任务描述中包含大批量主机/目标清单：")
 		descBuf.WriteString(parsedSummary)
-		descBuf.WriteString("。框架未擅自写库——请先核对上方文字约束，再按需调用 `parse_scope_targets` 核查并用 `batch_import_scope(exclude_hosts=[...])` 一次性批量登记范围，随后调用 `set_goals` 提交最终目标。]")
+		descBuf.WriteString("。框架未擅自写库——请先核对上方文字约束，再按需调用 `parse_scope_targets` 核查并用 `batch_import_scope(exclude_hosts=[...])` 一次性批量登记范围，随后调用 `set_goals` 提交最终目标与 start_mode。]")
 		userMsg += "\n\n任务描述（背景信息，大批量纯主机清单已折叠，供小工具直接读取）：\n" + descBuf.String()
 	} else if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\n任务描述（背景信息，可能含靶标范围/数量要求/交战说明；仅供参考，不要臆造其中未提及的内容）：\n" + d
+	}
+	if attSummary := attReport.FormatForPrompt(); attSummary != "" {
+		userMsg += "\n\n" + attSummary
+	}
+	if as != nil && taskID > 0 {
+		if existingScopes, err := as.ListTaskScopeWithSources(taskID); err == nil && len(existingScopes) > 0 {
+			var scopeNote []string
+			for _, sc := range existingScopes {
+				if sc.Kind == "company" {
+					scopeNote = append(scopeNote, "企业:"+sc.CompanyName)
+				} else if sc.Value != "" {
+					scopeNote = append(scopeNote, sc.Kind+":"+sc.Value)
+				}
+				if len(scopeNote) >= 10 {
+					break
+				}
+			}
+			if len(scopeNote) > 0 {
+				userMsg += fmt.Sprintf("\n\n[当前任务已预关联范围/企业共 %d 条：%s]", len(existingScopes), strings.Join(scopeNote, ", "))
+			}
+		}
 	}
 	// Use captureRun so every LLM step is emitted as an activity record (visible in
 	// the plan tab under the round-0 marker). Falls back gracefully when emit is nil.
@@ -179,10 +252,14 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		NonStreaming: nonStreaming, // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    maxTokens,    // 0 = 不发上限,由服务端默认值决定
 	}, userMsg, captureEmit)
+	tsx.goalMu.Lock()
+	res.StartMode = tsx.goalStartMode
+	res.StartModeReason = tsx.goalStartModeReason
+	tsx.goalMu.Unlock()
 	// set_goals persisted the goals directly; read them back so the caller sees what
 	// was written (empty slice ⇒ the LLM produced nothing ⇒ caller falls back).
 	if ts == nil {
-		return nil
+		return res
 	}
 	nodes, _ := ts.ListByKind(db.KindGoal, 10000)
 	var out []GoalSpec
@@ -191,12 +268,15 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			Text      string `json:"text"`
 			VulnClass string `json:"vulnclass"`
 		}
-		_ = json.Unmarshal(n.Payload, &p)
+		if err := json.Unmarshal(n.Payload, &p); err != nil {
+			continue
+		}
 		if strings.TrimSpace(p.Text) != "" {
 			out = append(out, GoalSpec{Text: p.Text, VulnClass: p.VulnClass})
 		}
 	}
-	return out
+	res.Goals = out
+	return res
 }
 
 const (

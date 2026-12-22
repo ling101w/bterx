@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -20,23 +21,170 @@ type goalSpec struct {
 
 // launchTask runs the shared post-creation sequence for a task created via ANY
 // path (HTTP createTask 或 orchestration spawn_task),避免两处复制粘贴:
-//  1. seed 根资产,喂给事件驱动 loop;
-//  2. 可选种子意图,worker 免等首轮 planner 直接开跑;
-//  3. 后台异步做目标分解(发「第 0 轮目标拆解」round + LLM 分解步骤 + 逐条 goal,页面可见),
-//     分解完再 engine.Run —— 引擎在 goal 节点就绪后才启动,避免 planner 抢在 goal 之前跑的竞态。
+//  1. seed 根资产并保存用户的 seed_first_intent 显式覆盖(如有);
+//  2. 后台异步做目标分解(第 0 轮 Goal Agent 抽约束/解析附件与范围/拆目标/判定启动策略),
+//     分解完再按「用户覆盖 > 多资产硬护栏 > Goal 判定」决定是否下发受限种子意图,
+//     最后启动 engine.Run —— 确保 Planner 与 Worker 永远在目标和范围就绪后启动。
 //
 // 异步(goroutine)所以调用方立即返回,两条路径行为一致:秒建任务、后台拆目标。
-func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
+func (s *Server) launchTask(t *Task, seedText string, seedFirstIntentOverride *bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	s.storeSeedFirstIntentOverride(t, seedFirstIntentOverride)
 	s.seed(t, seedText)
-	if seedFirstIntent {
-		s.seedFirstIntent(t)
-	}
 	s.engine.decInflight(t.ID)
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
+	}
+}
+
+func (s *Server) storeSeedFirstIntentOverride(t *Task, override *bool) {
+	if t == nil {
+		return
+	}
+	t.lifecycleMu.Lock()
+	if override == nil {
+		t.seedFirstIntent = nil
+	} else {
+		v := *override
+		t.seedFirstIntent = &v
+	}
+	t.lifecycleMu.Unlock()
+
+	if override == nil || t.Store == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	originID, err := t.Store.OriginFactID()
+	if err != nil || originID <= 0 {
+		return
+	}
+	patch, err := json.Marshal(map[string]any{"seed_first_intent_override": *override})
+	if err != nil {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || $1::jsonb WHERE id = $2`, string(patch), originID); err != nil {
+		log.Printf("[seed] task %s 持久化 seed_first_intent_override 失败: %v", t.ID, err)
+	}
+}
+
+func (s *Server) loadSeedFirstIntentOverride(t *Task) *bool {
+	if t == nil {
+		return nil
+	}
+	t.lifecycleMu.RLock()
+	inMem := t.seedFirstIntent
+	t.lifecycleMu.RUnlock()
+	if inMem != nil {
+		v := *inMem
+		return &v
+	}
+	if t.Store == nil {
+		return nil
+	}
+	originID, err := t.Store.OriginFactID()
+	if err != nil || originID <= 0 {
+		return nil
+	}
+	originNode, err := t.Store.GetNode(originID)
+	if err != nil || originNode == nil || len(originNode.Payload) == 0 {
+		return nil
+	}
+	var payload struct {
+		Override *bool `json:"seed_first_intent_override"`
+	}
+	if err := json.Unmarshal(originNode.Payload, &payload); err != nil || payload.Override == nil {
+		return nil
+	}
+	v := *payload.Override
+	t.lifecycleMu.Lock()
+	t.seedFirstIntent = &v
+	t.lifecycleMu.Unlock()
+	return &v
+}
+
+// resolvePostGoalSeedIntent decides after round-0 Goals decomposition whether
+// to seed one bounded fast-start Worker intent (worker_first=true) or wake
+// Planner immediately for multi-lane parallel dispatch (planner_first=false).
+// Precedence: explicit user override > objective multi-asset/multi-goal guardrails
+// > Goal Agent semantic start_mode > single-target worker_first default.
+func (s *Server) resolvePostGoalSeedIntent(t *Task, goalRes agent.GoalDecomposeResult) (bool, string) {
+	if t == nil {
+		return false, "任务上下文缺失"
+	}
+	if ov := s.loadSeedFirstIntentOverride(t); ov != nil {
+		if *ov {
+			return true, "用户显式强制先跑 Worker"
+		}
+		return false, "用户显式强制先跑 Planner"
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if s.m != nil && s.m.Assets() != nil && taskID > 0 {
+		as := s.m.Assets()
+		if scopes, err := as.ListTaskScopeWithSources(taskID); err == nil && len(scopes) > 0 {
+			seen := make(map[string]bool, len(scopes))
+			hasCompany := false
+			for _, sc := range scopes {
+				switch sc.Kind {
+				case "cidr":
+					return false, fmt.Sprintf("任务范围包含 CIDR 网段 %s，首轮直接交由 Planner 并行拆单", sc.Net)
+				case "company":
+					hasCompany = true
+				default:
+					val := strings.ToLower(strings.TrimSpace(sc.Domain))
+					if val == "" {
+						val = strings.ToLower(strings.TrimSpace(sc.Net))
+					}
+					if val == "" {
+						val = strings.ToLower(strings.TrimSpace(sc.Value))
+					}
+					if val != "" {
+						seen[sc.Kind+"|"+val] = true
+					}
+				}
+			}
+			if len(seen) >= 2 {
+				return false, fmt.Sprintf("任务范围已登记 %d 个独立目标，首轮直接交由 Planner 并行拆单", len(seen))
+			}
+			if hasCompany || len(t.CompanyIDs) > 0 {
+				if len(t.CompanyIDs) >= 2 {
+					return false, fmt.Sprintf("任务关联了 %d 个企业范围，首轮直接交由 Planner 并行拆单", len(t.CompanyIDs))
+				}
+				if cov, covErr := as.TaskCoverageWithSources(taskID); covErr == nil && cov != nil && cov.Denominator >= 2 {
+					return false, fmt.Sprintf("关联企业范围包含 %d 个资产，首轮直接交由 Planner 并行拆单", cov.Denominator)
+				}
+			}
+		}
+	}
+
+	attHosts := goalRes.AttachmentHosts
+	if attHosts == 0 && s.m != nil && strings.TrimSpace(s.m.dir) != "" {
+		attHosts = agent.ExtractUploadedScopeSources(s.m.dir, t.Description).TotalAttachmentHosts
+	}
+	if attHosts >= 2 {
+		return false, fmt.Sprintf("上传文本附件解析出 %d 个独立目标，首轮直接交由 Planner 并行拆单", attHosts)
+	}
+	if len(agent.ExtractTargetHosts(t.Description+"\n"+t.Goal, 2)) >= 2 {
+		return false, "任务描述/目标包含 ≥2 个独立主机，首轮直接交由 Planner 并行拆单"
+	}
+	if len(goalRes.Goals) >= 2 {
+		return false, fmt.Sprintf("第 0 轮拆解出 %d 条独立目标，首轮直接交由 Planner 并行拆单", len(goalRes.Goals))
+	}
+
+	switch goalRes.StartMode {
+	case agent.StartModePlannerFirst:
+		if goalRes.StartModeReason != "" {
+			return false, "Goal Agent 判定先跑 Planner：" + goalRes.StartModeReason
+		}
+		return false, "Goal Agent 判定首轮直接由 Planner 拆单"
+	case agent.StartModeWorkerFirst:
+		if goalRes.StartModeReason != "" {
+			return true, "Goal Agent 判定先跑 1 轮受限 Worker：" + goalRes.StartModeReason
+		}
+		return true, "Goal Agent 判定单目标先跑 1 轮受限 Worker"
+	default:
+		return true, "单目标默认先跑 1 轮受限 Worker（100 步 / 15m），完成后交 Planner"
 	}
 }
 
@@ -47,19 +195,37 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "第 0 轮目标拆解"})
-	goals := s.createGoals(ctx, t, func(r db.Activity) {
+	goalRes := s.createGoalsDetailed(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	for _, g := range goals {
+	for _, g := range goalRes.Goals {
 		summary := g.Text
 		if g.VulnClass != "" {
 			summary = fmt.Sprintf("[%s] %s", g.VulnClass, g.Text)
 		}
 		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: summary})
 	}
+	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return
+	}
+
+	useWorkerFirst, modeReason := s.resolvePostGoalSeedIntent(t, goalRes)
+	if useWorkerFirst {
+		if hasActive, err := t.Store.HasActiveIntent(); err == nil && !hasActive {
+			s.seedFirstIntent(t)
+		}
+		msg := "[启动策略] worker_first：" + modeReason
+		log.Printf("[seed] task %s %s", t.ID, msg)
+		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: msg, Detail: msg})
+	} else {
+		msg := "[启动策略] planner_first：" + modeReason
+		log.Printf("[seed] task %s %s", t.ID, msg)
+		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: msg, Detail: msg})
+	}
+
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
@@ -427,14 +593,22 @@ func (s *Server) reviveTask(t *Task) {
 // Returns the seeded specs so callers can emit activity records for them.
 // emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
+	res := s.createGoalsDetailed(ctx, t, emit)
+	specs := make([]goalSpec, 0, len(res.Goals))
+	for _, g := range res.Goals {
+		specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})
+	}
+	return specs
+}
+
+func (s *Server) createGoalsDetailed(ctx context.Context, t *Task, emit func(db.Activity)) agent.GoalDecomposeResult {
 	if t == nil {
-		return nil
+		return agent.GoalDecomposeResult{}
 	}
 	// Use the SAME LLM the task runs on (its pinned profile, else the active profile),
 	// NOT agent.FromEnv() — the LLM is configured via the UI (DB profile), not env vars,
 	// so FromEnv returned empty and every task silently fell back to the crude rule
 	// splitter (which shredded URLs / made meaningless 2-way splits).
-	var specs []goalSpec
 	var as *db.AssetStore
 	if s.m != nil {
 		as = s.m.Assets()
@@ -442,14 +616,16 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	res := agent.DecomposeGoalsDetailed(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
 	s.engine.EndLLMCall(t.ID)
-	for _, g := range decomposed {
+	cleaned := make([]agent.GoalSpec, 0, len(res.Goals))
+	for _, g := range res.Goals {
 		if strings.TrimSpace(g.Text) != "" {
-			specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})
+			cleaned = append(cleaned, g)
 		}
 	}
-	if len(specs) == 0 {
+	res.Goals = cleaned
+	if len(res.Goals) == 0 {
 		// No decomposed goals (LLM error / no provider): use the raw task goal verbatim
 		// as a single goal so the task still has something to judge against. This is the
 		// only path that writes here — decomposed goals are already persisted by the tool.
@@ -458,10 +634,12 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			origin, _ := t.Store.OriginFactID()
 			id, _ := t.Store.AddNode(db.KindGoal, map[string]any{"text": g}, 0, "open", "system", nil)
 			if origin > 0 && id > 0 {
-				_ = t.Store.Link(origin, db.RelSpawns, id) // goal descends from the task root (origin fact)
+				if linkErr := t.Store.Link(origin, db.RelSpawns, id); linkErr != nil {
+					log.Printf("[goals] task %s 关联兜底目标失败: %v", t.ID, linkErr)
+				}
 			}
-			specs = []goalSpec{{Text: g}}
+			res.Goals = []agent.GoalSpec{{Text: g}}
 		}
 	}
-	return specs
+	return res
 }

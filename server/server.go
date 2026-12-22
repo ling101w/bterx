@@ -1872,15 +1872,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
-	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
-	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
+	// 共享的建后流程(seed + 后台目标分解 + Goal 判定启动策略 + engine.Run),与 spawn_task 复用同一段。
+	// launchTask 内部异步,不阻塞 UI —— 目标分解与首轮启动策略判定在后台可见地进行。
 	if schedule == nil || schedule.StartImmediately {
-		seedIntent := resolveSeedFirstIntentForTask(req.SeedFirstIntent, req.Description, req.Goal)
-		if req.SeedFirstIntent == nil && !seedIntent {
-			log.Printf("[seed] task %s: 检测到多个独立目标主机，自动关闭种子意图交由 Planner 首轮直接并行拆单", t.ID)
-		}
-		s.launchTask(t, req.Description+" "+req.Goal, seedIntent)
+		s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent)
 	} else {
+		s.storeSeedFirstIntentOverride(t, req.SeedFirstIntent)
+		s.seed(t, req.Description+" "+req.Goal)
 		s.engine.Pause(t.ID, agent.AbortPausedBySchedule)
 	}
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))

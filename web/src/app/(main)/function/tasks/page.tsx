@@ -4080,9 +4080,9 @@ function CreateTaskSheet({
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
-  const [seedFirstIntent, setSeedFirstIntent] = React.useState(true); // 单目标默认开启；检测到多资产清单(>=2独立主机)自动关闭交由 Planner 并行拆单
-  const [seedFirstIntentTouched, setSeedFirstIntentTouched] =
-    React.useState(false);
+  const [startMode, setStartMode] = React.useState<
+    "auto" | "worker_first" | "planner_first"
+  >("auto"); // auto=交给 Goal Agent 结合目标/附件/范围判定；也可手动强制指定先跑 Worker 或先跑 Planner
   const [shareGlobalAssets, setShareGlobalAssets] = React.useState(false);
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [workerCount, setWorkerCount] = React.useState(""); // 本任务 Worker 数;空/0=用全局默认
@@ -4107,50 +4107,6 @@ function CreateTaskSheet({
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
-
-  // Auto-toggle seed_first_intent based on target host count unless user manually overrides it.
-  React.useEffect(() => {
-    if (seedFirstIntentTouched) return;
-    const text = `${description}\n${goal}`;
-    const hosts = new Set<string>();
-    const nonHostExt = new Set([
-      "json", "js", "ts", "tsx", "jsx", "py", "go", "sh", "md", "txt",
-      "html", "htm", "css", "xml", "yaml", "yml", "log", "csv", "sql",
-      "png", "jpg", "jpeg", "gif", "svg", "pdf", "zip", "tar", "gz",
-      "php", "jsp", "asp", "aspx", "map", "pem", "crt", "key", "env",
-    ]);
-    for (const m of text.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)) {
-      const h = (m[1] || "").toLowerCase().replace(/^\*\./, "");
-      if (h) hosts.add(h);
-      if (hosts.size >= 2) break;
-    }
-    if (hosts.size < 2) {
-      for (const rawTok of text.split(/[\s,;|"'<>()\[\]{}，。；、]+/)) {
-        const tok = rawTok
-          .replace(/^https?:\/\//i, "")
-          .split("/")[0]
-          .replace(/:\d{1,5}$/, "")
-          .replace(/^\*\./, "")
-          .toLowerCase();
-        if (!tok || !tok.includes(".")) continue;
-        const parts = tok.split(".");
-        const last = parts[parts.length - 1] || "";
-        const isIPv4 =
-          parts.length === 4 &&
-          parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255) &&
-          Number(parts[0]) > 0;
-        const isDomain =
-          parts.every((p) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p)) &&
-          /^[a-z]{2,16}$/.test(last) &&
-          !nonHostExt.has(last);
-        if (isIPv4 || isDomain) {
-          hosts.add(tok);
-          if (hosts.size >= 2) break;
-        }
-      }
-    }
-    setSeedFirstIntent(hosts.size < 2);
-  }, [description, goal, seedFirstIntentTouched]);
 
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
@@ -4220,7 +4176,10 @@ function CreateTaskSheet({
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
         timeoutSeconds: timeoutSec,
-        seedFirstIntent: seedFirstIntentTouched ? seedFirstIntent : undefined,
+        seedFirstIntent:
+          startMode === "auto"
+            ? undefined
+            : startMode === "worker_first",
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         shareGlobalAssets,
@@ -4242,8 +4201,7 @@ function CreateTaskSheet({
       setLLMProfileIDs([]);
       setTimeoutMin("");
       setHeartbeatMin("10");
-      setSeedFirstIntent(true);
-      setSeedFirstIntentTouched(false);
+      setStartMode("auto");
       setCoverageEnabled(true);
       setShareGlobalAssets(false);
       setWorkerCount("");
@@ -4666,23 +4624,34 @@ function CreateTaskSheet({
                   </p>
                 </div>
                 <div className="grid gap-2">
-                  <label
-                    htmlFor="seed-first-intent"
-                    className="flex items-center gap-2 text-sm"
+                  <Label htmlFor="start-mode">首轮启动策略</Label>
+                  <Select
+                    value={startMode}
+                    onValueChange={(v) =>
+                      setStartMode(
+                        v as "auto" | "worker_first" | "planner_first",
+                      )
+                    }
                   >
-                    <Checkbox
-                      id="seed-first-intent"
-                      checked={seedFirstIntent}
-                      onCheckedChange={(v) => {
-                        setSeedFirstIntentTouched(true);
-                        setSeedFirstIntent(!!v);
-                      }}
-                    />
-                    直接下发首个意图（描述+目标）
-                  </label>
+                    <SelectTrigger id="start-mode" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">
+                        自动（由 Goal Agent 判定 · 推荐）
+                      </SelectItem>
+                      <SelectItem value="worker_first">
+                        强制先跑 Worker（直接下发首个种子意图）
+                      </SelectItem>
+                      <SelectItem value="planner_first">
+                        强制先跑 Planner（跳过种子意图直接规划）
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
                   <p className="text-muted-foreground text-xs">
-                    单目标默认开启（worker 免等首轮规划直接开跑）；检测到 ≥2 个不同域名/IP
-                    的多资产清单时自动关闭，交由 planner 首轮直接并行拆单。手动勾选/取消后以你的选择为准。
+                    默认「自动」：第 0 轮 Goal Agent 拆解目标、解析上传的文本资产清单与关联企业范围后决定——单目标先由
+                    1 个受限 Worker 抢跑一轮再交 Planner；多资产（含附件清单/网段/企业资产）或多独立目标直接由
+                    Planner 首轮并行拆单。
                   </p>
                 </div>
                 <div className="grid gap-2">
