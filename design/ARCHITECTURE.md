@@ -1,6 +1,6 @@
-# BTERX 当前系统架构（v2.2 · 自定预算 + 退役 WORKPAD/Reviewer + 修复 Dreamer + 快模型冷图压缩 + 同源防拆洞）
+# BTERX 当前系统架构（`design-v2.6` · 统一指挥官 + 动态预算/续时边界 + 事务迁移与并发加固）
 
-> **权威性声明**：本文件严格对应 `v2.2` 标签时刻的真实代码实现，每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
+> **权威性声明**：本文件严格对应 `design-v2.6`（含 `CHG-004` 工程加固与清理）时刻的真实代码实现，每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
 
 ## 1. 整体架构图
 
@@ -97,13 +97,14 @@ stateDiagram-v2
 | 目录 / 文件 | 核心职责 | 关键入口符号 |
 |---|---|---|
 | `cmd/artex/` | 入口与版本注入（构建须加 `-tags embedui`） | `main` |
-| `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账 | `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
-| `server/engine.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收 | `Run`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账、优雅关闭排空后台 goroutine（`INV-013`） | `New`, `Close`, `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
+| `server/logsink.go` & `server/broadcast.go` | 实时日志/事件订阅广播（发送与退订关闭统一在互斥锁内同步，`INV-013`） | `logSinkT.add`, `logSinkT.subscribe`, `broadcaster` |
+| `server/engine.go` & `server/engine_timeout.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收、动态续时次数硬顶（≤2 次）、全局排空停止 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
 | `agent/compaction.go` & `server/task_llm.go` | 冷图后台分批压缩（优先快模型、`maxBlocksPerRun=6`、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
 | `server/supervisor_probe.go` | 零成本内存遥测、单行进展与工具预算透出、WAF 冷却、复查闹钟 | `intentTelemetry.observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner` |
 | `server/pi_llm_proxy.go` | Pi 子进程本地 Go LLM 代理、并发闸门、429 退避、配额切换 | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
-| `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + UTF-8 安全截断 + `lastMaxFactID` 触发 + 严格原文引用校验） | `maybeTriggerDreamer`, `truncateUTF8Bytes`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
-| `server/orchestration.go` | Agent/Tool/Prompt 种子与一次性迁移（V2.2 标志 `v11`/`v8` + 停用实验性 `reviewer`） | `seedSRCPlannerTools`, `reseedPlannerPrompt`, `reseedWorkerPrompt` |
+| `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + UTF-8 安全截断 + `lastMaxFactID` 触发 + `Thinking: "disabled"`/`MaxTokens 4096→8192` + `v2.5` 逐条宽容过滤） | `maybeTriggerDreamer`, `truncateUTF8Bytes`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
+| `db/migrations.go` & `server/orchestration.go` | 事务型一次性启动迁移框架（`pg_advisory_xact_lock` + 失败整事务回滚且不落 flag，`INV-014`）、Agent/Tool/Prompt 种子（当前标志 `src_planner_funnel_v15`） | `DB.RunOnceMigration`, `MigrationTx`, `Server.runOnceMigration`, `seedSRCPlannerTools` |
 | `agent/goals.go` | 目标拆解与轻量小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go` & `agent/planner_policy.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook | `plannerDefaultTmpl`, `plannerToolNames`, `plannerRoundPolicy` |
 | `agent/planner_memo.go` | 零工具极简三段备忘 `<planner_memo>` 与 `PARKED:` 唤醒 | `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
@@ -118,11 +119,6 @@ stateDiagram-v2
 | `guard/` & `intercept/` | 范围守卫、静态 Shell/Python 分析与模型 Judge 审查 | `Guard`, `Interceptor` |
 | `db/` | PostgreSQL 表结构与探索/资产/流量/配置存储 | `db/schema.sql`, `ExplorationStore`, `AssetStore` |
 
-## 5. 原仓库旧文档（`docs/`）与当前实现的差异清单
+## 5. 文档与扩展归档说明（`CHG-004`）
 
-| 旧文档位置 | 旧文档描述 | `v2` 实际代码实现 |
-|---|---|---|
-| `docs/supervisor.md` | 称 Planner 使用 `triage_assets`、`update_playbook` 与 `get_worker_workpad` | 三者均已退场；改为极简三段 `<planner_memo>` + `last_progress_note` + `briefs/` |
-| `docs/architecture.md` | 仍列 `chain_reviewer` | `chain_reviewer` 已停用并由后台 `Dreamer` 接替；V2 曾试水的独立 `reviewer` 亦已按 `ADR-006` 退役 |
-| `docs/worker-runtime-and-mechanisms.md` | 称默认关闭全量 MITM、`seed_first_intent` 无条件为 `true` | 默认全量 MITM（设置可切回按需）；多主机自动关闭 `seed_first_intent`；Pi 与 Norma 双运行时均保留 |
-| `docs/model-constraints.md` | 称 `record_fact` 一律直接写 `confirmed` | 缺证据的 `observed` 或高影响事实写入口自动降级为 `unverified` |
+仓库早期 `docs/` 目录与外置 Python 扩展 `extensions/`（`experience/` 跨任务文本 RAG、`chain-review/` 旧版链路复盘）已在 [CHG-004](changes/CHG-004-v2.6-hardening-and-cleanup.md) 中连同耦合胶水代码一并移除；`design/` 目录现为项目唯一权威设计文档源。

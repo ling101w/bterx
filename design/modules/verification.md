@@ -33,7 +33,7 @@ flowchart LR
 ## 4. 上下游依赖关系
 
 - **上游**：`agent/tools.go` (`addFinding`)、`agent/finding_dedup_hint.go`、`traffic/`（MITM 录制与存储）、`server/triggers.go`（`report_finding` 触发器）
-- **下游**：`db/finding_traffic.go`、`server/finding_report.go`、`server/finding_retests.go`、`server/finding_cases.go`、经验整理 Agent（`experience_curator`）
+- **下游**：`db/finding_traffic.go`、`server/finding_report.go`、`server/finding_retests.go`、`server/finding_cases.go`
 
 ## 5. 核心实现映射
 

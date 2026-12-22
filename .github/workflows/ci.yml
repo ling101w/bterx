@@ -1,0 +1,120 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - docs/design-git
+      - "feat/**"
+      - "fix/**"
+      - "exp/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test:
+    name: Go vet & -race tests (PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bterx_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d bterx_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run unit & PostgreSQL integration tests with -race
+        env:
+          ARTEX_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/bterx_ci?sslmode=disable
+        run: go test -p 1 -race -count=1 ./...
+
+  golangci-lint:
+    name: golangci-lint (incremental on new changes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2
+          only-new-issues: true
+          args: --timeout=5m
+
+  web-and-embedui:
+    name: Web check/build & embedui Go build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Biome check on changed frontend files
+        working-directory: web
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            npx biome check --changed --since="origin/${BASE_REF}" --no-errors-on-unmatched
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            npx biome check --changed --since="$BEFORE_SHA" --no-errors-on-unmatched
+          else
+            echo "Skipping incremental biome check (no base ref)"
+          fi
+      - name: Build static frontend
+        working-directory: web
+        run: npm run build:static
+      - name: Stage static WebUI into server/webui/dist
+        run: |
+          rm -rf server/webui/dist
+          mkdir -p server/webui/dist
+          cp -a web/out/. server/webui/dist/
+      - name: Build embedui binary (INV-012)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -tags embedui \
+            -ldflags="-s -w -X main.version=ci-${GITHUB_SHA::7}" \
+            -o artex ./cmd/artex
+          ./artex -h
