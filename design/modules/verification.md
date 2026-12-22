@@ -48,3 +48,12 @@ flowchart LR
 
 - **关联不变量**：`INV-006`、`INV-008`、`INV-009`
 - **当前能力边界**：`verify_poc` 依赖明确构造的验证规约，复杂多步状态机业务逻辑漏洞仍需下游 Retester 或人工结合完整复现包核验。
+
+## 7. TODO：异步 Finding Verifier（误报筛查与组合利用联动）
+
+> **状态**：`TODO（尚未实现）` — 当前 `report_finding` 落库后直接触发 `Reporter` 写报告，`retester` 仅支持人工手动触发。
+
+- [ ] **插入异步筛查层（不阻塞 Worker）**：将下游链路升级为 `Worker.report_finding(pending)` → `Finding Verifier（异步）` → `仅 confirmed 触发 Reporter 写报告与推送`，通过配置开关按需启用，复用 `findings.status`、`verify_poc`、`finding_retests` 与 `finding_cases`。
+- [ ] **第 1 层 · 纯 Go 确定性快筛（0 Token）**：同源 IP/端点/漏洞类自动归并 `duplicate`；对支持的类型自动跑 `evidence/verifier.go` 正负对照，秒杀 SPA 200 壳、占位符密钥与时间抖动假阳性。
+- [ ] **第 2 层 · 轻量证伪型 Agent（硬上限 6~8 步 / 90s）**：独立上下文以“先假设误报、尝试推翻”执行，独立小并发（`1~2`）防抢占主循环配额；输出 `confirmed` / `duplicate` / `false_positive` / `inconclusive` 四态（仅拿到确凿证伪依据才判 `false_positive`，防误杀真洞）。
+- [ ] **双向回写 Planner & 收窄 Dreamer 职责**：`confirmed` 顺手提取利用原语（`primitive`）与跨洞/跨资产组合机会（`chain_opportunity`），命中即发幂等 `verifier_chain_hint` 唤醒 Planner（Verifier 自身不深挖组合链）；`false_positive` 同步降级节点并附 1 句证伪原因避免 Planner 误判达标；Dreamer 专注无洞期全局拾遗、事实冲突与换面建议。

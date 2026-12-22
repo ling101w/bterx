@@ -18,6 +18,12 @@
 ## 2. 当前待办清单
 
 - [ ] **完成 `design-v2.6.2` 过夜长跑验证**：重点观察统一 `max_concurrency` 并发信号量在固定并发配额网关下的 429 压制效果、动态续时硬顶收敛表现与 `Server.Close()` 尾部日志排空。
+- [ ] **Finding Verifier（异步漏洞筛查 + 组合利用提醒 + Dreamer 边界收窄 · TODO）**：
+  - **定位**：插在 `Worker.report_finding`（`status=pending`，保持零阻塞 `INV-009`）之后、`Reporter` 之前，复用现有 `findings.status`、`evidence/verifier.go`、`finding_retests` 与 `finding_cases` 底座，通过独立开关控制（如 `auto_verify_findings`）。
+  - **两段式筛查**：
+    1. **纯 Go 确定性快筛（0 Token）**：同源 IP/路径/漏洞类自动归并 `duplicate`；检查证据完整性，并对 IDOR/CORS/重定向/敏感泄露/盲注等优先自动执行 `verify_poc` 正负对照；
+    2. **轻量“证伪型”验证 Agent**：独立上下文（假设为误报、尝试推翻），硬上限 `6~8` 步 / `90s`，独立小并发（`1~2`）防抢占主循环配额，输出四态裁决：`confirmed`（仅实锤才触发 `Reporter` 写报告与告警）、`duplicate`、`false_positive`（仅拿到确凿证伪依据时标误报，同步降级节点并写 1 句客观原因防 Planner 误判达标）、`inconclusive`（环境波动/缺凭据/复杂状态机保留 `pending` 防误杀）。
+  - **组合利用联动 & Dreamer 分工**：实锤 `confirmed` 时顺手提取 `primitive` 与 `chain_opportunity`，命中跨资产/跨洞组合机会立刻通过幂等事件 `verifier_chain_hint` 唤醒 Planner（Verifier 自身绝不深挖组合链）；Dreamer 职责同步收窄为“无洞期/多资产全局拾遗、事实矛盾巡检与久攻不下换面建议”，并支持按单目标/多资产任务按需开关。
 - [ ] **Worker 轻型容器化隔离（TODO · 架构规划）**：
   - **形态**：首选**每任务 1 个轻量常驻容器**（挂载 `<taskDir>:/work`，各意图通过 `docker exec -i` 并发运行 `pi --mode rpc`，任务结束统一 `docker rm -f`）；多租户强隔离场景再升级为每意图一次性容器或 gVisor (`runsc`) / Kata 微虚机。
   - **待改 4 项工程点**：
