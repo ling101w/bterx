@@ -46,3 +46,14 @@
 ## 7. 关联约束
 
 - **关联不变量**：`INV-003`、`INV-004`、`INV-005`、`INV-006`、`INV-007`、`INV-008`、`INV-009`
+
+## 8. TODO：Worker 轻型容器化隔离规划
+
+> **状态**：`TODO（尚未实现）` — 当前 Worker 仍以宿主机子进程（`exec.Command` + `Setpgid`）运行。
+
+由于 Pi RPC 模式下真实上游 LLM API Key、PostgreSQL 连接与安全护栏均留在宿主机 Go 进程侧，Worker 子进程仅通过随机 Token HTTP Bridge + stdin/stdout JSON-RPC + 单意图隔离目录与宿主机交互，具备天然的轻型容器化条件：
+
+- [ ] **运行时形态**：每任务启 1 个轻量常驻容器（挂载 `<taskDir>:/work`），各意图通过 `docker exec -i` 跑 `pi --mode rpc`，冷启动 <100ms，任务结束统一回收；强隔离场景可选每意图一次性容器或 gVisor (`runsc`) / Kata。
+- [ ] **Unix Domain Socket 桥接**：将 `startPiBridgeServerFull` 从 `127.0.0.1:0` 升级为挂载 Unix Socket，容器内 `bterx-bridge.mjs` 经 Socket 回连宿主机工具/护栏/`pi_llm_proxy`，不暴露宿主机端口。
+- [ ] **路径映射与网络边界**：Bridge 层完成 `/work <-> <hostRunDir>` 双向映射；容器走独立 bridge 网络经代理出网（禁用 `--network=host`），硬拦截宿主机 `127.0.0.1`、PG `5432` 与云元数据 `169.254.169.254`。
+- [ ] **工具镜像与资源硬限**：维护 Debian-slim/Alpine 工具镜像（`node/pi`、`python3`、`curl` 与常用扫描 CLI），强制 `--memory=1g --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges`。
