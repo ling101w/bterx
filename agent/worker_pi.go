@@ -865,7 +865,10 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		if err != nil {
 			return nil, err
 		}
-		if chmodErr := os.Chmod(b.socketPath, 0o660); chmodErr != nil {
+		// Allow the container's non-root worker user to connect across host UID
+		// boundaries (e.g. when host runs as root and container runs as UID 1000).
+		// Every request still enforces the 48-hex per-run random Bearer token.
+		if chmodErr := os.Chmod(b.socketPath, 0o666); chmodErr != nil {
 			if closeErr := ln.Close(); closeErr != nil {
 				log.Printf("[pi-bridge] close unix listener after chmod failure: %v", closeErr)
 			}

@@ -357,6 +357,12 @@ func (s *Server) runSemanticFindingVerifier(ctx context.Context, taskID int64, f
 				Stage:   "adversarial_llm",
 			}
 		}
+		if ev.Kind == harness.KindToolUse || ev.Kind == harness.KindToolResult {
+			// Keep only the final post-tool turn text so earlier reasoning prose
+			// (e.g. paths like /api/{id}) cannot pollute verdict JSON extraction.
+			finalText.Reset()
+			continue
+		}
 		if ev.Kind == harness.KindText && ev.Text != "" {
 			finalText.WriteString(ev.Text)
 		}
@@ -434,13 +440,22 @@ func parseVerifierVerdictJSON(raw string) FindingVerificationResult {
 	text = strings.TrimSuffix(text, "```")
 	text = strings.TrimSpace(text)
 
-	start := strings.IndexByte(text, '{')
-	end := strings.LastIndexByte(text, '}')
-	if start < 0 || end <= start {
-		return fallback
+	// Extract all balanced JSON object candidates and pick the last valid one
+	// carrying a "verdict" field so stray braces like "/api/{id}" in prose never break parsing.
+	candidates := extractJSONObjectCandidates(text)
+	var (
+		res   FindingVerificationResult
+		found bool
+	)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		var cand FindingVerificationResult
+		if err := json.Unmarshal([]byte(candidates[i]), &cand); err == nil && strings.TrimSpace(cand.Verdict) != "" {
+			res = cand
+			found = true
+			break
+		}
 	}
-	var res FindingVerificationResult
-	if err := json.Unmarshal([]byte(text[start:end+1]), &res); err != nil {
+	if !found {
 		return fallback
 	}
 	res.Stage = "adversarial_llm"
@@ -468,6 +483,49 @@ func parseVerifierVerdictJSON(raw string) FindingVerificationResult {
 	default:
 		return fallback
 	}
+}
+
+func extractJSONObjectCandidates(s string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if depth > 0 {
+				inStr = true
+			}
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					out = append(out, s[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (s *Server) applyFindingVerificationResult(ctx context.Context, taskID int64, f *db.DBFinding, res FindingVerificationResult) error {

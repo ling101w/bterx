@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -313,11 +314,18 @@ func (m *TaskContainerManager) buildRunArgs(name, absTaskDir, hostBridgeDir stri
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
 		"--network", m.cfg.Network,
-		"-v", absTaskDir + ":" + defaultWorkerContainerWorkRoot + ":rw",
-		"-v", hostBridgeDir + ":" + defaultWorkerContainerBridgeRoot + ":rw",
-		"-e", "BTERX_UDS_BRIDGE_DIR=" + defaultWorkerContainerBridgeRoot,
-		"-e", "BTERX_UDS_PROXY_PORT=" + strconv.Itoa(m.cfg.BridgeForwarderPort),
 	}
+	// On Linux non-root hosts, align container UID:GID with the host artex process
+	// so bind-mounted /work:rw and /run/bterx-bridge/*.sock avoid EACCES mismatches.
+	if runtime.GOOS == "linux" && os.Getuid() > 0 {
+		args = append(args, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()))
+	}
+	args = append(args,
+		"-v", absTaskDir+":"+defaultWorkerContainerWorkRoot+":rw",
+		"-v", hostBridgeDir+":"+defaultWorkerContainerBridgeRoot+":rw",
+		"-e", "BTERX_UDS_BRIDGE_DIR="+defaultWorkerContainerBridgeRoot,
+		"-e", "BTERX_UDS_PROXY_PORT="+strconv.Itoa(m.cfg.BridgeForwarderPort),
+	)
 	if wd := strings.TrimSpace(m.cfg.WordlistsDir); wd != "" {
 		if st, err := os.Stat(wd); err == nil && st.IsDir() {
 			if absWD, err := filepath.Abs(wd); err == nil {

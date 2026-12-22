@@ -3,8 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -84,5 +86,78 @@ func TestBuildAdvisoryIndexAndCVELookupTool(t *testing.T) {
 	}
 	if strings.Contains(res2.Flatten(), "CVE-2024-0001") {
 		t.Fatalf("patched version 10.4.1 should not match CVE-2024-0001: %s", res2.Flatten())
+	}
+
+	// 3. FTS5 keyword + kev_only + cve_id + concurrent -race reads on shared host SQLite handle.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var args map[string]any
+			switch idx % 3 {
+			case 0:
+				args = map[string]any{"keyword": "dashboard", "kev_only": true}
+			case 1:
+				args = map[string]any{"cve_id": "cve-2024-0001"}
+			default:
+				args = map[string]any{"product": "Grafana", "version": "9.4.0"}
+			}
+			raw, _ := json.Marshal(args)
+			res, err := tool.Call(context.Background(), raw, nil)
+			if err != nil || res.IsError {
+				errs <- err
+				return
+			}
+			out := res.Flatten()
+			if idx%3 == 2 {
+				if !strings.Contains(out, "CVE-2024-0002") || strings.Contains(out, "CVE-2024-0001") {
+					t.Errorf("9.4.0 mismatch: %s", out)
+				}
+			} else if !strings.Contains(out, "CVE-2024-0001") {
+				t.Errorf("concurrent query %d missing CVE-2024-0001: %s", idx, out)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent cve_lookup failed: %v", err)
+		}
+	}
+}
+
+func TestCVELookupJSONLFallbackAndMissingIndexHint(t *testing.T) {
+	emptyDir := t.TempDir()
+	t.Setenv("ARTEX_CVE_DB", "")
+	t.Setenv("ARTEX_CVE_DIR", "")
+	t.Setenv("ARTEX_KB_DIR", "")
+
+	// Missing index degrades gracefully without error.
+	emptyTool := NewCVELookupTool(emptyDir)
+	in, _ := json.Marshal(map[string]any{"product": "nginx"})
+	res, err := emptyTool.Call(context.Background(), in, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("missing index should not error: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Flatten(), `"source":"none"`) {
+		t.Fatalf("expected source=none hint, got %s", res.Flatten())
+	}
+
+	// JSONL fallback directory works without SQLite DB.
+	cveDir := filepath.Join(emptyDir, "knowledge", "cves")
+	if err := os.MkdirAll(cveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"cve_id":"CVE-2025-9999","product":"Next.js","affected_versions":">=15.0.0, <15.2.3","severity":"high","kev":true,"summary":"Middleware header validation check"}` + "\n"
+	if err := os.WriteFile(filepath.Join(cveDir, "web.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in2, _ := json.Marshal(map[string]any{"product": "next.js", "version": "15.1.0"})
+	res2, err := emptyTool.Call(context.Background(), in2, nil)
+	if err != nil || res2.IsError || !strings.Contains(res2.Flatten(), "CVE-2025-9999") {
+		t.Fatalf("jsonl fallback failed: err=%v out=%s", err, res2.Flatten())
 	}
 }

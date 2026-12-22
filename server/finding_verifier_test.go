@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -36,6 +38,13 @@ func TestParseVerifierVerdictJSONAndAntiFalseNegativeGuard(t *testing.T) {
 	garbage := parseVerifierVerdictJSON("not json at all")
 	if garbage.Verdict != "inconclusive" {
 		t.Fatalf("expected inconclusive fallback, got %+v", garbage)
+	}
+
+	// Prose containing stray braces like "/api/{id}" BEFORE the real JSON verdict must still parse cleanly!
+	withBraces := `我先检查了路径 /api/v1/users/{id} 和参数 {role}，核验完毕：{"verdict":"confirmed","reason":"重放 /api/v1/users/2 返回他方敏感信息且负对照 403","primitive":"idor_data","chain_opportunity":"结合已确认 SSRF 进一步读取内部接口"}`
+	parsedBraces := parseVerifierVerdictJSON(withBraces)
+	if parsedBraces.Verdict != db.FindingConfirmed || parsedBraces.Primitive != "idor_data" {
+		t.Fatalf("stray braces in prose broke verdict parse: %+v", parsedBraces)
 	}
 }
 
@@ -231,4 +240,122 @@ func TestFindingVerifierDeterministicPipelinePG(t *testing.T) {
 	if pl["verification_verdict"] != db.FindingFalsePositive {
 		t.Fatalf("node payload verification_verdict=%v, want false_positive", pl["verification_verdict"])
 	}
+}
+
+func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	t.Cleanup(func() { m.Close() })
+	s := New(context.Background(), m, "", t.TempDir(), t.TempDir())
+	t.Cleanup(func() { s.Close() })
+
+	// 1. Toggle auto_verify_findings via HTTP /api/settings round-trip and restore cleanly.
+	prevAutoVerify := m.pg.GetBool(settingAutoVerifyFindings, false)
+	t.Cleanup(func() { _ = m.pg.SetBool(settingAutoVerifyFindings, prevAutoVerify) })
+
+	setReq := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"auto_verify_findings":true}`)))
+	setW := httptest.NewRecorder()
+	s.putSettings(setW, setReq)
+	if setW.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings auto_verify_findings failed: code=%d body=%s", setW.Code, setW.Body.String())
+	}
+	if !s.autoVerifyFindingsEnabled() {
+		t.Fatal("expected auto_verify_findings to be enabled after POST /api/settings")
+	}
+
+	// 2. Verify raw unverified reporter trigger is suppressed while auto_verify_findings is enabled.
+	s.StartTriggeredRun("reporter", "raw finding", "unverified report trigger", 1, true, "", "")
+	s.queueMu.Lock()
+	rawQueued := len(s.triggerQ["reporter"])
+	s.queueMu.Unlock()
+	if rawQueued != 0 {
+		t.Fatalf("raw unverified reporter trigger should be suppressed when auto_verify_findings=true, got %d", rawQueued)
+	}
+
+	task, err := m.CreateTask("Stage2 Verifier E2E", "verify stage2 flow", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := mustTaskID(t, task.ID)
+	t.Cleanup(func() { m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true, DeleteFindings: true}) })
+
+	// Drain any initial task-creation triggers.
+	_ = task.drainTriggers()
+
+	// 3. Stage 2 confirmed + chain_opportunity -> updates status, enqueues verifier_chain_hint to Planner, and deduplicates repeat.
+	nC, err := task.Store.AddNode("finding", map[string]any{"vulnclass": "lfi", "severity": "high", "summary": "Arbitrary file read in /export"}, 0, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fCID, err := m.pg.AddFinding(taskID, nC, "lfi", "LFI", "high", "Arbitrary file read in /export", "read /etc/hosts", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fC, err := m.pg.GetFinding(fCID)
+	if err != nil || fC == nil {
+		t.Fatal(err)
+	}
+	resConfirmed := parseVerifierVerdictJSON(`Checked path /api/{id}. {"verdict":"confirmed","reason":"读取配置文件并对比不存在路径返回 404","primitive":"arbitrary_file_read","chain_opportunity":"读取应用 JWT 签名密钥后可伪造管理员会话"}`)
+	if err := s.applyFindingVerificationResult(context.Background(), taskID, fC, resConfirmed); err != nil {
+		t.Fatalf("apply confirmed: %v", err)
+	}
+	reloadedC, err := m.pg.GetFinding(fCID)
+	if err != nil || reloadedC.Status != db.FindingConfirmed {
+		t.Fatalf("expected confirmed status, got %+v (err=%v)", reloadedC, err)
+	}
+	triggers := task.drainTriggers()
+	foundChainHint := false
+	for _, ev := range triggers {
+		if ev.Kind == "verifier_chain_hint" && strings.Contains(ev.Detail, "JWT") {
+			foundChainHint = true
+		}
+	}
+	if !foundChainHint {
+		t.Fatalf("expected verifier_chain_hint trigger for Planner, got %+v", triggers)
+	}
+
+	// Re-applying identical chain hint must be deduplicated cleanly.
+	if err := s.applyFindingVerificationResult(context.Background(), taskID, fC, resConfirmed); err != nil {
+		t.Fatalf("repeat apply confirmed: %v", err)
+	}
+	if dupTrigs := task.drainTriggers(); len(dupTrigs) != 0 {
+		t.Fatalf("expected deduplicated verifier_chain_hint, got %+v", dupTrigs)
+	}
+
+	// 4. Stage 2 false_positive -> marks false_positive and wakes Planner via verifier_disproved.
+	nFP, err := task.Store.AddNode("finding", map[string]any{"vulnclass": "sqli", "severity": "high", "summary": "Suspected time blind on /search"}, 0, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fFPID, err := m.pg.AddFinding(taskID, nFP, "sqli", "Suspected SQLi", "high", "Suspected time blind on /search", "latency spike", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fFP, err := m.pg.GetFinding(fFPID)
+	if err != nil || fFP == nil {
+		t.Fatal(err)
+	}
+	resFP := parseVerifierVerdictJSON(`{"verdict":"false_positive","reason":"交错正负对照延时均在 120ms 内，纯网络波动"}`)
+	if err := s.applyFindingVerificationResult(context.Background(), taskID, fFP, resFP); err != nil {
+		t.Fatalf("apply false_positive: %v", err)
+	}
+	reloadedFP, err := m.pg.GetFinding(fFPID)
+	if err != nil || reloadedFP.Status != db.FindingFalsePositive {
+		t.Fatalf("expected false_positive status, got %+v (err=%v)", reloadedFP, err)
+	}
+	fpTrigs := task.drainTriggers()
+	foundDisproved := false
+	for _, ev := range fpTrigs {
+		if ev.Kind == "verifier_disproved" && strings.Contains(ev.Detail, "纯网络波动") {
+			foundDisproved = true
+		}
+	}
+	if !foundDisproved {
+		t.Fatalf("expected verifier_disproved trigger for Planner, got %+v", fpTrigs)
+	}
+
+	// 5. Async EnqueueFindingVerification exercises the bounded async worker pool + Server.Close() drain cleanly.
+	s.EnqueueFindingVerification(taskID, nC) // already confirmed -> fast no-op under async pool
 }

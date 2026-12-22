@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -244,3 +248,174 @@ func (r *recordingHookRunner) Stop(context.Context, []llm.Message) (bool, []stri
 }
 
 var _ harness.HookRunner = (*recordingHookRunner)(nil)
+
+// TestNodeUDSForwarderEndToEndStreaming runs the real docker/uds-forwarder.mjs
+// Node.js process against a real host Unix domain socket piBridgeServer and
+// verifies /tools, bidirectional /hook/pre-tool path rewriting, SSE streaming
+// over /llm/* (with Authorization stripped), and invalid-route rejection.
+func TestNodeUDSForwarderEndToEndStreaming(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH — skipping real uds-forwarder test")
+	}
+	forwarderScript, err := filepath.Abs(filepath.Join("..", "docker", "uds-forwarder.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(forwarderScript); err != nil {
+		t.Fatalf("missing forwarder script %s: %v", forwarderScript, err)
+	}
+
+	hostTaskDir := t.TempDir()
+	runDir := filepath.Join(hostTaskDir, "i99")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pm := newContainerPathMap(hostTaskDir, "/work")
+
+	sockDir, err := os.MkdirTemp("/tmp", "bterx-e2e-uds-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "i99.sock")
+
+	var (
+		seenHostPath   string
+		upstreamAuth   string
+		upstreamPath   string
+		sseChunkHeader string
+	)
+	hooks := &recordingHookRunner{
+		onPre: func(_ context.Context, _ string, input []byte) (bool, string, []byte) {
+			var m map[string]any
+			_ = json.Unmarshal(input, &m)
+			if p, ok := m["file_path"].(string); ok {
+				seenHostPath = p
+			}
+			mod, _ := json.Marshal(map[string]any{"file_path": filepath.Join(runDir, "fixed.py")})
+			return false, "", mod
+		},
+	}
+	llmProxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuth = r.Header.Get("Authorization")
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: chunk-1\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	})
+
+	bridge, err := startPiBridgeServerWithSocket(context.Background(), nil, runDir, nil, hooks, llmProxy, sockPath, pm)
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithSocket: %v", err)
+	}
+	defer bridge.Close()
+
+	// Allocate a free local port for uds-forwarder.mjs.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwdPort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+
+	fctx, fcancel := context.WithCancel(context.Background())
+	defer fcancel()
+	cmd := exec.CommandContext(fctx, nodeBin, forwarderScript)
+	cmd.Env = append(os.Environ(),
+		"BTERX_UDS_BRIDGE_DIR="+sockDir,
+		"BTERX_UDS_PROXY_PORT="+strconv.Itoa(fwdPort),
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start uds-forwarder.mjs: %v", err)
+	}
+	t.Cleanup(func() {
+		fcancel()
+		_ = cmd.Wait()
+	})
+
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(fwdPort)
+	// Wait until forwarder accepts connections.
+	ready := false
+	for i := 0; i < 40; i++ {
+		c, derr := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(fwdPort), 100*time.Millisecond)
+		if derr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("uds-forwarder.mjs did not start listening in time")
+	}
+
+	// 1. /i99/tools succeeds through Node -> UDS -> Go bridge.
+	reqTools, _ := http.NewRequest(http.MethodGet, baseURL+"/i99/tools", nil)
+	reqTools.Header.Set("Authorization", "Bearer "+bridge.token)
+	respTools, err := http.DefaultClient.Do(reqTools)
+	if err != nil {
+		t.Fatalf("GET /i99/tools: %v", err)
+	}
+	toolsBody, _ := io.ReadAll(respTools.Body)
+	_ = respTools.Body.Close()
+	if respTools.StatusCode != http.StatusOK || !strings.Contains(string(toolsBody), `"tools"`) {
+		t.Fatalf("GET /i99/tools unexpected: code=%d body=%s", respTools.StatusCode, string(toolsBody))
+	}
+
+	// 2. /i99/hook/pre-tool rewrites /work -> host on entry AND host -> /work on modified_input return.
+	reqHook, _ := http.NewRequest(http.MethodPost, baseURL+"/i99/hook/pre-tool", bytes.NewReader([]byte(`{"tool_name":"read","input":{"file_path":"/work/i99/sub.py"}}`)))
+	reqHook.Header.Set("Authorization", "Bearer "+bridge.token)
+	reqHook.Header.Set("Content-Type", "application/json")
+	respHook, err := http.DefaultClient.Do(reqHook)
+	if err != nil {
+		t.Fatalf("POST /i99/hook/pre-tool: %v", err)
+	}
+	hookBody, _ := io.ReadAll(respHook.Body)
+	_ = respHook.Body.Close()
+	if seenHostPath != filepath.Join(runDir, "sub.py") {
+		t.Fatalf("host hook saw %q, want %q", seenHostPath, filepath.Join(runDir, "sub.py"))
+	}
+	if !strings.Contains(string(hookBody), `"/work/i99/fixed.py"`) {
+		t.Fatalf("expected modified_input rewritten back to container path, got %s", string(hookBody))
+	}
+
+	// 3. /i99/llm/v1/chat/completions streams SSE chunks cleanly and strips Authorization header.
+	reqLLM, _ := http.NewRequest(http.MethodPost, baseURL+"/i99/llm/v1/chat/completions", bytes.NewReader([]byte(`{"model":"m"}`)))
+	reqLLM.Header.Set("Authorization", "Bearer "+bridge.token)
+	reqLLM.Header.Set("Content-Type", "application/json")
+	respLLM, err := http.DefaultClient.Do(reqLLM)
+	if err != nil {
+		t.Fatalf("POST /i99/llm/...: %v", err)
+	}
+	sseChunkHeader = respLLM.Header.Get("Content-Type")
+	llmBody, _ := io.ReadAll(respLLM.Body)
+	_ = respLLM.Body.Close()
+	if respLLM.StatusCode != http.StatusOK || !strings.Contains(sseChunkHeader, "text/event-stream") || !strings.Contains(string(llmBody), "chunk-1") || !strings.Contains(string(llmBody), "[DONE]") {
+		t.Fatalf("SSE proxy mismatch: code=%d ct=%q body=%q", respLLM.StatusCode, sseChunkHeader, string(llmBody))
+	}
+	if upstreamAuth != "" {
+		t.Fatalf("bridge must strip Authorization before upstream llmProxy, got %q", upstreamAuth)
+	}
+	if upstreamPath != "/v1/chat/completions" {
+		t.Fatalf("upstream llm path=%q, want /v1/chat/completions", upstreamPath)
+	}
+
+	// 4. Traversal route outside valid socket ID is rejected with 404.
+	respBad, err := http.Get(baseURL + "/..%2fetc/tools")
+	if err != nil {
+		t.Fatalf("GET bad route: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusNotFound {
+		t.Fatalf("traversal route status=%d, want 404", respBad.StatusCode)
+	}
+}
