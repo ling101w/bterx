@@ -34,8 +34,8 @@ func TestCommanderAndWorkerEfficiencyGuidance(t *testing.T) {
 	if !strings.Contains(plannerPrompt, "worker_slots.idle") {
 		t.Fatal("planner prompt missing idle worker slot guidance")
 	}
-	if !strings.Contains(plannerPrompt, "精简翻图往返") {
-		t.Fatal("planner prompt missing reduced trace-polling guidance")
+	if !strings.Contains(plannerPrompt, "直接静默结束") && !strings.Contains(plannerPrompt, "已预取态势") {
+		t.Fatal("planner prompt missing reduced trace-polling / quiet-idle guidance")
 	}
 	if !strings.Contains(plannerPrompt, ExtendTaskDeadlineToolName) {
 		t.Fatal("planner prompt missing extend_task_deadline guidance")

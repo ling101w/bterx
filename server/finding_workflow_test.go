@@ -86,18 +86,33 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ts := agent.NewToolSet(task.Store, "planner")
-	ts.SetTaskID(*f.TaskID)
-	ts.SetFindingRecorder(s.evidenceStore())
-	notices := 0
-	ts.SetNotifyFinding(func(int64, string) { notices++ })
-	tools, def, cleanup := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
-	defer cleanup()
-	if !strings.Contains(def.FindingGuidance, "evidence_hint_id") || !strings.Contains(def.FindingGuidance, "取消 Worker") {
-		t.Fatal("Planner missed runtime guidance")
+	plannerTS := agent.NewToolSet(task.Store, "planner")
+	plannerTS.SetTaskID(*f.TaskID)
+	plannerTools, plannerDef, plannerCleanup := agent.AugmentTools(ctx, "planner", plannerTS.PlannerTools())
+	defer plannerCleanup()
+	if !strings.Contains(plannerDef.FindingGuidance, "取消 Worker") {
+		t.Fatal("Planner missed runtime prove_goal handoff guidance")
 	}
-	report := workflowTool(t, tools, "report_finding")
-	result := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "Planner handoff fixture", "evidence_hint_id": hints.IDs[0]}, false)
+	for _, tool := range plannerTools {
+		if tool.Name() == "report_finding" {
+			t.Fatal("Planner should not expose report_finding (INV-001/INV-002)")
+		}
+	}
+
+	// Per Planner integrity (INV-001/INV-002), Planner cannot call report_finding
+	// directly; task Worker executes report_finding with the handed-off evidence_hint_id.
+	workerTS := agent.NewToolSet(task.Store, "worker")
+	workerTS.SetTaskID(*f.TaskID)
+	workerTS.SetFindingRecorder(s.evidenceStore())
+	notices := 0
+	workerTS.SetNotifyFinding(func(int64, string) { notices++ })
+	workerTools, workerDef, workerCleanup := agent.AugmentTools(ctx, "worker", workerTS.WorkerTools())
+	defer workerCleanup()
+	if !strings.Contains(workerDef.FindingGuidance, "evidence_hint_id") {
+		t.Fatal("Worker missed runtime finding guidance")
+	}
+	report := workflowTool(t, workerTools, "report_finding")
+	result := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "Worker handoff fixture", "evidence_hint_id": hints.IDs[0]}, false)
 	var recorded db.RecordedFinding
 	if err := json.Unmarshal([]byte(strings.SplitN(result, "\n", 2)[1]), &recorded); err != nil {
 		t.Fatal(err)
@@ -183,15 +198,20 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 		t.Fatal("optional no-packet report failed")
 	}
 	workflowCall(t, ctx, s.toolGetFindingTraffic(), map[string]any{"finding_id": recorded.FindingID}, false)
-	tools, def, closeTools := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
+	tools, def, closeTools := agent.AugmentTools(ctx, "planner", plannerTS.PlannerTools())
 	defer closeTools()
 	if def.FindingGuidance != "" {
-		t.Fatal("disabled feature still injects guidance")
+		t.Fatal("disabled feature still injects guidance to planner")
 	}
 	for _, tool := range tools {
 		if tool.Name() == "bind_finding_traffic" {
 			t.Fatal("disabled binding tool exposed")
 		}
+	}
+	_, workerOffDef, closeWorkerTools := agent.AugmentTools(ctx, "worker", workerTS.WorkerTools())
+	defer closeWorkerTools()
+	if workerOffDef.FindingGuidance != "" {
+		t.Fatal("disabled feature still injects guidance to worker")
 	}
 }
 

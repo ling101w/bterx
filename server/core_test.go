@@ -25,6 +25,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
+	defer s.Close()
 	h := s.Handler()
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -137,23 +138,34 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A non-canonical path still resolves to the one canonical task key for the
-	// barrier, workspace, in-memory registry and DB delete.
+	// barrier, workspace, in-memory registry and async background cleanup.
 	code, out = doRetry("DELETE", "/api/tasks/000"+id, map[string]bool{
 		"delete_files":       true,
 		"delete_findings":    true,
 		"delete_llm_records": true,
 	})
-	if code != 200 {
-		t.Fatalf("delete task: %d", code)
+	if code != http.StatusAccepted {
+		t.Fatalf("delete task: got %d want 202 (%v)", code, out)
 	}
-	if deleted, _ := out["files_deleted"].(bool); !deleted {
-		t.Fatalf("expected files_deleted response, got %v", out)
+	if out["deleted"] != id {
+		t.Fatalf("expected canonical deleted id %s, got %v", id, out)
 	}
-	if deleted, _ := out["findings_deleted"].(float64); deleted != 1 {
-		t.Fatalf("expected one deleted finding, got %v", out)
-	}
-	if deleted, _ := out["llm_records_deleted"].(float64); deleted != 1 {
-		t.Fatalf("expected one deleted LLM record, got %v", out)
+	// Poll briefly for the async background task cleanup worker to finish.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := m.pg.GetTask(nid)
+		finding, _ := m.pg.GetFinding(findingID)
+		var llmRecords, nodes int
+		_ = m.pg.QueryRow(`SELECT count(*) FROM llm_records WHERE task_id=$1`, id).Scan(&llmRecords)
+		_ = m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, expID).Scan(&nodes)
+		_, dirErr := os.Stat(taskDir)
+		_, trErr := os.Stat(transcriptPath)
+		_, scErr := os.Stat(sidechainPath)
+		if got == nil && finding == nil && llmRecords == 0 && nodes == 0 &&
+			os.IsNotExist(dirErr) && os.IsNotExist(trErr) && os.IsNotExist(scErr) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
 		t.Fatalf("task directory should be deleted, stat err=%v", err)

@@ -279,7 +279,7 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 		t.Fatalf("unexpected 1-line worker resource index: %q", idxLine)
 	}
 
-	// 7. recent_done_intents attaches worker_summary + workpad_digest (without creating extra DB nodes).
+	// 7. recent_done_intents attaches worker_summary without retired WORKPAD digest (ADR-005).
 	doneTaskDir := t.TempDir()
 	ts.SetPlaybookDirs(doneTaskDir, doneTaskDir)
 	doneIntentID, err := es.AddIntentWithParentsContext(t.Context(), map[string]any{"summary": "测绘 admin 接口"}, 7, nil, nil, "planner")
@@ -290,17 +290,12 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 		t.Fatal(err)
 	}
 	_, _ = es.AppendActivity(db.Activity{NodeID: &doneIntentID, Worker: "work#1", Kind: "result", Summary: "已定位 /api/v2/export 需认证，尝试匿名绕过未果"})
-	wpPath := workpadPathForIntent(doneTaskDir, doneIntentID)
-	_ = os.MkdirAll(filepath.Dir(wpPath), 0o755)
-	wpRaw, _ := json.Marshal(Workpad{
-		Stage:       "auth_probe",
-		NextActions: []string{"test with second account"},
-	})
-	_ = os.WriteFile(wpPath, wpRaw, 0o644)
 	ovDone := ts.graphOverviewData()
 	rawDone, _ := json.Marshal(ovDone["recent_done_intents"])
-	if !strings.Contains(string(rawDone), "worker_summary") || !strings.Contains(string(rawDone), "已定位 /api/v2/export") ||
-		!strings.Contains(string(rawDone), "workpad_digest") || !strings.Contains(string(rawDone), "auth_probe") {
-		t.Fatalf("recent_done_intents missing worker_summary or workpad_digest: %s", string(rawDone))
+	if !strings.Contains(string(rawDone), "worker_summary") || !strings.Contains(string(rawDone), "已定位 /api/v2/export") {
+		t.Fatalf("recent_done_intents missing worker_summary: %s", string(rawDone))
+	}
+	if strings.Contains(string(rawDone), "workpad_digest") {
+		t.Fatalf("retired workpad_digest should not be attached to recent_done_intents: %s", string(rawDone))
 	}
 }

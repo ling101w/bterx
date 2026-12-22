@@ -79,6 +79,7 @@ func (s *Server) startTaskCleanupWorker() {
 	if s.m.pg == nil {
 		return
 	}
+	srvCtx := s.ctx
 	s.cleanupWG.Add(1)
 	go func() {
 		defer s.cleanupWG.Done()
@@ -86,16 +87,16 @@ func (s *Server) startTaskCleanupWorker() {
 		defer timer.Stop()
 		for {
 			select {
-			case <-s.ctx.Done():
+			case <-srvCtx.Done():
 				return
 			case <-timer.C:
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, pgdb.TaskCleanupBatchTimeout)
+			ctx, cancel := context.WithTimeout(srvCtx, pgdb.TaskCleanupBatchTimeout)
 			j, err := s.m.pg.TaskCleanupStep(ctx, s.taskCleanupStep)
 			cancel()
-			if err != nil && s.ctx.Err() == nil {
+			if err != nil && srvCtx.Err() == nil {
 				if j != nil {
-					failureCtx, stop := context.WithTimeout(s.ctx, 3*time.Second)
+					failureCtx, stop := context.WithTimeout(srvCtx, 3*time.Second)
 					if failErr := s.m.pg.FailTaskCleanup(failureCtx, j.ID, err); failErr != nil {
 						log.Printf("[task-cleanup] record failure %d: %v", j.ID, failErr)
 					}

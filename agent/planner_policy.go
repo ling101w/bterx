@@ -25,9 +25,12 @@ var plannerToolNames = map[string]bool{
 	"list_untested_assets": true, "planner_decision": true,
 	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, bounded deadline extension).
 	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
-	// Experience retrieval is optional and never grants target execution.
-	"ask_experience": true, "experience_search": true, "experience_get": true, "experience_feedback": true, "experience_stats": true,
 }
+
+// ChainReviewerKey is retained solely so legacy chain_reviewer hints, triggers,
+// and retired agent rows in existing databases continue to be recognized and
+// filtered out after the legacy chain-review extension was removed.
+const ChainReviewerKey = "chain_reviewer"
 
 // PlannerToolAuthority classifies planner mutations into distinct capability
 // domains so execution control (steer_work / kill_work / add_intent),

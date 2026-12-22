@@ -114,8 +114,9 @@ func TestWorkpadUpdateDigestAndRelayPreservesSteers(t *testing.T) {
 }
 
 func TestWorkpadPlannerPolicyAndStatusValidation(t *testing.T) {
-	if !plannerToolNames[WorkpadGetToolName] {
-		t.Fatalf("plannerToolNames must allow %s", WorkpadGetToolName)
+	// ADR-005 retired WORKPAD tools from Planner; verify policy keeps it blocked.
+	if plannerToolNames[WorkpadGetToolName] {
+		t.Fatalf("plannerToolNames must not allow retired %s", WorkpadGetToolName)
 	}
 	if _, err := applyWorkpadUpdate(Workpad{}, workpadUpdateInput{
 		UpsertNodes: []WorkpadNode{{ID: "h1", Summary: "bad status", Status: "mystery"}},

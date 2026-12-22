@@ -409,6 +409,34 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 	}()
 }
 
+// StopAll cancels and waits for all task runtime goroutines owned by the engine.
+// Used during Server.Close so no background planner/worker goroutines outlive DB close.
+func (e *Engine) StopAll() {
+	if e == nil {
+		return
+	}
+	e.execMu.Lock()
+	for _, cancel := range e.execCancel {
+		if cancel != nil {
+			cancel(agent.AbortShutdown)
+		}
+	}
+	e.execMu.Unlock()
+
+	e.runtimeMu.Lock()
+	rts := make([]*taskRuntime, 0, len(e.runtimes))
+	for _, rt := range e.runtimes {
+		if rt != nil {
+			rt.cancel()
+			rts = append(rts, rt)
+		}
+	}
+	e.runtimeMu.Unlock()
+	for _, rt := range rts {
+		rt.wg.Wait()
+	}
+}
+
 // StopTask permanently stops every long-lived goroutine and removes all Engine
 // state for a successfully deleted task. The delete barrier remains installed
 // until cleanup finishes, so no new task operation can race the teardown.
@@ -1644,11 +1672,6 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	tm.setLockedHosts(intentHosts)
 	defer e.endIntentTelemetry(intent.ID)
-	defer func() {
-		if err := t.Store.SealIntentExperiences(intent.ID); err != nil {
-			log.Printf("[experience] result linkage for intent %d failed: %v", intent.ID, err)
-		}
-	}()
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)

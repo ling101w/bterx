@@ -70,11 +70,6 @@ Thumbs.db
 !**/testdata/**
 install-state.json
 release-provenance.json
-extensions/**/backups/
-extensions/**/reports/
-extensions/**/stage-*/
-extensions/**/update-*/
-extensions/**/verification.json
 web/out/
 *.test
 *.log

@@ -46,6 +46,7 @@ func TestReconcileZombieIntentsStartupPG(t *testing.T) {
 	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
+	defer s.Close()
 
 	task, err := m.CreateTask("zombie-reconcile-test", "重启孤儿 running 意图对账测试", nil, 0, 0)
 	if err != nil {

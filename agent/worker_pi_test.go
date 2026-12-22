@@ -310,22 +310,29 @@ for line in sys.stdin:
 }
 
 func TestPiBridgeCheckpointAndJSExtensionHooks(t *testing.T) {
-	runDir := t.TempDir()
-	intent := &db.Node{ID: 19, Payload: json.RawMessage(`{"summary":"end-to-end target audit"}`)}
+	taskDir := t.TempDir()
+	runDir := filepath.Join(taskDir, "i19")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	intent := &db.Node{ID: 19, Payload: json.RawMessage(`{"summary":"end-to-end target audit","asset_ids":[42]}`)}
 
 	// Empty state returns empty checkpoint so pi falls back to built-in compaction.
 	if got := buildPiCheckpoint(nil, intent, runDir); got != "" {
 		t.Fatalf("expected empty checkpoint with no state, got %q", got)
 	}
 
-	// Write substantive WORKPAD.json and verify deterministic checkpoint output.
-	wp := Workpad{
-		Stage:       "verifying_admin_access",
-		NextActions: []string{"check backend expression evaluator"},
-		DeadEnds:    []string{"tested /login default creds -> 401"},
-	}
-	if err := saveWorkpadUnlocked(workpadPath(runDir), wp); err != nil {
-		t.Fatalf("saveWorkpadUnlocked: %v", err)
+	// Write substantive per-asset brief (ADR-005 replacement for retired WORKPAD.json)
+	// and verify deterministic checkpoint output.
+	if err := AppendAssetBrief(
+		taskDir,
+		42,
+		19,
+		1,
+		"verifying_admin_access",
+		"next: check backend expression evaluator; limit: tested /login default creds -> 401",
+	); err != nil {
+		t.Fatalf("AppendAssetBrief: %v", err)
 	}
 	cp := buildPiCheckpoint(nil, intent, runDir)
 	for _, want := range []string{"确定性进度检查点", "#19", "verifying_admin_access", ".tool-results/"} {

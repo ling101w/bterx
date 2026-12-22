@@ -136,23 +136,20 @@ func (s *logSinkT) add(l LogLine) {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
 	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
 	for sub := range s.subs {
-		subs = append(subs, sub)
+		select {
+		case sub <- l:
+		default:
+		}
 	}
 	s.mu.Unlock()
 
 	// Async DB write (non-blocking; drops if channel is full under extreme load).
+	// s.dbCh is never closed (the writer exits via ctx.Done), so sending outside
+	// s.mu cannot race with close.
 	if ch != nil {
 		select {
 		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
-	}
-
-	for _, sub := range subs {
-		select {
-		case sub <- l:
 		default:
 		}
 	}
@@ -187,8 +184,8 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 		once.Do(func() {
 			s.mu.Lock()
 			delete(s.subs, ch)
-			s.mu.Unlock()
 			close(ch)
+			s.mu.Unlock()
 		})
 	}
 }

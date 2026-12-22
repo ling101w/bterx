@@ -131,6 +131,8 @@ type Server struct {
 	archiveWG         sync.WaitGroup
 	cleanupWG         sync.WaitGroup
 	credentialWake    chan struct{}
+	credentialWG      sync.WaitGroup
+	cancel            context.CancelCauseFunc
 	proxyReconnect    proxyReconnectSupervisor
 	proxyPoolWake     chan struct{}
 	proxyPoolWG       sync.WaitGroup
@@ -171,7 +173,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, jwtKey: key, chatBusy: map[string]bool{},
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	srvCtx, srvCancel := context.WithCancelCause(ctx)
+	s := &Server{m: m, engine: NewEngine(m), ctx: srvCtx, cancel: srvCancel, skillDir: skillDir, dataDir: dataDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -316,17 +322,32 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 		}
 		s.seedCredentialProcessor()
-		go s.runCredentialProcessor()
+		s.credentialWG.Add(1)
+		go func(c context.Context) { defer s.credentialWG.Done(); s.runCredentialProcessor(c) }(s.ctx)
 	}
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
 }
 
-// Close waits for proxy pool supervision to stop before Manager closes the DB.
+// Close stops the server context and waits for all background workers (engine,
+// proxy pool supervisor, task cleanup/archive, credential processor, side-question
+// snapshot flusher) to finish before Manager closes the DB.
 func (s *Server) Close() {
-	if s != nil {
-		s.proxyPoolWG.Wait()
-		s.cleanupWG.Wait()
+	if s == nil {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel(agent.AbortShutdown)
+	}
+	if s.engine != nil {
+		s.engine.StopAll()
+	}
+	s.proxyPoolWG.Wait()
+	s.cleanupWG.Wait()
+	s.archiveWG.Wait()
+	s.credentialWG.Wait()
+	if s.side != nil && s.side.done != nil {
+		<-s.side.done
 	}
 }
 

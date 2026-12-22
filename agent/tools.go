@@ -827,6 +827,67 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["pct"] = cov.Pct
 					}
 				}
+				if scopes, err := t.as.ListTaskScopeWithSources(t.taskID); err == nil && len(scopes) > 0 {
+					const maxOverviewScopes = 50
+					if len(scopes) > maxOverviewScopes {
+						scopes = scopes[:maxOverviewScopes]
+					}
+					scopeRows := make([]map[string]any, 0, len(scopes))
+					for _, sc := range scopes {
+						entry := map[string]any{"kind": sc.Kind}
+						if sc.TaskID != t.taskID {
+							entry["inherited"] = true
+							entry["source_task_id"] = sc.TaskID
+						}
+						switch {
+						case sc.Domain != "":
+							entry["value"] = sc.Domain
+						case sc.Net != "":
+							entry["value"] = sc.Net
+						case sc.Value != "":
+							entry["value"] = sc.Value
+						case sc.CompanyID != nil:
+							entry["company_id"] = *sc.CompanyID
+							if sc.CompanyName != "" {
+								entry["company_name"] = sc.CompanyName
+							}
+							if t.cs != nil {
+								if rules, err := t.cs.GetScope(*sc.CompanyID); err == nil && len(rules) > 0 {
+									expanded := make([]map[string]any, 0, len(rules))
+									var keywords []string
+									for _, r := range rules {
+										val := strings.TrimSpace(r.Raw)
+										if val == "" {
+											switch r.Kind {
+											case "domain":
+												val = r.Domain
+											case "ip":
+												val = strings.TrimSuffix(strings.TrimSuffix(r.Net, "/32"), "/128")
+											case "cidr":
+												val = r.Net
+											default:
+												val = r.Value
+											}
+										}
+										expanded = append(expanded, map[string]any{
+											"kind":  r.Kind,
+											"value": val,
+										})
+										if r.Kind == "keyword" && val != "" {
+											keywords = append(keywords, val)
+										}
+									}
+									entry["company_scope"] = expanded
+									if len(keywords) > 0 {
+										entry["company_keywords"] = keywords
+									}
+								}
+							}
+						}
+						scopeRows = append(scopeRows, entry)
+					}
+					m["scope"] = scopeRows
+				}
 			}
 			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
 				// 只给主机总数，不再把 host 列表平铺进 graph_overview（大范围任务里那是每轮
@@ -1315,21 +1376,20 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary          string             `json:"summary"`
-	AssetIDs         []json.RawMessage  `json:"asset_ids"`
-	ParentIDs        []json.RawMessage  `json:"parent_ids"`
-	ExperienceRefs   []db.ExperienceRef `json:"experience_refs"`
-	Priority         int                `json:"priority"`
-	PinnedProfileID  json.RawMessage    `json:"pinned_profile_id"`
-	ModelReason      string             `json:"model_reason"`
-	BudgetTier       string             `json:"budget_tier"`
-	RunSeconds       json.RawMessage    `json:"run_seconds"`
-	Lane             string             `json:"lane"`
-	HostLock         *bool              `json:"host_lock"`
-	TargetHost     string          `json:"target_host"`
-	ToolBudget     json.RawMessage `json:"tool_budget"`
-	CheckInMinutes json.RawMessage `json:"check_in_minutes"`
-	IdempotencyKey string          `json:"idempotency_key"`
+	Summary          string            `json:"summary"`
+	AssetIDs         []json.RawMessage `json:"asset_ids"`
+	ParentIDs        []json.RawMessage `json:"parent_ids"`
+	Priority         int               `json:"priority"`
+	PinnedProfileID  json.RawMessage   `json:"pinned_profile_id"`
+	ModelReason      string            `json:"model_reason"`
+	BudgetTier       string            `json:"budget_tier"`
+	RunSeconds       json.RawMessage   `json:"run_seconds"`
+	Lane             string            `json:"lane"`
+	HostLock         *bool             `json:"host_lock"`
+	TargetHost       string            `json:"target_host"`
+	ToolBudget       json.RawMessage   `json:"tool_budget"`
+	CheckInMinutes   json.RawMessage   `json:"check_in_minutes"`
+	IdempotencyKey   string            `json:"idempotency_key"`
 }
 
 // intentDedupSignature computes a stable deduplication signature for active
@@ -1539,10 +1599,6 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 			parents = []int64{origin}
 		}
 	}
-	if len(it.ExperienceRefs) > 0 {
-		payload["experience_refs"] = it.ExperienceRefs
-		return t.ts.AddIntentWithExperiencesContext(ctx, payload, priority, anchors, parents, it.ExperienceRefs)
-	}
 	return t.ts.AddIntentWithParentsContext(ctx, payload, priority, anchors, parents, "planner")
 }
 
@@ -1554,7 +1610,6 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"summary":           str("[单条] 一句话目标：做什么+为什么"),
 			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id 列表(list_assets 返回，非节点 id；具体目标尽量填)"},
 			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游已确认 fact/finding 节点 id（非意图/已撤回；新侦察留空）"},
-			"experience_refs":   map[string]any{"type": "array", "maxItems": 3, "description": "可选：采用的历史经验 {id,revision}（≤3）", "items": obj(map[string]any{"id": str("经验 id"), "revision": str("版本号")}, "id", "revision")},
 			"priority":          intp("优先级 0-10，默认 5"),
 			"pinned_profile_id": idp("可选：指定 LLM profile id（常规留空，攻坚升档）"),
 			"model_reason":      str("可选：升档/换模型理由"),

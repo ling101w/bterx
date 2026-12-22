@@ -22,33 +22,32 @@ import (
 
 func (s *Server) seedCredentialProcessor() {
 	const flag = "credential_processor_seed_v1"
-	if s.m.pg.GetBool(flag, false) {
-		return
-	}
-	a, err := s.m.pg.GetAgentByKey(db.CredentialAgentKey)
-	if err != nil {
-		return
-	}
-	if a == nil {
-		a, err = s.m.pg.CreateAgent(db.CredentialAgentKey, "凭据整理", "Agent 开关控制的凭据整理：拆分账号、密码、Token、Cookie，仅分析已上报内容，不主动登录。可独立绑定模型；每条最多一次模型调用。")
+	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
+		a, err := tx.GetAgentByKey(db.CredentialAgentKey)
 		if err != nil {
-			return
+			return err
 		}
-		if err = s.m.pg.SeedPromptIfEmpty(a.ID, agent.CredentialProcessorPrompt); err != nil {
-			return
+		if a != nil {
+			return nil
 		}
-		_ = s.m.pg.SetAgentMaxTurns(db.CredentialAgentKey, 1)
-	}
-	_ = s.m.pg.SetBool(flag, true)
+		a, err = tx.CreateAgent(db.CredentialAgentKey, "凭据整理", "Agent 开关控制的凭据整理：拆分账号、密码、Token、Cookie，仅分析已上报内容，不主动登录。可独立绑定模型；每条最多一次模型调用。")
+		if err != nil {
+			return err
+		}
+		if err := tx.SeedPromptIfEmpty(a.ID, agent.CredentialProcessorPrompt); err != nil {
+			return err
+		}
+		return tx.SetAgentMaxTurns(db.CredentialAgentKey, 1)
+	})
 }
-func (s *Server) runCredentialProcessor() {
+func (s *Server) runCredentialProcessor(ctx context.Context) {
 	// Events wake the worker immediately. The slow ticker is only a recovery
 	// scan for rows created before a notification or after a process restart.
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-s.credentialWake:
@@ -60,9 +59,9 @@ func (s *Server) runCredentialProcessor() {
 		if err != nil || a == nil || !a.Enabled {
 			continue
 		}
-		item, err := s.m.pg.ClaimCredentialJob(s.ctx, s.m.pg.GetBool(db.SettingCredentialTraffic, false), 0)
+		item, err := s.m.pg.ClaimCredentialJob(ctx, s.m.pg.GetBool(db.SettingCredentialTraffic, false), 0)
 		if err != nil {
-			if s.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				log.Printf("[credentials] queue: %v", err)
 			}
 			continue
@@ -70,7 +69,7 @@ func (s *Server) runCredentialProcessor() {
 		if item == nil {
 			continue
 		}
-		s.processCredentialJob(s.ctx, item)
+		s.processCredentialJob(ctx, item)
 	}
 }
 func (s *Server) processCredentialJob(parent context.Context, item *db.Intelligence) {

@@ -386,43 +386,57 @@ func idParam(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
 func (s *Server) seedFindingCaseTools() {
-	_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error='服务重启中断，请重新提交整理' WHERE state IN ('queued','running')`)
+	if _, err := s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error='服务重启中断，请重新提交整理' WHERE state IN ('queued','running')`); err != nil {
+		log.Printf("[finding-cases] reset interrupted review runs: %v", err)
+	}
 	a, err := s.m.pg.GetAgentByKey("reporter")
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[finding-cases] load reporter agent: %v", err)
+		return
+	}
+	if a == nil {
 		return
 	}
 	const flag = "finding_case_tools_v3_review"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	names := []string{}
-	previous, _, _ := s.m.pg.GetSetting("finding_case_tools_v1")
-	// v3 refreshes descriptions and schemas without repeating the v2 binding migration.
-	previousReview, _, _ := s.m.pg.GetSetting("finding_case_tools_v2_review")
-	for _, t := range s.findingCaseTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
-			log.Printf("[finding-cases] refresh %s schema failed: %v", t.Name(), err)
+	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
+		names := []string{}
+		previous, _, err := tx.GetSetting("finding_case_tools_v1")
+		if err != nil {
+			return err
 		}
-		if previousReview == "true" {
-			continue
+		// v3 refreshes descriptions and schemas without repeating the v2 binding migration.
+		previousReview, _, err := tx.GetSetting("finding_case_tools_v2_review")
+		if err != nil {
+			return err
 		}
-		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, json.RawMessage(`["reporter"]`)); err != nil {
-			return
+		for _, t := range s.findingCaseTools() {
+			schema, err := json.Marshal(t.InputSchema())
+			if err != nil {
+				return fmt.Errorf("marshal %s schema: %w", t.Name(), err)
+			}
+			if err := tx.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
+				return fmt.Errorf("refresh %s schema: %w", t.Name(), err)
+			}
+			if previousReview == "true" {
+				continue
+			}
+			if err := tx.SeedTool(t.Name(), t.Description(), schema, json.RawMessage(`["reporter"]`)); err != nil {
+				return fmt.Errorf("seed %s tool: %w", t.Name(), err)
+			}
+			if previous != "true" || t.Name() == "complete_finding_case_review" {
+				names = append(names, t.Name())
+			}
 		}
-		if previous != "true" || t.Name() == "complete_finding_case_review" {
-			names = append(names, t.Name())
+		if previousReview != "true" {
+			if err := tx.AddAgentToToolBinding("reporter", names); err != nil {
+				return err
+			}
+			if err := tx.SetSetting("finding_case_tools_v2_review", "true"); err != nil {
+				return err
+			}
 		}
-	}
-	if previousReview != "true" {
-		if err := s.m.pg.AddAgentToToolBinding("reporter", names); err != nil {
-			return
-		}
-		if err := s.m.pg.SetSetting("finding_case_tools_v2_review", "true"); err != nil {
-			return
-		}
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+		return nil
+	})
 }
 
 const findingCaseReviewTaskMessage = "人工选择整理（只读原始记录）：本任务所选 finding_ids=%s。逐条读取已有报告，仅判断同一实际根因；根因明确相同则直接归并。只有证据指向相同端点、处理器/后端组件、参数或缺失检查等具体共同点，但缺少确认共同根因的关键证据时，才提交一个覆盖2..20条同任务疑似成员的分组，不要拆成两两建议；仅类型或资产相同不足以建议，没有具体共同点时保持 independent，不要因为不确定就提交建议。证据表明属于不同代码路径时可判 independent。已有或新建组应尽力更新统一报告；统一报告暂缺或待更新不阻塞 complete_finding_case_review，可由后续运行或人工补齐。禁止生成或覆盖原始报告、改评级状态、补绑证据，不归并未选记录，不探测目标，遵守人工否决。结束前调用 complete_finding_case_review 提交逐条判断并通过验收。"

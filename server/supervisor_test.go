@@ -128,6 +128,7 @@ func TestSupervisorWorkflowPG(t *testing.T) {
 	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
+	defer s.Close()
 
 	task, err := m.CreateTask("supervisor-test", "测试 Supervisor 督战流程", nil, 0, 0)
 	if err != nil {
@@ -379,6 +380,7 @@ func TestUnifiedCommanderWorkflowPG(t *testing.T) {
 	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
+	defer s.Close()
 
 	task, err := m.CreateTask("commander-test", "企业 SRC 综合挖掘测试", nil, 0, 0)
 	if err != nil {

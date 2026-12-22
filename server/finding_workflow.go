@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strconv"
 
 	"github.com/Autumn-27/artex/agent"
@@ -16,94 +15,87 @@ import (
 
 func (s *Server) seedFindingWorkflowTools() {
 	const hostSearchDescriptionFlag = "finding_workflow_tools_v3_host_search_description"
-	if value, _, _ := s.m.pg.GetSetting(hostSearchDescriptionFlag); value != "true" {
+	s.runOnceMigration(hostSearchDescriptionFlag, func(tx *db.MigrationTx) error {
 		// Only replace the original built-in text. A user-edited description is
 		// authoritative and must survive upgrades.
 		legacy := "查询记录代理已抓取的目标流量（必须指定 host，可再按 URL 子串或正文关键词过滤）。body_contains 会在已抓取的请求/响应头与正文中做全文搜索，支持任意子串和中文（至少 3 个字符），可用来找响应里的密码、密钥、报错、内网地址等。仅返回极轻量索引(id/method/url/status/resp_len)，不含任何响应内容。默认只返回 3 条、每页最多 10 条；结果多时用 page 翻页（page=0 起）；要看某条的请求/响应原文用 traffic_get(id)。回看已访问资源、找端点先用它，避免重复 curl 同一 URL。"
-		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='traffic_search' AND system AND description=$2`, traffic.TrafficSearchDescription, legacy); err != nil {
-			// Log and leave the flag unset so the next startup retries; do not
-			// return, or a transient error here would also skip the reporter
-			// migration below — the two are independent.
-			log.Printf("[evidence] upgrade traffic_search description: %v", err)
-		} else {
-			_ = s.m.pg.SetSetting(hostSearchDescriptionFlag, "true")
-		}
-	}
+		_, err := tx.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='traffic_search' AND system AND description=$2`, traffic.TrafficSearchDescription, legacy)
+		return err
+	})
 	const flag = "finding_workflow_tools_v2_reporter"
-	if value, _, _ := s.m.pg.GetSetting(flag); value == "true" {
-		return
-	}
-	for _, key := range []string{"report_finding", "add_hint", "add_task_hint"} {
-		row, err := s.m.pg.GetTool(key)
-		if err != nil {
-			log.Printf("[evidence] load %s: %v", key, err)
-			return
-		}
-		if row == nil || !row.System {
-			continue
-		}
-		var schema map[string]any
-		if err := json.Unmarshal(row.Schema, &schema); err != nil {
-			log.Printf("[evidence] invalid schema for %s: %v", key, err)
-			return
-		}
-		if schema == nil {
-			log.Printf("[evidence] missing object schema for %s", key)
-			return
-		}
-		props := objectProperty(schema, "properties")
-		if key == "report_finding" {
-			if _, exists := props["evidence_hint_id"]; !exists {
-				props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "可选：本任务中对应此漏洞的 hint ID；读取该提示保存的 traffic_refs 一并绑定，无提示时省略"}
+	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
+		for _, key := range []string{"report_finding", "add_hint", "add_task_hint"} {
+			row, err := tx.GetTool(key)
+			if err != nil {
+				return fmt.Errorf("load %s: %w", key, err)
 			}
-		} else {
-			if _, exists := props["traffic_refs"]; !exists {
-				props["traffic_refs"] = agent.HintTrafficSchema()
+			if row == nil || !row.System {
+				continue
 			}
-			hints := objectProperty(props, "hints")
-			if _, exists := hints["type"]; !exists {
-				hints["type"] = "array"
+			var schema map[string]any
+			if err := json.Unmarshal(row.Schema, &schema); err != nil {
+				return fmt.Errorf("invalid schema for %s: %w", key, err)
 			}
-			items := objectProperty(hints, "items")
-			if _, ok := items["type"]; !ok {
-				items["type"] = "object"
+			if schema == nil {
+				return fmt.Errorf("missing object schema for %s", key)
 			}
-			itemProps := objectProperty(items, "properties")
-			for name, value := range map[string]any{"text": strParam("提示内容"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
-				if _, exists := itemProps[name]; !exists {
-					itemProps[name] = value
+			props := objectProperty(schema, "properties")
+			if key == "report_finding" {
+				if _, exists := props["evidence_hint_id"]; !exists {
+					props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "可选：本任务中对应此漏洞的 hint ID；读取该提示保存的 traffic_refs 一并绑定，无提示时省略"}
+				}
+			} else {
+				if _, exists := props["traffic_refs"]; !exists {
+					props["traffic_refs"] = agent.HintTrafficSchema()
+				}
+				hints := objectProperty(props, "hints")
+				if _, exists := hints["type"]; !exists {
+					hints["type"] = "array"
+				}
+				items := objectProperty(hints, "items")
+				if _, ok := items["type"]; !ok {
+					items["type"] = "object"
+				}
+				itemProps := objectProperty(items, "properties")
+				for name, value := range map[string]any{"text": strParam("提示内容"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
+					if _, exists := itemProps[name]; !exists {
+						itemProps[name] = value
+					}
 				}
 			}
+			raw, err := json.Marshal(schema)
+			if err != nil {
+				return fmt.Errorf("marshal %s schema: %w", key, err)
+			}
+			result, err := tx.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(raw), string(row.Schema))
+			if err != nil {
+				return fmt.Errorf("upgrade %s: %w", key, err)
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("rows affected for %s: %w", key, err)
+			}
+			if n != 1 {
+				return fmt.Errorf("concurrent schema edit detected on %s", key) // preserve concurrent user edits and retry next startup
+			}
 		}
-		raw, _ := json.Marshal(schema)
-		result, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(raw), string(row.Schema))
-		if err != nil {
-			log.Printf("[evidence] upgrade %s: %v", key, err)
-			return
+		// Upgrade only the original default binding. Customized lists and enabled
+		// flags survive; the one-time flag also preserves future user unbinding.
+		readers := `["worker","reporter"]`
+		for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
+			if _, err := tx.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1 AND system AND (agents='["worker"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, key, readers); err != nil {
+				return err
+			}
 		}
-		if n, _ := result.RowsAffected(); n != 1 {
-			return
-		} // preserve concurrent user edits
-	}
-	// Upgrade only the original default binding. Customized lists and enabled
-	// flags survive; the one-time flag also preserves future user unbinding.
-	readers := `["worker","reporter"]`
-	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
-		if _, err := s.m.pg.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1 AND system AND (agents='["worker"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, key, readers); err != nil {
-			return
+		if _, err := tx.Exec(`UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, `["auto","reporter","worker","planner","mainagent","pentest"]`); err != nil {
+			return err
 		}
-	}
-	if _, err := s.m.pg.Exec(`UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, `["auto","reporter","worker","planner","mainagent","pentest"]`); err != nil {
-		return
-	}
-	// Replace the previous code default only; preserve customized binding lists.
-	if _, err := s.m.pg.Exec(`UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`); err != nil {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"}); err != nil {
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+		// Replace the previous code default only; preserve customized binding lists.
+		if _, err := tx.Exec(`UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`); err != nil {
+			return err
+		}
+		return tx.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"})
+	})
 }
 
 func objectProperty(parent map[string]any, key string) map[string]any {

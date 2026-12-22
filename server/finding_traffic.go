@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -28,55 +27,55 @@ func (s *Server) evidenceStore() *evidence.Store {
 // subsequent user unbinding of the evidence reader intact.
 func (s *Server) seedFindingTrafficTools() {
 	const flag = "finding_traffic_tools_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	for _, key := range []string{"report_finding", "update_finding_report"} {
-		var schema any
-		if key == "update_finding_report" {
-			schema = s.toolUpdateFindingReport().InputSchema()
-		} else {
-			for _, seed := range agent.BuiltinToolSeeds() {
-				if seed.Key == key {
-					schema = seed.Schema
-					break
+	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
+		for _, key := range []string{"report_finding", "update_finding_report"} {
+			var schema any
+			if key == "update_finding_report" {
+				schema = s.toolUpdateFindingReport().InputSchema()
+			} else {
+				for _, seed := range agent.BuiltinToolSeeds() {
+					if seed.Key == key {
+						schema = seed.Schema
+						break
+					}
 				}
 			}
+			raw, err := json.Marshal(schema)
+			if err != nil {
+				return fmt.Errorf("marshal %s schema: %w", key, err)
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				return fmt.Errorf("unmarshal %s schema: %w", key, err)
+			}
+			// BuiltinToolSeeds stores Schema as RawMessage; both forms marshal as JSON.
+			var properties map[string]json.RawMessage
+			if err := json.Unmarshal(obj["properties"], &properties); err != nil {
+				return fmt.Errorf("unmarshal %s properties: %w", key, err)
+			}
+			name := "traffic_refs"
+			if key == "update_finding_report" {
+				name = "evidence_version"
+			}
+			if len(properties[name]) == 0 {
+				return fmt.Errorf("missing expected property %s in %s schema", name, key)
+			}
+			if _, err := tx.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, name, string(properties[name])); err != nil {
+				return fmt.Errorf("upgrade tool %s: %w", key, err)
+			}
 		}
-		raw, err := json.Marshal(schema)
+		reporter, err := tx.GetAgentByKey("reporter")
 		if err != nil {
-			log.Printf("[evidence] tool schema: %v", err)
-			return
+			return err
 		}
-		var obj map[string]json.RawMessage
-		if err = json.Unmarshal(raw, &obj); err != nil {
-			return
+		if reporter != nil {
+			if err := tx.AddAgentToToolBinding("reporter", []string{"get_finding_traffic"}); err != nil {
+				return err
+			}
 		}
-		// BuiltinToolSeeds stores Schema as RawMessage; both forms marshal as JSON.
-		var properties map[string]json.RawMessage
-		if err = json.Unmarshal(obj["properties"], &properties); err != nil {
-			return
-		}
-		name := "traffic_refs"
-		if key == "update_finding_report" {
-			name = "evidence_version"
-		}
-		if len(properties[name]) == 0 {
-			return
-		}
-		_, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
-WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, name, string(properties[name]))
-		if err != nil {
-			log.Printf("[evidence] upgrade tool %s: %v", key, err)
-			return
-		}
-	}
-	if reporter, _ := s.m.pg.GetAgentByKey("reporter"); reporter != nil {
-		if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"get_finding_traffic"}); err != nil {
-			return
-		}
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+		return nil
+	})
 }
 
 func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
