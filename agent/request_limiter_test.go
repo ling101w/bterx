@@ -444,3 +444,118 @@ func TestProviderRateLimitPublicFactory(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestLimiterMaxConcurrencyAndDynamicReconfig(t *testing.T) {
+	l := &RequestLimiter{}
+	if err := l.Configure(0, 0, -1); err == nil {
+		t.Fatal("expected negative max_concurrency to fail")
+	}
+	if err := l.Configure(0, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	var cur, peak atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, err := l.Acquire(context.Background())
+			if err != nil {
+				t.Errorf("Acquire failed: %v", err)
+				return
+			}
+			n := cur.Add(1)
+			for {
+				p := peak.Load()
+				if n <= p || peak.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			cur.Add(-1)
+			rel()
+			rel() // idempotent
+		}()
+	}
+	wg.Wait()
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("peak concurrency = %d, want 2", got)
+	}
+
+	// Fill both slots, verify queued caller respects ctx cancellation, then
+	// raise limit dynamically and verify waiter unblocks immediately.
+	r1, err := l.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := l.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := l.Acquire(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded while full, got %v", err)
+	}
+
+	done := make(chan func(), 1)
+	go func() {
+		rel, err := l.Acquire(context.Background())
+		if err != nil {
+			t.Errorf("Acquire after reconfig failed: %v", err)
+			return
+		}
+		done <- rel
+	}()
+	time.Sleep(10 * time.Millisecond)
+	if err := l.Configure(0, 0, 3); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r3 := <-done:
+		r3()
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter did not unblock after raising max_concurrency")
+	}
+	r1()
+	r2()
+}
+
+func TestRequestLimiterTransportHoldsSlotUntilBodyClose(t *testing.T) {
+	l := &RequestLimiter{}
+	if err := l.Configure(0, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Transport: rateLimitedTransport{base: srv.Client().Transport, limiter: l}}
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While resp1.Body is open, the single concurrency slot must stay held.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL, nil)
+	if _, err := client.Do(req2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected 2nd request blocked while resp1.Body open, got %v", err)
+	}
+
+	_ = resp1.Body.Close()
+
+	// After closing resp1.Body, the slot is released immediately.
+	req3, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatalf("expected 3rd request to succeed after resp1 close, got %v", err)
+	}
+	_, _ = io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+}

@@ -642,6 +642,7 @@ type LLMProfileDTO struct {
 	APIKeyHint      string  `json:"api_key_hint,omitempty"`
 	RatePerSecond   float64 `json:"rate_per_second"`
 	RatePerMinute   float64 `json:"rate_per_minute"`
+	MaxConcurrency  int     `json:"max_concurrency"`
 	ContextWindowK  int     `json:"context_window_k"`
 	ThinkingType    string  `json:"thinking_type"`
 	ReasoningEffort string  `json:"reasoning_effort"`
@@ -677,6 +678,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		APIKeyHint:       p.APIKeyHint,
 		RatePerSecond:    p.RatePerSecond,
 		RatePerMinute:    p.RatePerMinute,
+		MaxConcurrency:   p.MaxConcurrency,
 		ContextWindowK:   p.ContextWindowK,
 		ThinkingType:     p.ThinkingType,
 		ReasoningEffort:  p.ReasoningEffort,

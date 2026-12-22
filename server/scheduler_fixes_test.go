@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,5 +296,61 @@ func TestEscalationLadderStageAndWatchdogWake(t *testing.T) {
 	evs2 := task.drainTriggers()
 	if len(evs2) != 1 || evs2[0].Kind != "progress_checkin" || !strings.Contains(evs2[0].Detail, "第 2 次复查闹钟") {
 		t.Fatalf("expected 2nd progress_checkin trigger at +15m, got %+v", evs2)
+	}
+}
+
+func TestDeadlineExtensionsResetOnRevivalRollbackAndConcurrency(t *testing.T) {
+	e := NewEngine(nil)
+	var failNext atomic.Bool
+	var calls atomic.Int32
+	e.deadlineExtender = func(taskID string, addSeconds int) (int64, int, int, error) {
+		time.Sleep(5 * time.Millisecond)
+		if failNext.Load() {
+			return 0, 0, 0, errors.New("db transient error")
+		}
+		calls.Add(1)
+		return time.Now().Add(time.Duration(addSeconds) * time.Second).Unix(), addSeconds, 300, nil
+	}
+
+	// Failed extender must roll back the reserved slot so it does not consume quota.
+	failNext.Store(true)
+	if _, err := e.ExtendTaskDeadline("88", 300, "transient failure"); err == nil {
+		t.Fatal("expected error when extender fails")
+	}
+	failNext.Store(false)
+
+	// 6 concurrent callers racing on task "88" must allow at most maxDeadlineExtensionsPerTask (2).
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := e.ExtendTaskDeadline("88", 300, "concurrent extend"); err == nil {
+				okCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != maxDeadlineExtensionsPerTask {
+		t.Fatalf("concurrent successes = %d, want %d", okCount.Load(), maxDeadlineExtensionsPerTask)
+	}
+	if calls.Load() != maxDeadlineExtensionsPerTask {
+		t.Fatalf("extender calls = %d, want %d", calls.Load(), maxDeadlineExtensionsPerTask)
+	}
+
+	// Reviving the timed-out task must clear its extension count for the fresh run.
+	e.resetTimeoutRevival("88")
+	if _, err := e.ExtendTaskDeadline("88", 300, "after revival"); err != nil {
+		t.Fatalf("expected extension allowed after resetTimeoutRevival, got: %v", err)
+	}
+
+	// Cleanup helper removes the entry from deadlineExtCount.
+	e.clearDeadlineExtensions("88")
+	e.deadlineExtMu.Lock()
+	_, exists := e.deadlineExtCount["88"]
+	e.deadlineExtMu.Unlock()
+	if exists {
+		t.Fatal("expected clearDeadlineExtensions to delete task entry")
 	}
 }

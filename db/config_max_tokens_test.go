@@ -94,7 +94,77 @@ func TestProfileMaxTokensDefaults(t *testing.T) {
 	if err != nil || p == nil {
 		t.Fatalf("ProfileByID: %v", err)
 	}
-	if p.MaxTokens != 0 || p.MaxTokensField != "" {
-		t.Fatalf("defaults: max_tokens=%d field=%q, want 0 and \"\"", p.MaxTokens, p.MaxTokensField)
+	if p.MaxTokens != 0 || p.MaxTokensField != "" || p.MaxConcurrency != 0 {
+		t.Fatalf("defaults: max_tokens=%d field=%q max_concurrency=%d, want 0, \"\", 0", p.MaxTokens, p.MaxTokensField, p.MaxConcurrency)
+	}
+}
+
+func TestProfileMaxConcurrencyRoundTrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	id, err := d.SaveProfile(&LLMProfile{
+		Name: "t-maxconc", Format: "openai", Model: "m", APIKey: "k",
+		MaxConcurrency: 6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+
+	p, err := d.ProfileByID(id)
+	if err != nil || p == nil {
+		t.Fatalf("ProfileByID: %v, p=%v", err, p)
+	}
+	if p.MaxConcurrency != 6 {
+		t.Fatalf("keyed load: max_concurrency=%d, want 6", p.MaxConcurrency)
+	}
+
+	ps, err := d.ListProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *LLMProfile
+	for _, x := range ps {
+		if x.ID == id {
+			found = x
+		}
+	}
+	if found == nil {
+		t.Fatal("profile missing from ListProfiles")
+	}
+	if found.MaxConcurrency != 6 {
+		t.Fatalf("list load: max_concurrency=%d, want 6", found.MaxConcurrency)
+	}
+
+	// Blank-key UPDATE branch must persist updated MaxConcurrency.
+	p.APIKey = ""
+	p.MaxConcurrency = 12
+	if _, err := d.SaveProfile(p); err != nil {
+		t.Fatal(err)
+	}
+	after, err := d.ProfileByID(id)
+	if err != nil || after == nil {
+		t.Fatalf("reload after update: %v", err)
+	}
+	if after.MaxConcurrency != 12 {
+		t.Fatalf("after update: max_concurrency=%d, want 12", after.MaxConcurrency)
+	}
+
+	// Negative values clamp cleanly to 0 (= unlimited).
+	after.APIKey = ""
+	after.MaxConcurrency = -4
+	if _, err := d.SaveProfile(after); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err := d.ProfileByID(id)
+	if err != nil || clamped == nil {
+		t.Fatalf("reload after clamp: %v", err)
+	}
+	if clamped.MaxConcurrency != 0 {
+		t.Fatalf("after negative clamp: max_concurrency=%d, want 0", clamped.MaxConcurrency)
 	}
 }

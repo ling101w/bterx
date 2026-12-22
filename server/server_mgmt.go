@@ -1828,6 +1828,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
+	if p.MaxConcurrency < 0 {
+		p.MaxConcurrency = 0
+	}
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
@@ -1839,6 +1842,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, 500, err.Error())
 		return
+	}
+	// Hot-apply updated rate / concurrency limits immediately to any retained
+	// limiter for this profile (even if it is not currently the active profile),
+	// waking any Go agent or pi worker blocked on the previous limit.
+	if err := s.requestLimiterForProfile(id).Configure(p.RatePerSecond, p.RatePerMinute, p.MaxConcurrency); err != nil {
+		log.Printf("[llm] reconfigure limiter for profile %d: %v", id, err)
 	}
 	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
 	// the active profile too: the global fallback and explicit task chains must

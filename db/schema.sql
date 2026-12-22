@@ -404,6 +404,7 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     api_key_hint     TEXT,
     rate_per_second  DOUBLE PRECISION NOT NULL DEFAULT 0,
     rate_per_minute  DOUBLE PRECISION NOT NULL DEFAULT 0,
+    max_concurrency  INTEGER NOT NULL DEFAULT 0,
     context_window_k INTEGER NOT NULL DEFAULT 0,
     -- 思考参数拆成两个独立字段：thinking_type=思考开关(''/disabled/enabled)，
     -- reasoning_effort=思考强度(''/low/medium/high/xhigh/max)，互不牵连。
@@ -466,6 +467,12 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_field_check
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
+-- 单配置最大同时在途并发槽位数（0=不限制 Go 侧、pi 代理回退默认/环境变量；>0=全进程共享该上限）。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_concurrency INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_concurrency_check;
+ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_concurrency_check
+    CHECK (max_concurrency >= 0);
+
 -- 自定义会话头名；补旧库。默认 '' = 不发送，旧配置行为不变。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
 

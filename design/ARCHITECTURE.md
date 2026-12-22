@@ -1,6 +1,6 @@
-# BTERX 当前系统架构（`design-v2.6` · 统一指挥官 + 动态预算/续时边界 + 事务迁移与并发加固）
+# BTERX 当前系统架构（`design-v2.6.2` · 统一指挥官 + 动态预算/续时边界 + 统一并发限流与工程加固）
 
-> **权威性声明**：本文件严格对应 `design-v2.6`（含 `CHG-004` 工程加固与清理）时刻的真实代码实现，每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
+> **权威性声明**：本文件严格对应 `design-v2.6.2`（含 `CHG-004` 与 `CHG-005` 工程加固）时刻的真实代码实现，每一项架构能力均标注真实源码位置；未实现能力不写入本文件。
 
 ## 1. 整体架构图
 
@@ -22,7 +22,7 @@ flowchart TD
     Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>实时UTC+8时钟戳<br/>agent/worker_pi.go"]
     Worker -. 显式回退 .-> Norma["内置 Norma 会话<br/>agent/worker.go"]
 
-    Pi -->|本地 HTTP /llm/*| PiProxy["Go 本地 LLM Proxy<br/>并发闸门 + 429退避 + 配额故障转移<br/>server/pi_llm_proxy.go"]
+    Pi -->|本地 HTTP /llm/*| PiProxy["Go 本地 LLM Proxy<br/>共享 Profile max_concurrency 信号量 + 429退避 + 故障转移<br/>server/pi_llm_proxy.go · agent/request_limiter.go"]
     PiProxy --> LLM["上游 LLM API"]
     Planner --> LLM
     Compactor --> LLM
@@ -98,11 +98,11 @@ stateDiagram-v2
 |---|---|---|
 | `cmd/artex/` | 入口与版本注入（构建须加 `-tags embedui`） | `main` |
 | `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账、优雅关闭排空后台 goroutine（`INV-013`） | `New`, `Close`, `restoreTaskRuntimes` (`ReconcileZombieIntents(t, 0)`) |
-| `server/logsink.go` & `server/broadcast.go` | 实时日志/事件订阅广播（发送与退订关闭统一在互斥锁内同步，`INV-013`） | `logSinkT.add`, `logSinkT.subscribe`, `broadcaster` |
-| `server/engine.go` & `server/engine_timeout.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收、动态续时次数硬顶（≤2 次）、全局排空停止 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| `server/logsink.go` & `server/broadcast.go` | 实时日志/事件订阅广播（锁内同步关闭 + `StopDB` 2s 停机排空与可重绑，`INV-013`） | `logSinkT.add`, `logSinkT.subscribe`, `logSinkT.SetDB`, `logSinkT.StopDB`, `broadcaster` |
+| `server/engine.go` & `server/engine_timeout.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收、动态续时原子硬顶（≤2 次 + 复活/删任务清理）、全局排空停止 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents`, `reserveDeadlineExtension`, `clearDeadlineExtensions` |
 | `agent/compaction.go` & `server/task_llm.go` | 冷图后台分批压缩（优先快模型、`maxBlocksPerRun=6`、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
 | `server/supervisor_probe.go` | 零成本内存遥测、单行进展与工具预算透出、WAF 冷却、复查闹钟 | `intentTelemetry.observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner` |
-| `server/pi_llm_proxy.go` | Pi 子进程本地 Go LLM 代理、并发闸门、429 退避、配额切换 | `llmConcurrencyGate`, `newPiLLMProxyHandler` |
+| `agent/request_limiter.go` & `server/pi_llm_proxy.go` | 跨 Go Agent 与 Pi Worker 统一 Profile 级 `max_concurrency` 信号量 + RPS/RPM 限流、429 自适应冷却退避、配额故障转移 | `RequestLimiter.Configure`, `RequestLimiter.Acquire`, `releaseOnCloseBody`, `llmConcurrencyGate`, `piLLMProxy.acquireSlot` |
 | `server/dreamer.go` & `agent/dreamer.go` | 增强版后台无工具合成器（6 类提案 + UTF-8 安全截断 + `lastMaxFactID` 触发 + `Thinking: "disabled"`/`MaxTokens 4096→8192` + `v2.5` 逐条宽容过滤） | `maybeTriggerDreamer`, `truncateUTF8Bytes`, `buildDreamerSnapshotWithContext`, `Dreamer.Reflect` |
 | `db/migrations.go` & `server/orchestration.go` | 事务型一次性启动迁移框架（`pg_advisory_xact_lock` + 失败整事务回滚且不落 flag，`INV-014`）、Agent/Tool/Prompt 种子（当前标志 `src_planner_funnel_v15`） | `DB.RunOnceMigration`, `MigrationTx`, `Server.runOnceMigration`, `seedSRCPlannerTools` |
 | `agent/goals.go` | 目标拆解与轻量小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |

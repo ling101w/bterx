@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -28,6 +29,15 @@ type dbWriteReq struct {
 	ll  LogLine
 }
 
+// logDBSink captures the DB methods used by logSinkT so unit tests can verify
+// async persistence, bounded shutdown draining, and re-binding cleanly.
+type logDBSink interface {
+	RecentLogs(limit int) ([]*db.DBLog, error)
+	InsertLog(level, tag, text string) (int64, error)
+}
+
+const logSinkDrainTimeout = 2 * time.Second
+
 // logSinkT tees the standard logger into an in-memory ring buffer and fans new
 // lines out to SSE subscribers, so the UI can show a live backend log stream.
 // It still passes everything through to stderr (the terminal keeps working).
@@ -39,8 +49,13 @@ type logSinkT struct {
 	subs map[chan LogLine]struct{}
 	out  io.Writer // passthrough (stderr)
 
-	dbOnce sync.Once
-	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
+	// dbLifecycleMu serializes SetDB/StopDB transitions outside mu so logging
+	// (Write/add) never blocks on DB history reads or shutdown drains.
+	dbLifecycleMu sync.Mutex
+	dbTarget      logDBSink
+	dbCh          chan dbWriteReq // buffered async channel; nil until SetDB is called
+	dbCancel      context.CancelFunc
+	dbDone        chan struct{}
 }
 
 var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
@@ -49,72 +64,164 @@ var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.St
 // (still writing to stderr). Call once at startup, as early as possible.
 func StartLogCapture() { log.SetOutput(logSink) }
 
-// SetDB wires a postgres DB into the sink once (idempotent). It:
+// SetDB wires a postgres DB into the sink (idempotent for the same DB instance;
+// supports clean re-binding after StopDB). It:
 //  1. Restores the last 100 log rows from DB into the ring so the /logs page
 //     shows history immediately after restart.
-//  2. Starts an async goroutine that persists every subsequent log line to DB.
+//  2. Starts an async goroutine that persists every subsequent log line to DB
+//     and drains queued lines within a bounded timeout on shutdown.
 func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 	if pg == nil {
 		return
 	}
-	s.dbOnce.Do(func() {
-		ch := make(chan dbWriteReq, 2000)
-		s.mu.Lock()
-		s.dbCh = ch
-		s.mu.Unlock()
+	s.setDBSink(ctx, pg)
+}
 
-		// Restore last 100 rows from DB → prepend to ring as history context.
-		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
-			s.mu.Lock()
-			restored := make([]LogLine, 0, len(logs))
-			for _, l := range logs {
-				s.seq++
-				restored = append(restored, LogLine{
-					Seq:   s.seq,
-					DBID:  l.ID,
-					TS:    l.CreatedAt.Format(time.RFC3339),
-					Level: l.Level,
-					Tag:   l.Tag,
-					Text:  l.Text,
-				})
-			}
-			// Prepend history before any in-memory startup logs already in ring.
-			s.ring = append(restored, s.ring...)
-			if len(s.ring) > s.cap {
-				s.ring = s.ring[len(s.ring)-s.cap:]
-			}
+// StopDB detaches and gracefully drains the async DB writer if it is currently
+// bound to pg. Safe to call multiple times or when unbound.
+func (s *logSinkT) StopDB(pg *db.DB) {
+	if pg == nil {
+		return
+	}
+	s.stopDBSink(pg)
+}
+
+func (s *logSinkT) setDBSink(ctx context.Context, target logDBSink) {
+	if target == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.dbLifecycleMu.Lock()
+	defer s.dbLifecycleMu.Unlock()
+
+	s.mu.Lock()
+	if s.dbTarget == target && s.dbDone != nil {
+		select {
+		case <-s.dbDone:
+			// Previous writer exited (e.g. parent context cancelled); allow re-binding.
+		default:
 			s.mu.Unlock()
+			return
 		}
+	}
+	prevCancel := s.dbCancel
+	prevDone := s.dbDone
+	s.dbCh = nil
+	s.dbCancel = nil
+	s.dbDone = nil
+	s.dbTarget = nil
+	s.mu.Unlock()
 
-		// Async writer: picks from channel and inserts into server_logs.
-		// Uses os.Stderr directly to report errors and avoids recursive log calls.
-		go func() {
-			for {
-				select {
-				case req, ok := <-ch:
-					if !ok {
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if prevDone != nil {
+		<-prevDone
+	}
+
+	// Restore last 100 rows from DB → prepend to ring as history context.
+	if logs, err := target.RecentLogs(100); err == nil && len(logs) > 0 {
+		s.mu.Lock()
+		restored := make([]LogLine, 0, len(logs))
+		for _, l := range logs {
+			s.seq++
+			restored = append(restored, LogLine{
+				Seq:   s.seq,
+				DBID:  l.ID,
+				TS:    l.CreatedAt.Format(time.RFC3339),
+				Level: l.Level,
+				Tag:   l.Tag,
+				Text:  l.Text,
+			})
+		}
+		// Prepend history before any in-memory startup logs already in ring.
+		s.ring = append(restored, s.ring...)
+		if len(s.ring) > s.cap {
+			s.ring = s.ring[len(s.ring)-s.cap:]
+		}
+		s.mu.Unlock()
+	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	ch := make(chan dbWriteReq, 2000)
+	done := make(chan struct{})
+
+	s.mu.Lock()
+	s.dbTarget = target
+	s.dbCh = ch
+	s.dbCancel = cancel
+	s.dbDone = done
+	s.mu.Unlock()
+
+	persist := func(req dbWriteReq) {
+		id, err := target.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[logsink] db write: %v\n", err)
+			return
+		}
+		// Stamp DBID back into the ring entry so history pagination works.
+		s.mu.Lock()
+		for i := range s.ring {
+			if s.ring[i].Seq == req.seq {
+				s.ring[i].DBID = id
+				break
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	// Async writer: picks from channel and inserts into server_logs.
+	// On context cancellation, drains already-buffered entries within
+	// logSinkDrainTimeout so final shutdown logs are not silently dropped.
+	go func() {
+		defer close(done)
+		defer cancel()
+		for {
+			select {
+			case req := <-ch:
+				persist(req)
+			case <-childCtx.Done():
+				deadline := time.Now().Add(logSinkDrainTimeout)
+				for time.Now().Before(deadline) {
+					select {
+					case req := <-ch:
+						persist(req)
+					default:
 						return
 					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
-					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
-						continue
-					}
-					// Stamp DBID back into the ring entry so history pagination works.
-					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
-							break
-						}
-					}
-					s.mu.Unlock()
-				case <-ctx.Done():
-					return
 				}
+				return
 			}
-		}()
-	})
+		}
+	}()
+}
+
+func (s *logSinkT) stopDBSink(target logDBSink) {
+	s.dbLifecycleMu.Lock()
+	defer s.dbLifecycleMu.Unlock()
+
+	s.mu.Lock()
+	if target != nil && s.dbTarget != target {
+		s.mu.Unlock()
+		return
+	}
+	cancel := s.dbCancel
+	done := s.dbDone
+	s.dbCh = nil
+	s.dbCancel = nil
+	s.dbDone = nil
+	s.dbTarget = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 // Write implements io.Writer for the log package: one call per log.Printf line.

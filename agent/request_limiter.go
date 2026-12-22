@@ -3,20 +3,24 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sync"
 	"time"
 )
 
-// RequestLimiter counts HTTP attempts in rolling second/minute windows. Keep it
-// outside provider caches so rebuilding a provider does not reset its quota.
-// Its zero value is ready for use; limits are set by NewProviderWithLimiter.
+// RequestLimiter enforces rolling second/minute rate windows AND an optional
+// max in-flight concurrency semaphore across all callers sharing a profile.
+// Keep it outside provider caches so rebuilding a provider does not reset quota
+// or active concurrency tracking. Its zero value is ready for use.
 type RequestLimiter struct {
-	mu      sync.Mutex
-	windows [2]requestWindow
-	sent    []time.Time
-	changed chan struct{}
+	mu             sync.Mutex
+	windows        [2]requestWindow
+	maxConcurrency int
+	inFlight       int
+	sent           []time.Time
+	changed        chan struct{}
 }
 
 type requestWindow struct {
@@ -25,6 +29,15 @@ type requestWindow struct {
 }
 
 func (l *RequestLimiter) configure(perSecond, perMinute float64) error {
+	return l.Configure(perSecond, perMinute, 0)
+}
+
+// Configure updates rolling rate limits and max in-flight concurrency (0 = unlimited).
+// Safe to call concurrently with Acquire/release; wakes waiting callers immediately.
+func (l *RequestLimiter) Configure(perSecond, perMinute float64, maxConcurrency int) error {
+	if maxConcurrency < 0 {
+		return fmt.Errorf("LLM max_concurrency must be >= 0")
+	}
 	var windows [2]requestWindow
 	for i, rate := range [2]float64{perSecond, perMinute} {
 		if math.IsNaN(rate) || math.IsInf(rate, 0) {
@@ -48,26 +61,51 @@ func (l *RequestLimiter) configure(perSecond, perMinute float64) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.windows == windows && l.maxConcurrency == maxConcurrency && l.changed != nil {
+		return nil
+	}
 	l.windows = windows
+	l.maxConcurrency = maxConcurrency
+	l.broadcastLocked()
+	return nil
+}
+
+func (l *RequestLimiter) broadcastLocked() {
 	if l.changed != nil {
 		close(l.changed)
 	}
 	l.changed = make(chan struct{})
-	return nil
 }
 
-// wait counts a request only when it may actually proceed. Waiters recheck both
-// windows under the same lock, so concurrency and cancellation cannot overbook
-// capacity. Requests in (now-period, now] count toward each rolling window.
-func (l *RequestLimiter) wait(ctx context.Context) error {
+func (l *RequestLimiter) waitChanLocked() chan struct{} {
+	if l.changed == nil {
+		l.changed = make(chan struct{})
+	}
+	return l.changed
+}
+
+// Acquire waits until BOTH a concurrency slot (when maxConcurrency > 0) AND
+// both rolling rate windows permit a request to proceed. Callers MUST invoke
+// the returned release function (idempotent) once the HTTP attempt/stream ends.
+func (l *RequestLimiter) Acquire(ctx context.Context) (func(), error) {
 	if l == nil {
-		return ctx.Err()
+		return func() {}, ctx.Err()
 	}
 	for {
 		l.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			l.mu.Unlock()
-			return err
+			return nil, err
+		}
+		if l.maxConcurrency > 0 && l.inFlight >= l.maxConcurrency {
+			changed := l.waitChanLocked()
+			l.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-changed:
+				continue
+			}
 		}
 		now := time.Now()
 		// Retain at least a minute across limit changes, including while limits
@@ -106,21 +144,55 @@ func (l *RequestLimiter) wait(ctx context.Context) error {
 		}
 		if delay <= 0 {
 			l.sent = append(l.sent, now)
+			l.inFlight++
 			l.mu.Unlock()
-			return nil
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					l.mu.Lock()
+					if l.inFlight > 0 {
+						l.inFlight--
+					}
+					if l.maxConcurrency > 0 {
+						l.broadcastLocked()
+					}
+					l.mu.Unlock()
+				})
+			}, nil
 		}
-		changed := l.changed
+		changed := l.waitChanLocked()
 		l.mu.Unlock()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-changed:
 			timer.Stop()
 		case <-timer.C:
 		}
 	}
+}
+
+// wait checks rolling windows (used by rate-only unit tests).
+func (l *RequestLimiter) wait(ctx context.Context) error {
+	release, err := l.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
+type releaseOnCloseBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *releaseOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
 }
 
 type rateLimitedTransport struct {
@@ -129,8 +201,15 @@ type rateLimitedTransport struct {
 }
 
 func (t rateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.limiter.wait(req.Context()); err != nil {
+	release, err := t.limiter.Acquire(req.Context())
+	if err != nil {
 		return nil, err
 	}
-	return t.base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		release()
+		return resp, err
+	}
+	resp.Body = &releaseOnCloseBody{ReadCloser: resp.Body, release: release}
+	return resp, nil
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
+// 任务级超时协调器(见 design/modules/scheduler.md)。
 // 绝对墙钟:每个带 timeout 的任务一个定时 goroutine,到点驱动有序收尾时序:
 //   ① settling → ② worker 停领新意图 / ③ planner 丢弃普通 notify
 //   ④ 等在跑 worker drain(受 grace) → ⑤ 终局一轮 planner 判定 → ⑥ 定终态(带守卫)
@@ -111,6 +111,39 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.preDeadlineNotified.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.clearDeadlineExtensions(taskID)
+}
+
+func (e *Engine) reserveDeadlineExtension(taskID string) bool {
+	e.deadlineExtMu.Lock()
+	defer e.deadlineExtMu.Unlock()
+	if e.deadlineExtCount == nil {
+		e.deadlineExtCount = make(map[string]int)
+	}
+	if e.deadlineExtCount[taskID] >= maxDeadlineExtensionsPerTask {
+		return false
+	}
+	e.deadlineExtCount[taskID]++
+	return true
+}
+
+func (e *Engine) releaseDeadlineExtension(taskID string) {
+	e.deadlineExtMu.Lock()
+	defer e.deadlineExtMu.Unlock()
+	if e.deadlineExtCount == nil {
+		return
+	}
+	if n := e.deadlineExtCount[taskID]; n > 1 {
+		e.deadlineExtCount[taskID] = n - 1
+	} else {
+		delete(e.deadlineExtCount, taskID)
+	}
+}
+
+func (e *Engine) clearDeadlineExtensions(taskID string) {
+	e.deadlineExtMu.Lock()
+	defer e.deadlineExtMu.Unlock()
+	delete(e.deadlineExtCount, taskID)
 }
 
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
@@ -155,13 +188,6 @@ func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string
 	if e.isSettling(taskID) {
 		return agent.DeadlineExtensionResult{}, fmt.Errorf("任务已进入超时收尾阶段，无法再续时")
 	}
-	usedCalls := 0
-	if v, ok := e.deadlineExtensions.Load(taskID); ok {
-		usedCalls, _ = v.(int)
-	}
-	if usedCalls >= maxDeadlineExtensionsPerTask {
-		return agent.DeadlineExtensionResult{}, fmt.Errorf("本任务已达续时次数上限（最多 %d 次），请抓紧收尾或交由下轮重开", maxDeadlineExtensionsPerTask)
-	}
 	step := db.ClampDeadlineExtensionStep(addSeconds)
 
 	var t *Task
@@ -189,11 +215,14 @@ func (e *Engine) ExtendTaskDeadline(taskID string, addSeconds int, reason string
 		}
 		extender = e.m.ExtendTaskDeadline
 	}
+	if !e.reserveDeadlineExtension(taskID) {
+		return agent.DeadlineExtensionResult{}, fmt.Errorf("本任务已达续时次数上限（最多 %d 次），请抓紧收尾或交由下轮重开", maxDeadlineExtensionsPerTask)
+	}
 	newDL, added, remCap, err := extender(taskID, step)
 	if err != nil {
+		e.releaseDeadlineExtension(taskID)
 		return agent.DeadlineExtensionResult{}, err
 	}
-	e.deadlineExtensions.Store(taskID, usedCalls+1)
 	if newDL > 0 {
 		e.deadline.Store(taskID, newDL)
 	}

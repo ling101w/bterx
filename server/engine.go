@@ -252,7 +252,8 @@ type Engine struct {
 	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
 	sameFamilyRotate     func(pinnedID int64) (int64, string)
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
-	deadlineExtensions   sync.Map // taskID -> int, per-task deadline extension call count (max 2)
+	deadlineExtMu        sync.Mutex
+	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
 	dreamerProvider      func() (llm.Provider, string)
 }
 
@@ -482,6 +483,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.clearDeadlineExtensions(taskID)
 	e.slotPlans.Delete(taskID)
 	e.lastZombieCheck.Delete(taskID)
 	e.lastQuotaReopen.Delete(taskID)

@@ -253,3 +253,78 @@ func TestPiLLMProxyQuotaFailoverRewritesModelAndTripsPrimary(t *testing.T) {
 		t.Fatalf("expected primary=1 backup=1, got primary=%d backup=%d", primaryHits, backupHits)
 	}
 }
+
+func TestPiLLMProxySharesProfileMaxConcurrencyLimiter(t *testing.T) {
+	var inFlight int32
+	var peak int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := atomic.AddInt32(&inFlight, 1)
+		for {
+			prev := atomic.LoadInt32(&peak)
+			if cur <= prev || atomic.CompareAndSwapInt32(&peak, prev, cur) {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		atomic.AddInt32(&inFlight, -1)
+	}))
+	defer upstream.Close()
+
+	// Shared profile limiter configured to 5 overrides the legacy 2-slot pi gate
+	// AND coordinates with a Go caller occupying 1 slot simultaneously.
+	shared := &agent.RequestLimiter{}
+	if err := shared.Configure(0, 0, 5); err != nil {
+		t.Fatal(err)
+	}
+	goSlotRelease, err := shared.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer goSlotRelease()
+
+	proxy := &piLLMProxy{
+		label: "test-shared-limiter",
+		resolve: func(llm.Format) ([]piProxyCandidate, error) {
+			return []piProxyCandidate{{
+				profileID: 42,
+				name:      "glm-5.4",
+				cfg: agent.Config{
+					Format:         llm.FormatOpenAI,
+					BaseURL:        upstream.URL + "/v1",
+					APIKey:         "sk-test",
+					Model:          "glm-5.4",
+					MaxConcurrency: 5,
+				},
+			}}, nil
+		},
+		health:     llmpool.NewRegistry(nil, nil),
+		gate:       newLLMConcurrencyGate(2), // smaller than profile's 5 to prove profile wins
+		limiterFor: func(int64) *agent.RequestLimiter { return shared },
+		backoffFn:  func(int, bool, agent.RetryConfig) time.Duration { return time.Millisecond },
+		clients:    map[string]*http.Client{},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(`{"model":"glm-5.4","messages":[]}`))
+			rec := httptest.NewRecorder()
+			proxy.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200, got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 1 slot held by goSlotRelease + up to 4 slots for pi proxy = peak must be <= 4
+	// and > 2 (proving profile max_concurrency=5 overrode legacy gate=2).
+	if got := atomic.LoadInt32(&peak); got > 4 || got < 3 {
+		t.Fatalf("peak upstream concurrency = %d, want 3..4 (shared cap 5 with 1 Go slot held, overriding legacy gate 2)", got)
+	}
+}

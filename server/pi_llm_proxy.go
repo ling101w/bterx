@@ -95,6 +95,26 @@ func (g *llmConcurrencyGate) MarkRateLimited(key string, d time.Duration) {
 	g.mu.Unlock()
 }
 
+// WaitPacing waits out any active 429 adaptive cooldown window on key without
+// taking a slot from the legacy fixed-size gate semaphore.
+func (g *llmConcurrencyGate) WaitPacing(ctx context.Context, key string) error {
+	if g == nil || key == "" {
+		return nil
+	}
+	for {
+		g.mu.Lock()
+		until := g.paceUntil[key]
+		g.mu.Unlock()
+		wait := time.Until(until)
+		if wait <= 0 {
+			return nil
+		}
+		if sleepCtx(ctx, wait) {
+			return ctx.Err()
+		}
+	}
+}
+
 func (g *llmConcurrencyGate) Acquire(ctx context.Context, key string) (func(), error) {
 	if g == nil || key == "" {
 		return func() {}, nil
@@ -141,10 +161,50 @@ type piLLMProxy struct {
 	advanceTaskChain func(cand piProxyCandidate, cause error) bool
 	health           *llmpool.Registry
 	gate             *llmConcurrencyGate
+	limiterFor       func(profileID int64) *agent.RequestLimiter
 	backoffFn        func(attempt int, rateLimited bool, retry agent.RetryConfig) time.Duration
 
 	clientMu sync.Mutex
 	clients  map[string]*http.Client
+}
+
+func (p *piLLMProxy) acquireSlot(ctx context.Context, cand piProxyCandidate, gateKey string) (func(), error) {
+	usesProfileLimiter := p.limiterFor != nil && (cand.cfg.MaxConcurrency > 0 || cand.cfg.RatePerSecond > 0 || cand.cfg.RatePerMinute > 0)
+	if !usesProfileLimiter {
+		return p.gate.Acquire(ctx, gateKey)
+	}
+	lim := p.limiterFor(cand.profileID)
+	if lim == nil {
+		return p.gate.Acquire(ctx, gateKey)
+	}
+	if err := lim.Configure(cand.cfg.RatePerSecond, cand.cfg.RatePerMinute, cand.cfg.MaxConcurrency); err != nil {
+		return nil, err
+	}
+	if cand.cfg.MaxConcurrency > 0 {
+		// Profile's explicit max_concurrency is the single unified semaphore shared
+		// with Go agents (Planner/Dreamer/Compactor/Norma), overriding the legacy
+		// fixed 3-slot pi gate while still honoring adaptive 429 pacing.
+		if err := p.gate.WaitPacing(ctx, gateKey); err != nil {
+			return nil, err
+		}
+		return lim.Acquire(ctx)
+	}
+	// Profile only configured RPS/RPM without explicit max_concurrency: acquire
+	// the legacy pi gate slot first (including pacing), then consume the rate
+	// window right before dispatching the upstream request.
+	gateRel, err := p.gate.Acquire(ctx, gateKey)
+	if err != nil {
+		return nil, err
+	}
+	limRel, err := lim.Acquire(ctx)
+	if err != nil {
+		gateRel()
+		return nil, err
+	}
+	return func() {
+		limRel()
+		gateRel()
+	}, nil
 }
 
 func (r *taskLLMRuntime) piLLMProxyHandler() http.Handler {
@@ -152,9 +212,12 @@ func (r *taskLLMRuntime) piLLMProxyHandler() http.Handler {
 		return nil
 	}
 	s := r.s
+	s.cfgMu.Lock()
 	if s.piLLMGate == nil {
 		s.piLLMGate = newLLMConcurrencyGate(0)
 	}
+	gate := s.piLLMGate
+	s.cfgMu.Unlock()
 	return &piLLMProxy{
 		label: fmt.Sprintf("task=%s agent=%s", r.taskID, r.agentKey),
 		resolve: func(reqFormat llm.Format) ([]piProxyCandidate, error) {
@@ -163,9 +226,10 @@ func (r *taskLLMRuntime) piLLMProxyHandler() http.Handler {
 		advanceTaskChain: func(cand piProxyCandidate, cause error) bool {
 			return r.advancePiTaskChain(cand, cause)
 		},
-		health:  s.llmHealth,
-		gate:    s.piLLMGate,
-		clients: map[string]*http.Client{},
+		health:     s.llmHealth,
+		gate:       gate,
+		limiterFor: s.requestLimiterForProfile,
+		clients:    map[string]*http.Client{},
 	}
 }
 
@@ -535,7 +599,7 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if ctx.Err() != nil {
 				return
 			}
-			release, acqErr := p.gate.Acquire(ctx, gateKey)
+			release, acqErr := p.acquireSlot(ctx, cand, gateKey)
 			if acqErr != nil {
 				return
 			}
