@@ -36,7 +36,12 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 	return map[string][]actool.CoreTool{
 		"mainagent": ts.MainAgentTools(),
 		"planner":   ts.PlannerTools(),
-		"worker":    ts.WorkerTools(),
+		"worker": append(
+			ts.WorkerTools(),
+			NewCVELookupTool(""),
+			NewReconProbeTool(nil, 0, nil),
+			NewJSExtractTool(nil, 0, nil),
+		),
 		// goals（目标拆解器）默认绑 set_goals + set_constraints + 轻量批量范围小工具。
 		"goals": {ts.setGoals(), ts.setConstraints(), ts.parseScopeTargetsTool(""), ts.batchImportScopeTool("")},
 		// auto 默认绑漏洞上报 + 资产管理工具，其他域工具可在 UI 按需勾选。

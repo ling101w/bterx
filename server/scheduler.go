@@ -183,9 +183,13 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	// finding fires only for triggers live at the moment it appears. Otherwise a
 	// trigger enabled later would replay the entire historical backlog at once.
 	maxID := last
+	autoVerify := sc.s.autoVerifyFindingsEnabled()
 	for _, e := range events {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
+		}
+		if autoVerify {
+			sc.s.EnqueueFindingVerification(e.TaskID, e.NodeID)
 		}
 		if len(want) == 0 {
 			continue
@@ -193,6 +197,11 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 		msgCtx := fmt.Sprintf("\n\n【本次由任务发现 finding 触发】\n发现: [%s/%s] %s",
 			e.VulnClass, e.Severity, e.Summary)
 		for _, tr := range want {
+			// When auto_verify_findings is active, reporter is gated until Finding Verifier
+			// marks the finding confirmed (avoiding drafting reports for false positives).
+			if autoVerify && tr.AgentKey == "reporter" {
+				continue
+			}
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding 触发 · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}

@@ -51,13 +51,53 @@ func dreamerBackgroundEnabled() bool {
 	if v == "0" || v == "false" || v == "off" || v == "no" {
 		return false
 	}
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_DREAMER_MODE")))
+	if mode == "off" || mode == "0" || mode == "false" {
+		return false
+	}
 	return true
+}
+
+func dreamerMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_DREAMER_MODE"))) {
+	case "always":
+		return "always"
+	case "off", "0", "false":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// dreamerShouldSkipForTask narrows Dreamer away from short single-host tasks
+// when auto_verify_findings is active (Finding Verifier handles immediate post-finding
+// verification & chaining), while keeping Dreamer active on multi-asset or long tasks.
+func dreamerShouldSkipForTask(t *Task, verifierActive bool) bool {
+	if !dreamerBackgroundEnabled() {
+		return true
+	}
+	if dreamerMode() == "always" || !verifierActive || t == nil {
+		return false
+	}
+	if t.TimeoutSeconds > 0 && t.TimeoutSeconds <= 45*60 {
+		hosts := agent.ExtractTargetHosts(t.Description+"\n"+t.Goal, 2)
+		if len(hosts) < 2 {
+			return true
+		}
+	}
+	return false
 }
 
 // SetDreamerProvider wires the cheap/fast LLM provider used for low-frequency
 // background cross-asset synthesis (Dreamer).
 func (e *Engine) SetDreamerProvider(fn func() (llm.Provider, string)) {
 	e.dreamerProvider = fn
+}
+
+// SetAutoVerifyFindingsResolver informs Dreamer when the asynchronous Finding
+// Verifier is active so Dreamer can focus on pre-finding / multi-asset gaps.
+func (e *Engine) SetAutoVerifyFindingsResolver(fn func() bool) {
+	e.autoVerifyEnabled = fn
 }
 
 // DreamerProposalsForTask returns the latest citation-verified background
@@ -79,7 +119,8 @@ func (e *Engine) DreamerProposalsForTask(taskID string) []agent.DreamerProposal 
 // maybeTriggerDreamer runs an asynchronous, single-flight, bounded-budget
 // Dreamer synthesis pass once enough new facts accumulate and cooldown passes.
 func (e *Engine) maybeTriggerDreamer(ctx context.Context, t *Task) {
-	if !dreamerBackgroundEnabled() || t == nil || t.Store == nil || e.dreamerProvider == nil {
+	verifierActive := e.autoVerifyEnabled != nil && e.autoVerifyEnabled()
+	if dreamerShouldSkipForTask(t, verifierActive) || t == nil || t.Store == nil || e.dreamerProvider == nil {
 		return
 	}
 	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {

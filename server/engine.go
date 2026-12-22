@@ -255,6 +255,7 @@ type Engine struct {
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
 	dreamerProvider      func() (llm.Provider, string)
+	autoVerifyEnabled    func() bool
 }
 
 type hostCooldownEntry struct {
@@ -305,7 +306,8 @@ func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActive
 		switch ev.Kind {
 		case "done", "finding", "probe_alert", "progress_checkin", "escalation_ladder",
 			"goal", "hint", "goal_deleted", "goal_edited", "cancelled",
-			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout", "dreamer_advice":
+			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout", "dreamer_advice",
+			"verifier_chain_hint", "verifier_disproved":
 			return false
 		}
 	}

@@ -38,22 +38,24 @@
 | 能力 | 源码位置 | 关键符号 |
 |---|---|---|
 | Worker 装配、预算接入与退出落盘 | `agent/worker.go` | `workerDefaultTmpl`, `renderIntentTask`, `Worker.execute`, `renderObjectiveTerminalHandoff` |
+| Pi RPC 适配、UDS 桥接、预算收尾与检查点 | `agent/worker_pi.go` | `bterxPiBridgeJS`, `startPiBridgeServerWithSocket`, `executeWithPi`, `buildPiCheckpoint`, `buildPiEnv` |
+| 轻量容器化隔离运行器与路径映射 | `agent/worker_container.go`, `docker/Dockerfile.worker`, `docker/uds-forwarder.mjs` | `WorkerContainerConfig`, `TaskContainerManager`, `containerPathMap` |
+| 宿主机共享离线 CVE 检索与信息收集工具 | `agent/advisory_lookup.go`, `agent/recon_tools.go` | `NewCVELookupTool`, `BuildAdvisoryIndex`, `VersionMatchesRange`, `NewReconProbeTool`, `NewJSExtractTool` |
 | 同源多别名非阻塞去重软提醒 | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
-| Pi RPC 适配、桥接扩展、预算收尾与检查点 | `agent/worker_pi.go` | `bterxPiBridgeJS`, `executeWithPi`, `buildPiCheckpoint`, `buildPiModelsJSON`, `buildPiEnv` |
 | 工具调用预算与墙钟安全上限 | `agent/budget.go` | `MinToolBudget`(30), `MaxToolBudget`(600), `NormalizeToolBudget`, `IntentToolCallBudget`, `graceForToolBudget` |
 | 同资产跨轮简报、目录产物提取与换面提醒 | `agent/asset_brief.go` | `LoadAssetBrief`, `AppendAssetBrief`, `listRunDirArtifacts`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
 
-## 7. 关联约束
+## 7. 轻量容器化运行模式与内置工具箱
+
+- **按任务轻量常驻容器（`ARTEX_WORKER_CONTAINER=1` 按需开启）**：
+  - 每个任务懒启动 1 个共享只读镜像层的轻量容器（`--memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges`，硬禁止 `--network=host`），各意图通过 `docker exec -i` 跑 `pi --mode rpc`，任务清理或 `Server.Close()` 时统一回收。
+  - **Unix Domain Socket 零端口桥接**：宿主机在短路径 `/tmp/bterx-uds/<hash>` 创建 Unix Socket 并挂载到容器 `/run/bterx-bridge`，容器内 `uds-forwarder.mjs` 复用本地环回端口转发至宿主机 Bridge 与 `pi_llm_proxy`，不向容器暴露任何宿主机 TCP 端口；Bridge 层自动执行 `/work <-> <hostTaskDir>` 双向路径映射，保证宿主机 `guard` 边界校验完全一致。
+  - **只读共享低内存设计**：精简词典以 `:ro` 共享挂载；离线 CVE 索引留存在宿主机 Go 进程单份共享，不打进容器镜像；通用镜像不含 Chromium/Playwright。
+- **内置顺手工具（仅绑定 `worker`，均受资产拦截闸门与 `INV-008` 约束）**：
+  - `recon_probe`：并发探测最多 20 个目标的 DNS IP、状态码、跳转、标题、Server/组件指纹与 TLS SAN，并直接合并写入 `assets` 台账；
+  - `js_extract`：静态抓取授权页面与关联 `<script src>` 包，提取 API/GraphQL/WebSocket 路由、查询参数名与前端公开配置键；
+  - `cve_lookup`：查询宿主机共享只读 SQLite FTS5 / JSONL 离线索引，按 SemVer 版本区间自动排除已修复版本，结果仅作验证参考（禁凭版本号直接报洞）。
+
+## 8. 关联约束
 
 - **关联不变量**：`INV-003`、`INV-004`、`INV-005`、`INV-006`、`INV-007`、`INV-008`、`INV-009`
-
-## 8. TODO：Worker 轻型容器化隔离规划
-
-> **状态**：`TODO（尚未实现）` — 当前 Worker 仍以宿主机子进程（`exec.Command` + `Setpgid`）运行。
-
-由于 Pi RPC 模式下真实上游 LLM API Key、PostgreSQL 连接与安全护栏均留在宿主机 Go 进程侧，Worker 子进程仅通过随机 Token HTTP Bridge + stdin/stdout JSON-RPC + 单意图隔离目录与宿主机交互，具备天然的轻型容器化条件：
-
-- [ ] **运行时形态**：每任务启 1 个轻量常驻容器（挂载 `<taskDir>:/work`），各意图通过 `docker exec -i` 跑 `pi --mode rpc`，冷启动 <100ms，任务结束统一回收；强隔离场景可选每意图一次性容器或 gVisor (`runsc`) / Kata。
-- [ ] **Unix Domain Socket 桥接**：将 `startPiBridgeServerFull` 从 `127.0.0.1:0` 升级为挂载 Unix Socket，容器内 `bterx-bridge.mjs` 经 Socket 回连宿主机工具/护栏/`pi_llm_proxy`，不暴露宿主机端口。
-- [ ] **路径映射与网络边界**：Bridge 层完成 `/work <-> <hostRunDir>` 双向映射；容器走独立 bridge 网络经代理出网（禁用 `--network=host`），硬拦截宿主机 `127.0.0.1`、PG `5432` 与云元数据 `169.254.169.254`。
-- [ ] **工具镜像与资源硬限**：维护 Debian-slim/Alpine 工具镜像（`node/pi`、`python3`、`curl` 与常用扫描 CLI），强制 `--memory=1g --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges`。

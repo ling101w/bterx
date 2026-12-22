@@ -1,6 +1,6 @@
 # BTERX 系统架构设计（当前实现）
 
-> **权威性声明**：本文件严格描述当前基线（`design-v2.6.2`）的真实运行架构与源码落点；历史演进与取舍原因单独维护在 `design/decisions/` 与 `design/changes/` 中。
+> **权威性声明**：本文件严格描述当前基线（`design-v2.7`）的真实运行架构与源码落点；历史演进与取舍原因单独维护在 `design/decisions/` 与 `design/changes/` 中。
 
 ## 1. 整体架构图
 
@@ -108,7 +108,9 @@ stateDiagram-v2
 | `agent/goals.go` | 目标拆解与范围导入小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go`, `agent/planner_policy.go`, `agent/planner_memo.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook、三段滚动备忘与 `PARKED:` 唤醒 | `plannerDefaultTmpl`, `plannerToolNames`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | `agent/commander.go` | 全局态势分层视图、跨资产线索抽取、墓碑汇总、防幻觉写门禁 | `buildLayeredChainView`, `extractCrossAssetClues`, `classifyFactInitialState` |
-| `agent/worker.go`, `agent/worker_pi.go`, `agent/budget.go` | Worker 双运行时、Pi 桥接扩展、工具次数预算主控、上下文压缩检查点 | `Worker.execute`, `executeWithPi`, `bterxPiBridgeJS`, `buildPiCheckpoint`, `IntentToolCallBudget` |
+| `agent/worker.go`, `agent/worker_pi.go`, `agent/worker_container.go`, `agent/budget.go` | Worker 双运行时、可选每任务轻量容器与 UDS 桥接、路径映射、工具次数预算主控与压缩检查点 | `Worker.execute`, `executeWithPi`, `TaskContainerManager`, `startPiBridgeServerWithSocket`, `IntentToolCallBudget` |
+| `agent/advisory_lookup.go`, `agent/recon_tools.go` | 宿主机共享只读 CVE 版本区间检索、批量 HTTP 指纹探活入库与静态前端 JS 路由提取 | `NewCVELookupTool`, `BuildAdvisoryIndex`, `NewReconProbeTool`, `NewJSExtractTool` |
+| `server/finding_verifier.go` | 异步两段式漏洞筛查（同源去重 + `verify_poc` + 6 步证伪 Agent）、`Reporter` 确认门禁与 `verifier_chain_hint`/`verifier_disproved` 回写 Planner | `EnqueueFindingVerification`, `fastScreenFinding`, `runSemanticFindingVerifier` |
 | `agent/asset_brief.go` | 同资产跨轮 Markdown 简报（含目录产物清单）与第 2 轮起换面提醒 | `LoadAssetBrief`, `AppendAssetBrief`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |

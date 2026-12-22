@@ -1772,6 +1772,13 @@ func verifySpecSchema() map[string]any {
 	}, "mode")
 }
 
+// NewVerifyPoCTool constructs a standalone pure-Go Proof-Carrying verify_poc tool
+// for downstream finding verification (e.g. Finding Verifier / Reporter / Retester).
+func NewVerifyPoCTool(v *evidence.Verifier) actool.CoreTool {
+	ts := &ToolSet{verifier: v}
+	return ts.verifyPoCTool()
+}
+
 func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 	return readTool(VerifyPoCToolName,
 		"纯 Go Proof-Carrying 确定性验真器（0 LLM，供下游报告/复测 Agent 使用）：对已录制流量（idor_triplet/cors/open_redirect/secret_leak）或独立 HTTP 重放+负对照（http_replay/boolean_blind/time_blind）跑确定性断言，自动排除 SPA 200 壳、占位符密钥、LB 轮询漂移和网络抖动假阳性。",

@@ -759,7 +759,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v15"
+	const flag = "src_planner_funnel_v16"
 	var disabledReviewers, deletedTools int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		if err := tx.AddAgentToToolBinding("planner", []string{
@@ -792,6 +792,9 @@ func (s *Server) seedSRCPlannerTools() {
 			agent.ListMaterialsToolName,
 			agent.GetMaterialToolName,
 			agent.SaveMaterialToolName,
+			agent.CVELookupToolName,
+			agent.ReconProbeToolName,
+			agent.JSExtractToolName,
 			"diff_identity",
 		}); err != nil {
 			return err

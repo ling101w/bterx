@@ -652,6 +652,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetLLMProxy(workerRuntime.piLLMProxyHandler())
 	wk.SetUsageRecorder(s.recordExternalLLMUsage)
 	wk.SetSkillDir(s.skillDir)
+	wk.SetContainerManager(s.workerContainers)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -781,6 +782,7 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetLLMProxy(runtime.piLLMProxyHandler())
 	worker.SetUsageRecorder(s.recordExternalLLMUsage)
 	worker.SetSkillDir(s.skillDir)
+	worker.SetContainerManager(s.workerContainers)
 	bundle.pinnedWorkers[id] = worker
 	return worker, nil
 }

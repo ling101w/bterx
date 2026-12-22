@@ -740,6 +740,11 @@ func (s *Server) startTriggeredRun(agentKey, title, message string, taskID int64
 		})
 		return
 	}
+	if agentKey == "reporter" && conversationID == 0 && s.autoVerifyFindingsEnabled() && !strings.Contains(message, verifiedReportMarker) {
+		// Suppress raw unverified report_finding triggers; Finding Verifier re-enqueues
+		// reporter with verifiedReportMarker once the finding reaches status=confirmed.
+		return
+	}
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}

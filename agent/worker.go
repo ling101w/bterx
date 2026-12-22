@@ -88,16 +88,18 @@ type Worker struct {
 	// directly into bterx's multi-profile LLM selection and llm_usage metering.
 	cfgResolver   WorkerConfigResolver
 	usageRecorder WorkerUsageRecorder
-	llmProxy      http.Handler // optional Go-managed LLM HTTP proxy for external runtimes (e.g. pi)
-	skillDir      string       // optional host skill directory passed to native pi via --skill
+	llmProxy      http.Handler          // optional Go-managed LLM HTTP proxy for external runtimes (e.g. pi)
+	skillDir      string                // optional host skill directory passed to native pi via --skill
 	verifier      *evidence.Verifier
+	containerMgr  *TaskContainerManager // optional lightweight per-task Docker container runtime for Pi workers
 }
 
-func (w *Worker) SetConfigResolver(fn WorkerConfigResolver) { w.cfgResolver = fn }
-func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)   { w.usageRecorder = fn }
-func (w *Worker) SetLLMProxy(h http.Handler)                { w.llmProxy = h }
-func (w *Worker) SetSkillDir(dir string)                    { w.skillDir = strings.TrimSpace(dir) }
-func (w *Worker) SetVerifier(v *evidence.Verifier)          { w.verifier = v }
+func (w *Worker) SetConfigResolver(fn WorkerConfigResolver)        { w.cfgResolver = fn }
+func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)          { w.usageRecorder = fn }
+func (w *Worker) SetLLMProxy(h http.Handler)                       { w.llmProxy = h }
+func (w *Worker) SetSkillDir(dir string)                           { w.skillDir = strings.TrimSpace(dir) }
+func (w *Worker) SetVerifier(v *evidence.Verifier)                 { w.verifier = v }
+func (w *Worker) SetContainerManager(m *TaskContainerManager)      { w.containerMgr = m }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the
@@ -793,7 +795,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	kbScope := workerKBScopeAuth(taskID, as)
 	base := append(tsx.WorkerTools(), w.extraTools...)
-	base = append(base, NewKBQueryToolWithScope(w.workDir, kbScope))
+	base = append(base,
+		NewKBQueryToolWithScope(w.workDir, kbScope),
+		NewCVELookupTool(w.workDir),
+		NewReconProbeTool(as, taskID, func() string { return egressAddr }),
+		NewJSExtractTool(as, taskID, func() string { return egressAddr }),
+	)
 	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
@@ -813,7 +820,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if displayProxy == "" && forceWorkerMITMProxy() {
 		displayProxy = recordAddr
 	}
-	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir)
+	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir) +
+		workerAvailableCLIHint(w.workDir, w.containerMgr != nil && w.containerMgr.Enabled())
 	if constraintText != "" {
 		sysBody += constraintText // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}

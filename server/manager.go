@@ -2762,6 +2762,44 @@ func (t *Task) NotifyDreamerAdvice(detail string) {
 	)
 }
 
+// NotifyVerifierChainHint wakes Planner immediately when Finding Verifier confirms
+// a finding that opens a concrete cross-finding/cross-asset exploit chain opportunity.
+func (t *Task) NotifyVerifierChainHint(dedupKey, detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	if strings.TrimSpace(dedupKey) == "" {
+		dedupKey = "verifier_chain_hint"
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "verifier_chain_hint",
+			Detail: detail,
+		},
+		dedupKey,
+		15*time.Minute,
+	)
+}
+
+// NotifyVerifierDisproved wakes Planner when Finding Verifier deterministically
+// or adversarially marks a pending finding as false_positive so Planner does not
+// count it toward goal completion and can pivot promptly.
+func (t *Task) NotifyVerifierDisproved(findingID int64, detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "verifier_disproved",
+			Detail: detail,
+		},
+		fmt.Sprintf("verifier_disproved:%d", findingID),
+		15*time.Minute,
+	)
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

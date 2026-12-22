@@ -1,0 +1,34 @@
+# Lightweight BTERX Worker Container Image (~250-350MB)
+# - Runs resident zero-dep UDS loopback forwarder (~15MB idle RSS)
+# - Individual intents execute via `docker exec -i ... pi --mode rpc`
+# - Intentionally excludes Chromium/Playwright (400-800MB) and CVE/wordlists data
+#   (CVE lookup stays shared in host Go process; wordlists mount read-only at /opt/wordlists)
+
+FROM debian:bookworm-slim AS tools
+ARG TARGETARCH=amd64
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp/tools
+# Install pinned static Go recon CLIs when building the container image.
+RUN set -eux; \
+    ARCH="${TARGETARCH}"; \
+    curl -fsSL "https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_linux_${ARCH}.zip" -o httpx.zip && unzip -q httpx.zip httpx -d /usr/local/bin/ && rm httpx.zip; \
+    curl -fsSL "https://github.com/projectdiscovery/dnsx/releases/download/v1.2.1/dnsx_1.2.1_linux_${ARCH}.zip" -o dnsx.zip && unzip -q dnsx.zip dnsx -d /usr/local/bin/ && rm dnsx.zip; \
+    curl -fsSL "https://github.com/projectdiscovery/katana/releases/download/v1.1.2/katana_1.1.2_linux_${ARCH}.zip" -o katana.zip && unzip -q katana.zip katana -d /usr/local/bin/ && rm katana.zip; \
+    curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_${ARCH}.tar.gz" | tar -xz -C /usr/local/bin ffuf; \
+    chmod +x /usr/local/bin/httpx /usr/local/bin/dnsx /usr/local/bin/katana /usr/local/bin/ffuf
+
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl dnsutils git jq python3 python3-requests ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @mariozechner/pi-coding-agent \
+    && npm cache clean --force \
+    && useradd -m -u 1000 -s /bin/bash worker
+
+COPY --from=tools /usr/local/bin/httpx /usr/local/bin/dnsx /usr/local/bin/katana /usr/local/bin/ffuf /usr/local/bin/
+COPY docker/uds-forwarder.mjs /opt/bterx/uds-forwarder.mjs
+RUN chmod 0755 /opt/bterx/uds-forwarder.mjs
+
+USER worker
+WORKDIR /work
+ENTRYPOINT ["node", "/opt/bterx/uds-forwarder.mjs"]

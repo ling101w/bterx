@@ -140,8 +140,13 @@ type Server struct {
 	proxyPoolTickMu   sync.Mutex
 	// proxyProbe is injectable for deterministic reconnect race tests. Production
 	// servers leave it nil and use probeEgress directly.
-	proxyProbe func(context.Context, string, string, []string, time.Duration) egressProbeResult
-	side       *sideQuestionState
+	proxyProbe       func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	side             *sideQuestionState
+	workerContainers *agent.TaskContainerManager
+	verifierWG       sync.WaitGroup
+	verifierSem      chan struct{}
+	verifierInFlight sync.Map // finding_id (int64) -> struct{}
+	verifierHints    sync.Map // dedup key -> struct{}
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -182,7 +187,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg), piLLMGate: newLLMConcurrencyGate(0),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1),
+		workerContainers: agent.NewTaskContainerManager(agent.WorkerContainerConfigFromEnv(m.dir)),
+		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency)}
 	m.SetTaskControlMutex(&s.concMu)
 	s.initSideQuestions()
 	if m.pg != nil {
@@ -208,6 +215,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	})
 	s.engine.SetSameFamilyProfileResolver(s.sameFamilyHealthyProfile)
 	s.engine.SetDreamerProvider(s.subtaskFastProvider)
+	s.engine.SetAutoVerifyFindingsResolver(s.autoVerifyFindingsEnabled)
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {
@@ -342,6 +350,10 @@ func (s *Server) Close() {
 	if s.engine != nil {
 		s.engine.StopAll()
 	}
+	if s.workerContainers != nil {
+		s.workerContainers.CloseAll(context.Background())
+	}
+	s.verifierWG.Wait()
 	s.proxyPoolWG.Wait()
 	s.cleanupWG.Wait()
 	s.archiveWG.Wait()
@@ -3745,6 +3757,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"browser_screenshot_enabled":           s.m.pg.GetBool(settingBrowserScreenshot, false),
 		"browser_screenshot_timestamp_enabled": s.m.pg.GetBool(settingScreenshotTimestamp, false),
 		"opsec_enabled":                        s.m.pg.GetBool(settingOpsecEnabled, false),
+		"auto_verify_findings":                 s.autoVerifyFindingsEnabled(),
 		"agent_traffic_binding":                s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, false),
 		db.SettingTaskAutoTitle:                s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
@@ -3892,6 +3905,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 全量 MITM 录包开关(默认开 true);关闭切回按需 bterx-capture 模式,每 run 读即时生效。
 		WorkerFullMITMCapture *bool `json:"worker_full_mitm_capture"`
+		// 异步 Finding Verifier 开关(默认关 false);开启后 report_finding 先进两段式筛查,仅 confirmed 触发 Reporter。
+		AutoVerifyFindings *bool `json:"auto_verify_findings"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -4096,6 +4111,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.OpsecEnabled != nil {
 		if err := s.m.pg.SetBool(settingOpsecEnabled, *req.OpsecEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutoVerifyFindings != nil {
+		if err := s.m.pg.SetBool(settingAutoVerifyFindings, *req.AutoVerifyFindings); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

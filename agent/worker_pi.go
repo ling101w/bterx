@@ -594,6 +594,8 @@ type piBridgeToolSpec struct {
 type piBridgeServer struct {
 	srv          *http.Server
 	url          string
+	socketPath   string
+	pathMap      *containerPathMap
 	token        string
 	tools        map[string]actool.CoreTool
 	specs        []piBridgeToolSpec
@@ -616,6 +618,10 @@ func startPiBridgeServerWithOptions(runCtx context.Context, tools []actool.CoreT
 }
 
 func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, runDir string, checkpointFn func() string, hooks harness.HookRunner, llmProxy http.Handler) (*piBridgeServer, error) {
+	return startPiBridgeServerWithSocket(runCtx, tools, runDir, checkpointFn, hooks, llmProxy, "", nil)
+}
+
+func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTool, runDir string, checkpointFn func() string, hooks harness.HookRunner, llmProxy http.Handler, socketPath string, pathMap *containerPathMap) (*piBridgeServer, error) {
 	var rawTok [24]byte
 	if _, err := rand.Read(rawTok[:]); err != nil {
 		return nil, err
@@ -645,6 +651,8 @@ func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, ru
 	}
 
 	b := &piBridgeServer{
+		socketPath:   strings.TrimSpace(socketPath),
+		pathMap:      pathMap,
 		token:        token,
 		tools:        toolMap,
 		specs:        specs,
@@ -679,6 +687,9 @@ func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, ru
 		if len(inputBytes) == 0 || string(inputBytes) == "null" {
 			inputBytes = json.RawMessage(`{}`)
 		}
+		if b.pathMap != nil {
+			inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
+		}
 		callCtx, cancel := context.WithCancel(runCtx)
 		defer cancel()
 		go func() {
@@ -694,6 +705,9 @@ func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, ru
 			resp["reason"] = reason
 		}
 		if len(modified) > 0 && json.Valid(modified) {
+			if b.pathMap != nil {
+				modified = b.pathMap.RewriteToolInputToContainer(modified)
+			}
 			resp["modified_input"] = json.RawMessage(modified)
 		}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -717,6 +731,9 @@ func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, ru
 			inputBytes := req.Input
 			if len(inputBytes) == 0 || string(inputBytes) == "null" {
 				inputBytes = json.RawMessage(`{}`)
+			}
+			if b.pathMap != nil {
+				inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
 			}
 			b.hooks.PostToolUse(runCtx, canonicalPiHookToolName(req.ToolName), inputBytes, []byte(req.Result), req.IsError)
 		}
@@ -833,13 +850,41 @@ func startPiBridgeServerFull(runCtx context.Context, tools []actool.CoreTool, ru
 		})
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+	var (
+		ln  net.Listener
+		err error
+	)
+	if b.socketPath != "" {
+		if err = os.MkdirAll(filepath.Dir(b.socketPath), 0o700); err != nil {
+			return nil, fmt.Errorf("pi bridge socket dir: %w", err)
+		}
+		if rmErr := os.Remove(b.socketPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return nil, fmt.Errorf("pi bridge clear stale socket: %w", rmErr)
+		}
+		ln, err = net.Listen("unix", b.socketPath)
+		if err != nil {
+			return nil, err
+		}
+		if chmodErr := os.Chmod(b.socketPath, 0o660); chmodErr != nil {
+			if closeErr := ln.Close(); closeErr != nil {
+				log.Printf("[pi-bridge] close unix listener after chmod failure: %v", closeErr)
+			}
+			return nil, fmt.Errorf("pi bridge chmod socket: %w", chmodErr)
+		}
+		b.url = "unix://" + b.socketPath
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		b.url = "http://" + ln.Addr().String()
 	}
-	b.url = "http://" + ln.Addr().String()
 	b.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = b.srv.Serve(ln) }()
+	go func() {
+		if serveErr := b.srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("[pi-bridge] serve error: %v", serveErr)
+		}
+	}()
 	return b, nil
 }
 
@@ -855,10 +900,20 @@ func (b *piBridgeServer) authorizedLLM(r *http.Request) bool {
 }
 
 func (b *piBridgeServer) Close() {
-	if b != nil && b.srv != nil {
+	if b == nil {
+		return
+	}
+	if b.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = b.srv.Shutdown(ctx)
+		if err := b.srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[pi-bridge] shutdown: %v", err)
+		}
+	}
+	if b.socketPath != "" {
+		if err := os.Remove(b.socketPath); err != nil && !os.IsNotExist(err) {
+			log.Printf("[pi-bridge] remove socket %s: %v", b.socketPath, err)
+		}
 	}
 }
 
@@ -1363,14 +1418,43 @@ func (w *Worker) executeWithPi(
 	if !ok {
 		return harness.ReasonModelError, tsx.Writes(), errors.New("pi worker: unable to resolve active LLM profile config")
 	}
-	piBin, err := resolvePiBinary(w.workDir)
-	if err != nil {
-		return harness.ReasonModelError, tsx.Writes(), err
+	useContainer := w.containerMgr != nil && w.containerMgr.Enabled()
+	var (
+		piBin         string
+		containerName string
+		pathMap       *containerPathMap
+		sockID        string
+		sockPath      string
+	)
+	if useContainer {
+		hostTaskDir := filepath.Dir(runDir)
+		taskKey := filepath.Base(hostTaskDir)
+		var (
+			hostBridgeDir string
+			cErr          error
+		)
+		containerName, hostBridgeDir, cErr = w.containerMgr.EnsureTaskContainer(ctx, taskKey, hostTaskDir)
+		if cErr != nil {
+			return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi container prepare: %w", cErr)
+		}
+		pathMap = newContainerPathMap(hostTaskDir, defaultWorkerContainerWorkRoot)
+		var rawSock [4]byte
+		if _, rErr := rand.Read(rawSock[:]); rErr != nil {
+			return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge sock id: %w", rErr)
+		}
+		sockID = fmt.Sprintf("i%d-%s", intent.ID, hex.EncodeToString(rawSock[:]))
+		sockPath = filepath.Join(hostBridgeDir, sockID+".sock")
+	} else {
+		var rErr error
+		piBin, rErr = resolvePiBinary(w.workDir)
+		if rErr != nil {
+			return harness.ReasonModelError, tsx.Writes(), rErr
+		}
 	}
 
-	bridge, err := startPiBridgeServerFull(ctx, tools, runDir, func() string {
+	bridge, err := startPiBridgeServerWithSocket(ctx, tools, runDir, func() string {
 		return buildPiCheckpoint(ts, intent, runDir)
-	}, hooks, w.llmProxy)
+	}, hooks, w.llmProxy, sockPath, pathMap)
 	if err != nil {
 		return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("pi bridge start: %w", err)
 	}
@@ -1379,9 +1463,13 @@ func (w *Worker) executeWithPi(
 	// Route pi's LLM HTTP calls through the Go-managed local proxy when wired:
 	// real API keys never touch models.json on disk, and every turn inherits Go's
 	// per-provider concurrency gate, pre-stream retry, and multi-provider failover.
+	effectiveBridgeURL := bridge.url
+	if useContainer {
+		effectiveBridgeURL = fmt.Sprintf("http://127.0.0.1:%d/%s", w.containerMgr.Config().BridgeForwarderPort, sockID)
+	}
 	piCfg := cfg
 	if w.llmProxy != nil {
-		piCfg.BaseURL = bridge.url + "/llm"
+		piCfg.BaseURL = effectiveBridgeURL + "/llm"
 		piCfg.APIKey = bridge.token
 	}
 	modelsBytes, thinkingLevel, err := buildPiModelsJSON(piCfg)
@@ -1398,10 +1486,14 @@ func (w *Worker) executeWithPi(
 		return harness.ReasonModelError, tsx.Writes(), err
 	}
 	// Remove ephemeral models.json as soon as this run exits.
-	defer func() { _ = os.Remove(modelsPath) }()
+	defer func() {
+		if rmErr := os.Remove(modelsPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Printf("[pi-worker] remove ephemeral models.json: %v", rmErr)
+		}
+	}()
 
 	extPath := strings.TrimSpace(os.Getenv("ARTEX_PI_EXT"))
-	if extPath == "" {
+	if extPath == "" || useContainer {
 		extPath = filepath.Join(agentDir, "bterx-bridge.mjs")
 		if err := os.WriteFile(extPath, []byte(bterxPiBridgeJS), 0o600); err != nil {
 			return harness.ReasonModelError, tsx.Writes(), err
@@ -1416,28 +1508,63 @@ func (w *Worker) executeWithPi(
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
-	sessionFile := piSessionFilePath(w.workDir, sessionID)
-	_ = os.MkdirAll(filepath.Dir(sessionFile), 0o700)
+	var cmd *exec.Cmd
+	if useContainer {
+		containerRunDir := pathMap.ToContainer(runDir)
+		containerAgentDir := pathMap.ToContainer(agentDir)
+		containerSessionFile := containerAgentDir + "/session.jsonl"
+		args := buildPiArgs(
+			containerSessionFile,
+			piCfg.Model,
+			thinkingLevel,
+			pathMap.ToContainer(sysPath),
+			pathMap.ToContainer(extPath),
+			bridge.toolNames(),
+			nil,
+			nil,
+			piStrictIsolation(),
+			piContextFilesEnabled(),
+		)
+		wordlistsInContainer := ""
+		if w.containerMgr.Config().WordlistsDir != "" {
+			wordlistsInContainer = defaultWorkerContainerWordlists
+		}
+		containerEnv := buildContainerPiEnv(
+			w.containerMgr.Config().ContainerProxy,
+			effectiveBridgeURL,
+			bridge.token,
+			containerAgentDir,
+			wordlistsInContainer,
+		)
+		dockerBin, execArgs := w.containerMgr.BuildExecArgs(containerName, containerRunDir, containerEnv, args)
+		cmd = exec.Command(dockerBin, execArgs...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		sessionFile := piSessionFilePath(w.workDir, sessionID)
+		if mkErr := os.MkdirAll(filepath.Dir(sessionFile), 0o700); mkErr != nil {
+			log.Printf("[pi-worker] mkdir session dir: %v", mkErr)
+		}
 
-	skillDirs := resolvePiSkillDirs(w.workDir, w.skillDir)
-	extraExts := resolvePiExtensionPaths(w.workDir)
-	args := buildPiArgs(
-		sessionFile,
-		piCfg.Model,
-		thinkingLevel,
-		sysPath,
-		extPath,
-		bridge.toolNames(),
-		skillDirs,
-		extraExts,
-		piStrictIsolation(),
-		piContextFilesEnabled(),
-	)
+		skillDirs := resolvePiSkillDirs(w.workDir, w.skillDir)
+		extraExts := resolvePiExtensionPaths(w.workDir)
+		args := buildPiArgs(
+			sessionFile,
+			piCfg.Model,
+			thinkingLevel,
+			sysPath,
+			extPath,
+			bridge.toolNames(),
+			skillDirs,
+			extraExts,
+			piStrictIsolation(),
+			piContextFilesEnabled(),
+		)
 
-	cmd := exec.Command(piBin, args...)
-	cmd.Dir = runDir
-	cmd.Env = buildPiEnv(os.Environ(), egressAddr, recordAddr, recordCA, captureBinDir, piCfg.BaseURL, agentDir, bridge.url, bridge.token)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd = exec.Command(piBin, args...)
+		cmd.Dir = runDir
+		cmd.Env = buildPiEnv(os.Environ(), egressAddr, recordAddr, recordCA, captureBinDir, piCfg.BaseURL, agentDir, bridge.url, bridge.token)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
