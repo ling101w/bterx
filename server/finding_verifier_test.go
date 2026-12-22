@@ -240,6 +240,13 @@ func TestFindingVerifierDeterministicPipelinePG(t *testing.T) {
 	if pl["verification_verdict"] != db.FindingFalsePositive {
 		t.Fatalf("node payload verification_verdict=%v, want false_positive", pl["verification_verdict"])
 	}
+	if gotFP.Verification == nil || gotFP.Verification.Verdict != db.FindingFalsePositive || gotFP.Verification.Stage != "deterministic_poc" {
+		t.Fatalf("GetFinding expected verification metadata, got %+v", gotFP.Verification)
+	}
+	dtoFP := findingDTO(nodeFP)
+	if dtoFP.Verification == nil || dtoFP.Verification.Verdict != db.FindingFalsePositive {
+		t.Fatalf("findingDTO expected verification metadata, got %+v", dtoFP.Verification)
+	}
 }
 
 func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T) {
@@ -260,6 +267,14 @@ func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T
 	s.putSettings(setW, setReq)
 	if setW.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings auto_verify_findings failed: code=%d body=%s", setW.Code, setW.Body.String())
+	}
+	var setResp map[string]any
+	if err := json.Unmarshal(setW.Body.Bytes(), &setResp); err != nil {
+		t.Fatalf("decode settings payload: %v", err)
+	}
+	rtInfo, ok := setResp["runtime_info"].(map[string]any)
+	if !ok || rtInfo["worker_runtime"] == "" {
+		t.Fatalf("expected runtime_info in settings payload, got %#v", setResp["runtime_info"])
 	}
 	if !s.autoVerifyFindingsEnabled() {
 		t.Fatal("expected auto_verify_findings to be enabled after POST /api/settings")
@@ -304,6 +319,16 @@ func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T
 	reloadedC, err := m.pg.GetFinding(fCID)
 	if err != nil || reloadedC.Status != db.FindingConfirmed {
 		t.Fatalf("expected confirmed status, got %+v (err=%v)", reloadedC, err)
+	}
+	if reloadedC.Verification == nil || reloadedC.Verification.Verdict != db.FindingConfirmed ||
+		reloadedC.Verification.Stage != "adversarial_llm" ||
+		reloadedC.Verification.Primitive != "arbitrary_file_read" ||
+		!strings.Contains(reloadedC.Verification.ChainOpportunity, "JWT") {
+		t.Fatalf("expected Stage2 verification metadata with chain_opportunity, got %+v", reloadedC.Verification)
+	}
+	dtoC := findingFromDB(reloadedC, nil)
+	if dtoC.Verification == nil || dtoC.Verification.Verdict != db.FindingConfirmed {
+		t.Fatalf("findingFromDB expected verification metadata, got %+v", dtoC.Verification)
 	}
 	triggers := task.drainTriggers()
 	foundChainHint := false

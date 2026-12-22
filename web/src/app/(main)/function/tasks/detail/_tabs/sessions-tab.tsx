@@ -141,10 +141,24 @@ function emptyState(): SessionState {
   };
 }
 
+// isSystemOrBackgroundActivity matches task-level system/audit/background events
+// that do not belong to a specific intent session (LLM failovers, Finding Verifier,
+// Dreamer synthesis, and task-level Watchdog notices).
+function isSystemOrBackgroundActivity(a: Activity): boolean {
+  return (
+    a.worker === "system" ||
+    a.worker === "verifier" ||
+    a.worker === "dreamer" ||
+    (a.worker === "watchdog" && !a.intent_id) ||
+    a.kind === "llm_switch" ||
+    a.kind === "llm_failover"
+  );
+}
+
 // sessionKeyOf routes an activity to its stable session key. worker="planner" covers
 // BOTH the Goal Agent's round-0 decomposition and the Planner (single Plan session).
 function sessionKeyOf(a: Activity): string {
-  if (a.worker === "system" || a.kind === "llm_switch" || a.kind === "llm_failover") return "system";
+  if (isSystemOrBackgroundActivity(a)) return "system";
   if (a.worker === "mainagent") return `main:${a.main_seg ?? 0}`; // one key per conversation segment
   if (a.worker === "planner") return "plan";
   if (a.intent_id) return `intent:${a.intent_id}`;
@@ -237,7 +251,7 @@ const roleMeta = {
   mainagent: { label: "主 Agent", icon: UserIcon },
   planner: { label: "规划 Planner", icon: BrainIcon },
   worker: { label: "Workers", icon: RadioIcon },
-  system: { label: "系统审计", icon: HistoryIcon },
+  system: { label: "系统与后台", icon: HistoryIcon },
 } as const;
 
 // The main-agent session is the interactive entry point of this tab and has no
@@ -275,14 +289,14 @@ const PLANNER_SESSION: Session = {
   last_activity: "",
 };
 
-// LLM provider switches are task-level audit events rather than agent output. The
-// history endpoint has no "system" filter, so this fixed session is populated by
-// scanning the generic incremental activity endpoint and then tailed by task SSE.
+// Task-level audit & background collaboration events (LLM switches, Finding Verifier,
+// Dreamer synthesis, task-level Watchdog) are populated by scanning the generic
+// incremental activity endpoint and then tailed by task SSE.
 const SYSTEM_ID = "s-system";
 const SYSTEM_SESSION: Session = {
   id: SYSTEM_ID,
   role: "system",
-  title: "系统事件 · LLM 故障转移",
+  title: "系统与后台 · Verifier / Dreamer",
   status: "done",
   live: false,
   last_activity: "",
@@ -706,9 +720,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
             if (reqTokenRef.current[key] !== token) return;
             systemItems = mergeBySeq(
               systemItems,
-              page.items.filter(
-                (item) => item.worker === "system" || item.kind === "llm_switch" || item.kind === "llm_failover",
-              ),
+              page.items.filter((item) => isSystemOrBackgroundActivity(item)),
             );
             if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since) break;
             since = page.cursor;

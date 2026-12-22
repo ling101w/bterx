@@ -533,12 +533,23 @@ export interface FindingAsset {
   label: string;
 }
 
+export interface FindingVerification {
+  verdict: "confirmed" | "false_positive" | "duplicate" | "inconclusive" | string;
+  reason?: string;
+  stage?: "deterministic_dedup" | "deterministic_poc" | "adversarial_llm" | string;
+  verified_at?: string;
+  primitive?: string;
+  duplicate_of_finding_id?: number;
+  chain_opportunity?: string;
+}
+
 export interface Finding {
   case_id?: string;
   traffic_count?: number;
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;
+  verification?: FindingVerification;
   id: string;
   finding_id?: string; // 独立 findings 表的行 id,状态更新的句柄(任务内旧节点可能缺失)
   vulnclass: string;
@@ -991,9 +1002,33 @@ export interface TrafficHost {
   count: number;
 }
 
+export interface AdvisoryIndexInfo {
+  ready: boolean;
+  mode: "sqlite" | "jsonl" | "none" | string;
+  db_path?: string;
+  jsonl_count?: number;
+}
+
+export interface RuntimeInfo {
+  worker_runtime: "pi" | "norma" | string;
+  worker_container_enabled: boolean;
+  worker_container_image?: string;
+  worker_container_memory?: string;
+  worker_container_cpus?: string;
+  worker_container_network?: string;
+  cve_index?: AdvisoryIndexInfo;
+  auto_verify_env_override?: boolean;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  /** Worker 全量 MITM 录包开关（默认开启）。开启后 Worker HTTP 请求默认走录制代理自动留证；关闭切回按需模式。 */
+  worker_full_mitm_capture?: boolean;
+  /** 漏洞异步自动复核（Finding Verifier），默认关闭。 */
+  auto_verify_findings?: boolean;
+  /** 只读运行态摘要（Worker 运行时、容器隔离、离线 CVE 索引状态）。 */
+  runtime_info?: RuntimeInfo;
   /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认关闭。 */
   browser_screenshot_enabled?: boolean;
   /** 是否在报告截图右上角显示截图保存时间。默认关闭。 */

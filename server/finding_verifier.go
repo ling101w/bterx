@@ -543,6 +543,9 @@ func (s *Server) applyFindingVerificationResult(ctx context.Context, taskID int6
 		if res.Primitive != "" && res.Primitive != "none" {
 			meta["primitive"] = res.Primitive
 		}
+		if res.ChainOpportunity != "" {
+			meta["chain_opportunity"] = res.ChainOpportunity
+		}
 		if res.DuplicateOfFindingID > 0 {
 			meta["duplicate_of_finding_id"] = res.DuplicateOfFindingID
 		}

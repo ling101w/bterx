@@ -35,9 +35,32 @@ const workerColors = [
 function workerColor(name: string): string {
   if (name === "planner") return "bg-amber-600"; // the intent generator, distinct
   if (name === "mainagent") return "bg-primary";
+  if (name === "verifier") return "bg-emerald-600";
+  if (name === "dreamer") return "bg-indigo-600";
+  if (name === "watchdog") return "bg-rose-600";
+  if (name === "system") return "bg-slate-600";
   const m = /#(\d+)/.exec(name);
   const i = m ? (parseInt(m[1], 10) - 1) % workerColors.length : 0;
   return workerColors[Math.max(0, i)];
+}
+
+function isBackgroundWorker(name: string): boolean {
+  return name === "verifier" || name === "dreamer" || name === "watchdog" || name === "system";
+}
+
+function workerChipLabel(name: string): string {
+  switch (name) {
+    case "verifier":
+      return "Verifier";
+    case "dreamer":
+      return "Dreamer";
+    case "watchdog":
+      return "Watchdog";
+    case "system":
+      return "系统";
+    default:
+      return name;
+  }
 }
 
 const chip = (worker: string) =>
@@ -465,7 +488,9 @@ function ToolBlock({
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
         <ToolIcon className={"mt-0.5 size-3.5 shrink-0 " + (running ? "text-sky-600 dark:text-sky-400" : statusTone)} />
-        {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
+        {(showWorker || isBackgroundWorker(group.worker)) && (
+          <span className={chip(group.worker)}>{workerChipLabel(group.worker)}</span>
+        )}
         <span className="shrink-0 font-medium text-sky-600 dark:text-sky-400">{toolName}</span>
         {cmd && <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{cmd}</span>}
         <span className={"ml-auto shrink-0 font-medium " + statusTone}>{statusText}</span>
@@ -533,7 +558,9 @@ function MessageBlock({
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
         <Icon className={"mt-0.5 size-3.5 shrink-0 " + tone} />
-        {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
+        {(showWorker || isBackgroundWorker(group.worker)) && (
+          <span className={chip(group.worker)}>{workerChipLabel(group.worker)}</span>
+        )}
         <span className={"min-w-0 flex-1 truncate " + tone}>
           {body}
           {hasThinking && <span className="ml-1 text-[10px] text-muted-foreground">· 含推理</span>}

@@ -18,6 +18,7 @@ import {
 
 import { CopyButton } from "@/components/copy-button";
 import { FindingCaseMembers, FindingSeverityCounts } from "@/components/finding-case-list";
+import { FindingVerificationBadge, FindingVerificationSummary } from "@/components/finding-verification-badge";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import {
@@ -284,7 +285,10 @@ export function FindingsTable({
                         未命中当前筛选
                       </Badge>
                     ) : null}
-                    <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                      <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                      <FindingVerificationBadge verification={f.verification} />
+                    </div>
                   </div>
                 </TableCell>
                 <TableCell>
@@ -427,6 +431,7 @@ export function FindingsTable({
                           </Button>
                         </div>
                       )}
+                      <FindingVerificationSummary verification={f.verification} />
                       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         <ShieldAlertIcon className="size-3.5" />
                         证据

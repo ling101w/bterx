@@ -13,6 +13,7 @@ import { FindingAutoChat } from "@/components/finding-auto-chat";
 import { FindingReproductionPanel } from "@/components/finding-reproduction-panel";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
+import { FindingVerificationBadge, FindingVerificationCard } from "@/components/finding-verification-badge";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -187,6 +188,7 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          <FindingVerificationBadge verification={finding.verification} />
           <Button variant="outline" size="sm" onClick={() => setAutoChatOpen(true)} title="在当前页面打开 Auto Agent 对话">
             <BotIcon data-icon="inline-start" />
             询问 Auto Agent
@@ -222,6 +224,10 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
+              <FindingVerificationCard
+                verification={finding.verification}
+                contextTaskId={contextTaskId || undefined}
+              />
               {structuredReproduction ? (
                 <FindingReproductionPanel finding={finding} contextTask={contextTaskId || undefined} />
               ) : (

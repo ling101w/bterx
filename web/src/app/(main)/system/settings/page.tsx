@@ -9,11 +9,14 @@ import {
   KeyboardIcon,
   RadioTowerIcon,
   SearchIcon,
+  ServerIcon,
   SettingsIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
@@ -24,7 +27,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { EgressReport, LLMProfile, ProxyPoolEntry, Settings, WorkerPool } from "@/lib/types";
+import type { EgressReport, LLMProfile, ProxyPoolEntry, RuntimeInfo, Settings, WorkerPool } from "@/lib/types";
 
 import { useEgressIp } from "../../_components/egress-ip-banner";
 import { BasicAuthCard } from "./_components/basic-auth-card";
@@ -39,6 +42,9 @@ export default function SystemSettingsPage() {
   const [chatAutoTitleEnabled, setChatAutoTitleEnabled] = React.useState(false);
   const [savingIntelligence, setSavingIntelligence] = React.useState(false);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
+  const [workerFullMitmCapture, setWorkerFullMitmCapture] = React.useState(true);
+  const [autoVerifyFindings, setAutoVerifyFindings] = React.useState(false);
+  const [runtimeInfo, setRuntimeInfo] = React.useState<RuntimeInfo | null>(null);
   const [browserScreenshot, setBrowserScreenshot] = React.useState(false);
   const [browserScreenshotTimestamp, setBrowserScreenshotTimestamp] = React.useState(false);
   const [opsecEnabled, setOpsecEnabled] = React.useState(false);
@@ -121,6 +127,9 @@ export default function SystemSettingsPage() {
     setTaskAutoTitleEnabled(!!s.task_auto_title_enabled);
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
+    setWorkerFullMitmCapture(s.worker_full_mitm_capture !== false);
+    setAutoVerifyFindings(!!s.auto_verify_findings);
+    setRuntimeInfo(s.runtime_info ?? null);
     setBrowserScreenshot(!!s.browser_screenshot_enabled);
     setBrowserScreenshotTimestamp(!!s.browser_screenshot_timestamp_enabled);
     setOpsecEnabled(!!s.opsec_enabled);
@@ -270,6 +279,46 @@ export default function SystemSettingsPage() {
         clearEgressReport();
       })
       .catch(() => setTrafficCapture(!v)) // revert on failure
+      .finally(() => setSaving(false));
+  };
+
+  const toggleWorkerFullMitmCapture = (v: boolean) => {
+    setWorkerFullMitmCapture(v);
+    setSaving(true);
+    api
+      .setSettings({ worker_full_mitm_capture: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v
+            ? "已开启 Worker 全量 MITM 录包（对后续启动的 Worker 生效）"
+            : "已切换为按需录包模式（对后续启动的 Worker 生效）",
+        );
+      })
+      .catch((e) => {
+        setWorkerFullMitmCapture(!v);
+        toast.error(`保存失败：${(e as Error).message}`);
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const toggleAutoVerifyFindings = (v: boolean) => {
+    setAutoVerifyFindings(v);
+    setSaving(true);
+    api
+      .setSettings({ auto_verify_findings: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v
+            ? "已开启漏洞自动复核（Finding Verifier 将异步复核新上报漏洞）"
+            : "已关闭漏洞自动复核（恢复原始上报直通模式）",
+        );
+      })
+      .catch((e) => {
+        setAutoVerifyFindings(!v);
+        toast.error(`保存失败：${(e as Error).message}`);
+      })
       .finally(() => setSaving(false));
   };
 
@@ -745,6 +794,83 @@ export default function SystemSettingsPage() {
             {isSettingVisible("system", "基础认证 登录 用户名 密码") ? <BasicAuthCard /> : null}
 
             <Card
+              className={`${isSettingVisible("system", "运行环境 隔离 容器 docker pi runtime cve 索引 工具") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
+            >
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <ServerIcon className="size-4" />
+                  运行环境与隔离状态
+                </CardTitle>
+                <CardDescription>
+                  只读展示当前后端的 Worker 运行时、轻型容器隔离配置与宿主机共享离线 CVE 索引（
+                  <code>cve_lookup</code>）挂载状态。由启动环境变量控制，无需页面修改。
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="divide-y text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
+                  <span className="text-muted-foreground">Worker 执行运行时</span>
+                  <Badge variant="outline">
+                    {runtimeInfo?.worker_runtime === "norma" ? "Norma 内置模式" : "Pi RPC 模式（默认）"}
+                  </Badge>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <div className="min-w-0">
+                    <span className="text-muted-foreground">Worker 轻型容器隔离</span>
+                    {runtimeInfo?.worker_container_enabled ? (
+                      <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                        {runtimeInfo.worker_container_image} · {runtimeInfo.worker_container_memory} /{" "}
+                        {runtimeInfo.worker_container_cpus} CPU · net={runtimeInfo.worker_container_network}
+                      </p>
+                    ) : (
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        按任务单容器隔离未开启（设置 <code>ARTEX_WORKER_CONTAINER=1</code> 启用）
+                      </p>
+                    )}
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className={
+                      runtimeInfo?.worker_container_enabled
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                        : ""
+                    }
+                  >
+                    {runtimeInfo?.worker_container_enabled ? "容器隔离已启用" : "宿主机直跑"}
+                  </Badge>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 last:pb-0">
+                  <div className="min-w-0">
+                    <span className="text-muted-foreground">离线 CVE 索引（cve_lookup）</span>
+                    {runtimeInfo?.cve_index?.ready ? (
+                      <p
+                        className="mt-0.5 truncate font-mono text-xs text-muted-foreground"
+                        title={runtimeInfo.cve_index.db_path}
+                      >
+                        {runtimeInfo.cve_index.mode === "sqlite"
+                          ? `SQLite FTS5 · ${runtimeInfo.cve_index.db_path}`
+                          : `JSONL 目录 · ${runtimeInfo.cve_index.jsonl_count ?? 0} 个索引文件`}
+                      </p>
+                    ) : (
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        未挂载离线索引（设置 <code>ARTEX_CVE_DB</code> 或放入 <code>knowledge/cves/</code>）
+                      </p>
+                    )}
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className={
+                      runtimeInfo?.cve_index?.ready
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                        : ""
+                    }
+                  >
+                    {runtimeInfo?.cve_index?.ready ? "索引已就绪" : "未挂载"}
+                  </Badge>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card
               className={`${isSettingVisible("traffic", "流量 捕获 traffic proxy HTTP 代理") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
             >
               <CardHeader>
@@ -769,6 +895,33 @@ export default function SystemSettingsPage() {
                   checked={trafficCapture}
                   disabled={!loaded || saving}
                   onCheckedChange={toggleTraffic}
+                />
+              </CardContent>
+            </Card>
+
+            <Card
+              className={`${isSettingVisible("traffic", "Worker 全量 MITM 录包 capture proxy HTTP 代理 流量") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
+            >
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <RadioTowerIcon className="size-4" />
+                  Worker 全量 MITM 录包
+                </CardTitle>
+                <CardDescription>
+                  默认开启。配合上方「流量捕获」生效：开启时 Worker 发出的所有 HTTP/HTTPS
+                  请求自动经本地录制代理留证；关闭时切回按需 <code>bterx-capture</code>{" "}
+                  录包模式以减少高并发探测的代理开销。修改后对后续启动的 Worker 生效。
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex items-center justify-between gap-4">
+                <Label htmlFor="worker-full-mitm" className="text-sm font-normal text-muted-foreground">
+                  {workerFullMitmCapture ? "已开启 · Worker 流量默认全量录包" : "已关闭 · 仅按需走录制代理"}
+                </Label>
+                <Switch
+                  id="worker-full-mitm"
+                  checked={workerFullMitmCapture}
+                  disabled={!loaded || saving}
+                  onCheckedChange={toggleWorkerFullMitmCapture}
                 />
               </CardContent>
             </Card>
@@ -1291,6 +1444,45 @@ export default function SystemSettingsPage() {
             </Card>
 
             <Card
+              className={`${isSettingVisible("agent", "自动复核 Verifier 误报 组合利用 漏洞 finding 证伪") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
+            >
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <ShieldCheckIcon className="size-4" />
+                  漏洞自动复核（Finding Verifier）
+                </CardTitle>
+                <CardDescription>
+                  默认关闭。开启后，新上报的 <code>pending</code> 漏洞会在后台异步进入两阶段复核，不阻塞 Worker：
+                  <br />
+                  <b>Stage 1（0 Token）</b>：同源端点自动去重 + 确定性 PoC 复验；<b>Stage 2（有界对抗）</b>
+                  ：最多 6 步 / 90s 对抗证伪，缺少客观依据时防误杀降级为 <code>inconclusive</code>。
+                  <br />
+                  判真后自动标记 <code>confirmed</code> 并触发详细报告（发现可串联利用原语时主动唤醒
+                  Planner）；判误报后自动标记 <code>false_positive</code> 并反馈 Planner 换面探索。
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="auto-verify-findings" className="text-sm font-normal text-muted-foreground">
+                    {autoVerifyFindings ? "已开启 · 异步筛除误报并提取组合利用线索" : "已关闭 · 新漏洞保持待处理"}
+                  </Label>
+                  <Switch
+                    id="auto-verify-findings"
+                    checked={autoVerifyFindings}
+                    disabled={!loaded || saving}
+                    onCheckedChange={toggleAutoVerifyFindings}
+                  />
+                </div>
+                {runtimeInfo?.auto_verify_env_override ? (
+                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                    提示：当前进程设置了环境变量 <code>ARTEX_AUTO_VERIFY_FINDINGS</code>
+                    ，运行时将以环境变量值为准。
+                  </p>
+                ) : null}
+              </CardContent>
+            </Card>
+
+            <Card
               className={`${isSettingVisible("agent", "操作约束 allow deny planner worker 爆破") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
             >
               <CardHeader>
@@ -1413,9 +1605,9 @@ export default function SystemSettingsPage() {
                   <FieldContent>
                     <FieldLabel htmlFor="task-intelligence">Agent 自动记录</FieldLabel>
                     <FieldDescription>
-                      默认关闭。任务执行时上报凭据、重要线索和敏感数据，会增加任务 Agent 的提示与上报
-                      Token。仅负责记录，不启动凭据整理。关闭后同时停用下方 Agent
-                      与流量绑定，已有情报和整理结果仍可查看。
+                      默认关闭。开启后兼容启用旧版情报与凭据流（当前 Worker / 主 Agent 默认使用{" "}
+                      <code>save_material</code> 物料库保存高价值线索）。仅负责记录，不启动凭据整理；关闭后同时停用下方
+                      Agent 与流量绑定，已有情报和整理结果仍可查看。
                     </FieldDescription>
                   </FieldContent>
                   <Switch

@@ -3810,11 +3810,30 @@ func (s *Server) settingsPayload() map[string]any {
 		// 全量 MITM 录包开关（默认开启 true）：开启后所有 Worker HTTP 请求默认走录制代理自动留证；
 		// 关闭则切回按需 bterx-capture 模式，即时对后续启动的 Worker 生效。
 		"worker_full_mitm_capture": s.m.WorkerFullMITMCaptureEnabled(),
+		// 只读运行态摘要：供系统设置页直接展示 Worker 执行模式、容器隔离与离线 CVE 索引状态。
+		"runtime_info": s.runtimeInfoPayload(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+	}
+}
+
+func (s *Server) runtimeInfoPayload() map[string]any {
+	var containerCfg agent.WorkerContainerConfig
+	if s.workerContainers != nil {
+		containerCfg = s.workerContainers.Config()
+	}
+	return map[string]any{
+		"worker_runtime":           agent.WorkerRuntimeMode(),
+		"worker_container_enabled": containerCfg.Enabled,
+		"worker_container_image":   containerCfg.Image,
+		"worker_container_memory":  containerCfg.Memory,
+		"worker_container_cpus":    containerCfg.CPUs,
+		"worker_container_network": containerCfg.Network,
+		"cve_index":                agent.ResolveAdvisoryIndexInfo(s.m.dir),
+		"auto_verify_env_override": strings.TrimSpace(os.Getenv("ARTEX_AUTO_VERIFY_FINDINGS")) != "",
 	}
 }
 

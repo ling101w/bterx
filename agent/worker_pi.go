@@ -54,6 +54,14 @@ func piWorkerEnabled() bool {
 	}
 }
 
+// WorkerRuntimeMode reports the active worker execution runtime ("pi" or "norma").
+func WorkerRuntimeMode() string {
+	if piWorkerEnabled() {
+		return "pi"
+	}
+	return "norma"
+}
+
 func resolvePiBinary(workDir string) (string, error) {
 	if env := strings.TrimSpace(os.Getenv("ARTEX_PI_BIN")); env != "" {
 		if st, err := os.Stat(env); err == nil && !st.IsDir() {

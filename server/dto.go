@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -347,6 +348,7 @@ type FindingDTO struct {
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	Verification          *db.FindingVerification    `json:"verification,omitempty"`
 
 	ID                   string `json:"id"`
 	FindingID            string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
@@ -408,18 +410,28 @@ func assetLabel(a *db.Asset) string {
 }
 
 // findingPayload mirrors the JSON written by the worker's report_finding tool
-// (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}}.
+// (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}},
+// plus optional asynchronous Finding Verifier metadata merged into payload.
 type findingPayload struct {
-	VulnClass string          `json:"vulnclass"`
-	Name      string          `json:"name"`
-	Severity  string          `json:"severity"`
-	Summary   string          `json:"summary"`
-	Evidence  json.RawMessage `json:"evidence"`
+	VulnClass            string          `json:"vulnclass"`
+	Name                 string          `json:"name"`
+	Severity             string          `json:"severity"`
+	Summary              string          `json:"summary"`
+	Evidence             json.RawMessage `json:"evidence"`
+	VerificationVerdict  string          `json:"verification_verdict"`
+	VerificationReason   string          `json:"verification_reason"`
+	VerificationStage    string          `json:"verification_stage"`
+	VerifiedAt           string          `json:"verified_at"`
+	Primitive            string          `json:"primitive"`
+	ChainOpportunity     string          `json:"chain_opportunity"`
+	DuplicateOfFindingID int64           `json:"duplicate_of_finding_id"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		p = findingPayload{}
+	}
 	d := FindingDTO{
 		ID:        i64s(n.ID),
 		VulnClass: p.VulnClass,
@@ -429,6 +441,17 @@ func findingDTO(n *db.Node) FindingDTO {
 		Summary:   p.Summary,
 		Evidence:  rawString(p.Evidence),
 		TS:        rfc3339(n.CreatedAt),
+	}
+	if strings.TrimSpace(p.VerificationVerdict) != "" {
+		d.Verification = &db.FindingVerification{
+			Verdict:              strings.TrimSpace(p.VerificationVerdict),
+			Reason:               strings.TrimSpace(p.VerificationReason),
+			Stage:                strings.TrimSpace(p.VerificationStage),
+			VerifiedAt:           strings.TrimSpace(p.VerifiedAt),
+			Primitive:            strings.TrimSpace(p.Primitive),
+			DuplicateOfFindingID: p.DuplicateOfFindingID,
+			ChainOpportunity:     strings.TrimSpace(p.ChainOpportunity),
+		}
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
@@ -488,6 +511,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
+		Verification:         f.Verification,
 		VulnClass:            f.VulnClass,
 		Name:                 f.Name,
 		Severity:             f.Severity,

@@ -260,6 +260,37 @@ func resolveAdvisoryJSONLFiles(workDir string) []string {
 	return files
 }
 
+// AdvisoryIndexInfo describes the currently mounted host-shared offline CVE index.
+type AdvisoryIndexInfo struct {
+	Ready      bool   `json:"ready"`
+	Mode       string `json:"mode"` // "sqlite" | "jsonl" | "none"
+	DBPath     string `json:"db_path,omitempty"`
+	JSONLCount int    `json:"jsonl_count,omitempty"`
+}
+
+// ResolveAdvisoryIndexInfo inspects whether a host-shared SQLite FTS5 or JSONL
+// offline advisory catalog is currently available for cve_lookup.
+func ResolveAdvisoryIndexInfo(workDir string) AdvisoryIndexInfo {
+	if dbPath := resolveAdvisoryDBPath(workDir); dbPath != "" {
+		return AdvisoryIndexInfo{
+			Ready:  true,
+			Mode:   "sqlite",
+			DBPath: dbPath,
+		}
+	}
+	if files := resolveAdvisoryJSONLFiles(workDir); len(files) > 0 {
+		return AdvisoryIndexInfo{
+			Ready:      true,
+			Mode:       "jsonl",
+			JSONLCount: len(files),
+		}
+	}
+	return AdvisoryIndexInfo{
+		Ready: false,
+		Mode:  "none",
+	}
+}
+
 type advisoryQueryParams struct {
 	Product string
 	Version string

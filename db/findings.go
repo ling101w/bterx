@@ -12,6 +12,33 @@ import (
 	"time"
 )
 
+// FindingVerification holds the structured output recorded by the asynchronous
+// Finding Verifier onto the originating exploration node payload.
+type FindingVerification struct {
+	Verdict              string `json:"verdict"`
+	Reason               string `json:"reason,omitempty"`
+	Stage                string `json:"stage,omitempty"`
+	VerifiedAt           string `json:"verified_at,omitempty"`
+	Primitive            string `json:"primitive,omitempty"`
+	DuplicateOfFindingID int64  `json:"duplicate_of_finding_id,omitempty"`
+	ChainOpportunity     string `json:"chain_opportunity,omitempty"`
+}
+
+func parseFindingVerification(raw string) *FindingVerification {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var v FindingVerification
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	if strings.TrimSpace(v.Verdict) == "" {
+		return nil
+	}
+	return &v
+}
+
 // DBFinding is a row in the standalone findings table. It persists across task
 // deletion unless the caller explicitly requests related finding cleanup.
 type DBFinding struct {
@@ -22,6 +49,7 @@ type DBFinding struct {
 	EvidenceVersion       int64
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
+	Verification          *FindingVerification    // populated from exploration_nodes.payload when verified
 
 	ID                   int64
 	TaskID               *int64
@@ -109,7 +137,20 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
-	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+	COALESCE((
+		SELECT jsonb_build_object(
+			'verdict', COALESCE(n.payload->>'verification_verdict', ''),
+			'reason', COALESCE(n.payload->>'verification_reason', ''),
+			'stage', COALESCE(n.payload->>'verification_stage', ''),
+			'verified_at', COALESCE(n.payload->>'verified_at', ''),
+			'primitive', COALESCE(n.payload->>'primitive', ''),
+			'chain_opportunity', COALESCE(n.payload->>'chain_opportunity', ''),
+			'duplicate_of_finding_id', CASE WHEN COALESCE(n.payload->>'duplicate_of_finding_id', '') ~ '^[0-9]+$' THEN (n.payload->>'duplicate_of_finding_id')::bigint ELSE 0 END
+		)::text
+		FROM exploration_nodes n
+		WHERE n.id = f.node_id AND COALESCE(n.payload->>'verification_verdict', '') <> ''
+	), '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -120,12 +161,15 @@ func scanFindings(rows interface {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, verifyJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		if err := json.Unmarshal([]byte(aidsJSON), &f.AssetIDs); err != nil {
+			f.AssetIDs = nil
+		}
+		f.Verification = parseFindingVerification(verifyJSON)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -535,13 +579,16 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, verifyJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.Report); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		if err := json.Unmarshal([]byte(aidsJSON), &f.AssetIDs); err != nil {
+			f.AssetIDs = nil
+		}
+		f.Verification = parseFindingVerification(verifyJSON)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -661,7 +708,7 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 // it also selects `report` — that column is only needed on the detail page.
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
-	var aidsJSON string
+	var aidsJSON, verifyJSON string
 	var reportConv sql.NullInt64
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.report_conversation_id
 		FROM findings f
@@ -669,14 +716,17 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &reportConv)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.Report, &reportConv)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	if err := json.Unmarshal([]byte(aidsJSON), &f.AssetIDs); err != nil {
+		f.AssetIDs = nil
+	}
+	f.Verification = parseFindingVerification(verifyJSON)
 	if reportConv.Valid {
 		f.ReportConversationID = &reportConv.Int64
 	}
