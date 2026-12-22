@@ -1,56 +1,59 @@
-# Planner 模块（统一任务指挥官 / Task Commander）
+# Planner 模块（统一任务指挥官）
 
 ## 1. 设计目的
 
-作为单任务内唯一战略大脑，统一负责态势研判、双车道派单、**自主分配工具预算**、主动模型分级与原地升档、克制纠偏/止损、证据撤回修订与目标验收（`v2.2` 经真实长跑验证后退役实验性独立 Reviewer，将 `prove_goal` 交回 Planner），消除“双头指挥”与多余把关层的框架损耗。
+作为单任务内唯一的战略调度大脑，统一负责全局态势研判、双车道派单、自主分配工具预算、监控运行中 Worker、按需模型分级与原地升档、纠偏与止损、修订失实事实，以及核对实证后执行目标验收。
 
-## 2. 输入
+## 2. 输入与三层按需取数模型
 
-- 预取的 L1 `graph_overview`（包裹在 Nonce 围栏内），包含：
-  - `running_intents`（含 `tool_calls`、`tool_budget`、`last_tool`、`last_progress_note`、`since_last_progress_seconds`；`v2` 已移除 `workpad_digest` 冗余字段）
-  - `chain_view`（分层链路 + 墓碑）、`cross_asset_clues`、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`
-- 触发原因（完成事件、发现事件、探针异常、无进展复查闹钟 `progress_checkin`、Dreamer 建议 `dreamer_advice`、`PARKED:` 条件命中唤醒、心跳兜底）
-- 极简三段滚动备忘 `<taskDir>/PLANNER_MEMO.md`（追加在用户轮尾部，≤600 字符）
+每次唤醒 Planner 时，引擎先向其注入**全局态势摘要（`graph_overview`）**，需要更多细节时由 Planner 按三层结构逐级下钻，避免一次性塞入过多原文：
 
-## 3. 输出
+1. **第一层 · 全局态势摘要（引擎每轮自动预取，Nonce 围栏包裹）**：
+   - `running_intents`：所有在跑 Worker 的实时状态快照（由 Go 内存探针提供，含已用步数 `tool_calls`、预算 `tool_budget`、最近工具 `last_tool`、最新一句进展 `last_progress_note`、距上次进展秒数 `since_last_progress_seconds`）；
+   - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`。
+2. **第二层 · 分类列表检索（按需调用）**：`list_facts`、`list_findings`、`list_assets`、`list_untested_assets`、`list_goals`、`list_materials`、`get_worker_trace(intent_id [, q])`、`search_all_worker_traces`。
+3. **第三层 · 原始详情钻取（定点拉取）**：`node_detail(id)`（单节点完整内容）、`get_worker_trace(intent_id, step_ids=[...])`（拉取运行中或已完成 Worker 指定步骤的完整原始输出，单次最多 5 步）。
 
+**滚动备忘（`<taskDir>/PLANNER_MEMO.md`，≤600 字符）**：
+- 引擎每次唤醒 Planner 时，将该文件内容追加到**当轮发给模型的 `user` 消息末尾**（刻意不写入 `System Prompt`，保证系统提示词逐字节静态不变以命中大模型 KV Cache 降低延迟和成本）；
+- Planner 在回复结尾附带 `<planner_memo>...</planner_memo>` 即可原地覆写备忘（不消耗工具调用），固定包含三段：`上轮要点` / `本轮动作` / `PARKED: <目标> | <路径> | <唤醒条件>`；无变化时省略或写 `UNCHANGED` 则保持原备忘不变。
+
+## 3. 输出能力与权限分区
+
+- **查看运行中 / 已完成 Worker（只读）**：
+  - 被动实时概览：每轮自动随 `graph_overview.running_intents` 下发，无需调用工具；
+  - 主动详情查看：`get_worker_trace(intent_id)` 查看任意运行中或已完成 Worker 的逐步动作摘要流，支持 `q` 关键字过滤与 `step_ids` 拉取完整原始输出。
 - **执行控制（`execution_control`）**：
-  - `add_intent`（每轮最多批量 4 条；`v2` 开放 `tool_budget` 整数参数，允许 Planner 在 `30~600` 次间按任务复杂度自主分配，未填则按类型/车道兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）
-  - `steer_work`（冷却 2m，每意图上限 3 次）
-  - `escalate_work`（原地换强模型接力，仅移交分层客观终端输出与目录真实文件，不再移交弱模型 `WORKPAD`）
-  - `kill_work`（止损留墓碑）
-- **证据修订（`evidence_revision`）**：`retract_fact`（追加 `retraction_history`，默认不级联停下游）、`record_asset_note`
-- **目标验收（`goal_verification` · `v2.2`）**：
-  - 逐字核对目标硬指标（严重级别、数量、指定范围）并结合 `list_findings` 核实本任务 `confirmed` 证据（禁拿低危或同源重复凑数）后，直接调用 `prove_goal` 验收（原 `v2` 实验性独立 Reviewer 已按 [ADR-006](../decisions/ADR-006.md) 退役）。
-- **其他**：`planner_decision`（缺前置挂起说明）、`extend_task_deadline`（临近截止有限续时）、回复末尾可选 `<planner_memo>...</planner_memo>`（零工具调用覆写 ≤600 字符，固定极简三段：`上轮要点 / 本轮动作 / PARKED:`）
+  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、车道（`recon` / `deep`）、`host_lock`、`asset_ids` 与指定模型 Profile；
+  - `steer_work`：向运行中的 Worker 注入纠偏提示（单意图冷却 2m，上限 3 次）；
+  - `escalate_work`：原地终止当前弱模型 Worker，保留意图 ID 与工作目录真实产物，切换至指定的强模型 Profile 并仅移交分层客观终端输出重新入队；
+  - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。
+- **证据修订（`evidence_revision`）**：`retract_fact`（将失实事实标记为 `disputed` / `retracted` 并追加不可覆盖的 `retraction_history` 审计记录）、`record_asset_note`。
+- **目标验收（`goal_verification`）**：逐字核对目标硬指标（严重级别、数量、指定范围），结合 `list_findings` 核实本任务 `confirmed` 实证后，调用 `prove_goal` 完成验收。
+- **其他控制**：`planner_decision`（缺前置条件挂起说明）、`extend_task_deadline`（临近超时有限续时）。
 
 ## 4. 唤醒条件与 Quiet Gate
 
-- **由 Go 引擎过滤（Quiet Gate）**：在跑意图健康且无状态跃迁事件/异常/闹钟时跳过本轮规划（0 Token）。
-- **硬唤醒源**：首轮无意图、意图完成/耗尽、新漏洞 `report_finding`、高置信探针异常（重复调用 ≥5 次或连续非瞬态错误 ≥5 次）、`progress_checkin` 闹钟（快模型默认 15m / 已升档强模型默认 25m / 或自定义 `check_in_minutes`）、`dreamer_advice`（6 类建议）、新事实命中 `PARKED:` 唤醒词、人工提示/心跳兜底。
+- **Quiet Gate 静默过滤**：当在跑意图健康且无状态跃迁、异常或复查闹钟时，Go 引擎直接跳过本轮规划（0 Token）。
+- **硬唤醒源**：首轮空队列、意图完成或耗尽、新漏洞入库（`report_finding`）、高置信探针异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）、无进展复查闹钟 `progress_checkin`（快模型默认 15m / 强模型默认 25m / 或自定义 `check_in_minutes`）、后台 `dreamer_advice`、新事实命中 `PARKED:` 唤醒词、人工消息与心跳兜底。
 
 ## 5. 上下游依赖关系
 
 - **上游**：`server/engine.go` (`plannerLoop`, `shouldSkipPlannerRound`)、`server/supervisor_probe.go`、`server/dreamer.go`、`agent/commander.go`、`agent/planner_memo.go`
-- **下游**：`db.ExplorationStore`、`server/engine.go`（`SteerWorkByPlanner` / `KillWork` / `EscalateWork`）、`agent/compaction.go`（快模型后台冷图压缩）、`agent/worker.go`
+- **下游**：`db.ExplorationStore`、`server/engine.go`（控制动作执行）、`agent/compaction.go`（冷图后台压缩）、`agent/worker.go`
 
 ## 6. 核心实现映射
 
 | 能力 | 源码位置 | 关键符号 |
 |---|---|---|
-| 默认提示词与系统拼装 | `agent/planner.go` | `plannerDefaultTmpl`, `plannerSystem`, `Plan`, `SetRequestGoalReview` |
-| 工具硬白名单与权限分离 | `agent/planner_policy.go` | `plannerToolNames`, `PlannerToolAuthority`, `plannerToolAllowed`, `plannerRoundPolicy` |
-| 目标直接验收 | `agent/tools.go` | `proveGoal` |
-| 自主 `tool_budget` 参数与校验 | `agent/tools.go`, `agent/budget.go` | `addIntent`, `NormalizeToolBudget`, `MinToolBudget`, `MaxToolBudget` |
-| 零工具三段滚动备忘与 PARKED 唤醒 | `agent/planner_memo.go` | `plannerMemoMaxRunes`(600), `PersistPlannerMemoFromReply`, `ParseMemoParkedEntries`, `MatchTaskParkedConditions` |
-| L1 视图与跨资产线索 | `agent/commander.go`, `agent/tools.go` | `buildLayeredChainView`, `extractCrossAssetClues`, `graphOverviewData` |
+| 默认提示词与系统拼装 | `agent/planner.go` | `plannerDefaultTmpl`, `plannerSystem`, `Plan` |
+| 工具白名单与权限分区 | `agent/planner_policy.go` | `plannerToolNames`, `PlannerToolAuthority`, `plannerToolAllowed`, `plannerRoundPolicy` |
+| 运行中/历史 Worker 轨迹查看 | `agent/tools.go`, `server/supervisor_probe.go` | `get_worker_trace`, `RunningIntentTelemetryForPlanner` |
+| 目标验收与自主预算校验 | `agent/tools.go`, `agent/budget.go` | `proveGoal`, `addIntent`, `NormalizeToolBudget`, `MinToolBudget`, `MaxToolBudget` |
+| 三段滚动备忘与 PARKED 唤醒 | `agent/planner_memo.go` | `plannerMemoMaxRunes`(600), `LoadPlannerMemo`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
+| 全局态势摘要与跨资产线索 | `agent/commander.go`, `agent/tools.go` | `buildLayeredChainView`, `extractCrossAssetClues`, `graphOverviewData` |
 | 提示词紧凑预算守卫 | `agent/src_planner_funnel_test.go` | `TestSRCPlannerUnifiedContractAndNoTodoWrite`（限制 ≤2,200 字符） |
 
-## 7. 关联约束与决策
+## 7. 关联约束
 
 - **关联不变量**：`INV-001`、`INV-002`、`INV-003`、`INV-004`、`INV-008`、`INV-010`、`INV-012`
-- **关联决策**：[ADR-001](../decisions/ADR-001.md)、[ADR-003](../decisions/ADR-003.md)、[ADR-004](../decisions/ADR-004.md)、[ADR-005](../decisions/ADR-005.md)、[ADR-006](../decisions/ADR-006.md)
-
-## 8. 当前已知问题与待观测点（`v2.2`）
-
-- 15 小时真实长跑已证实 Planner 100% 自主填写 `tool_budget`（30~300）且 144/144 正常收尾、`PLANNER_MEMO.md` 极简三段清晰；`v2.2` 新增的“禁止按主机别名派发同源刷洞”纪律的实效待下一轮长跑验证。
