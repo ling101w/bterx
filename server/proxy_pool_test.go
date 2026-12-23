@@ -2,12 +2,14 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -816,5 +818,22 @@ func TestDialHTTPConnectBlackholeHonorsContext(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("context cancellation took %s", elapsed)
+	}
+}
+
+func TestSyncBrowserMCPProxySkipsNoOpSave(t *testing.T) {
+	m := proxyTestManager(t)
+	// First call ensures browser MCP is reconciled with the current proxy state.
+	m.syncBrowserMCPProxy()
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	// Second call with identical ProxyAddr/ProxyCACert must skip SaveMCP and emit no log spam.
+	m.syncBrowserMCPProxy()
+	if got := buf.String(); strings.Contains(got, "[mcp] browser MCP") {
+		t.Fatalf("no-op syncBrowserMCPProxy unexpectedly wrote/logged: %q", got)
 	}
 }

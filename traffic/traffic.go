@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -218,9 +219,16 @@ func Open(dir, addr string) (*Traffic, error) {
 	// (a VPN/system proxy) would make it forward target requests through that
 	// external proxy — which can't reach the target → 502. Returning nil forces
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
-	// every captured request — intercepted AND transparently tunneled — is
-	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// captured requests are forwarded through it by default, EXCEPT requests
+	// carrying the explicit local direct-capture routing token
+	// (`http://direct@<proxy>` / Proxy-Authorization Basic direct:), which dial
+	// the target directly while keeping full MITM recording active.
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		if proxyRequestsDirect(req) {
+			return nil, nil
+		}
+		return t.upstream.Load(), nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -309,6 +317,54 @@ func (t *Traffic) ProxyAddr() string {
 		return "http://127.0.0.1" + t.addr
 	}
 	return "http://" + t.addr
+}
+
+// DirectProxyAddr returns the same local MITM recording proxy URL with the
+// `direct@` routing userinfo attached (e.g. `http://direct@127.0.0.1:8788`).
+// Requests sent through this URL are still MITM-captured into index.sqlite but
+// dial the target directly instead of chaining through the global upstream
+// proxy — preventing Workers from having to pass `--noproxy '*'` (which drops
+// capture) when an upstream proxy is slow or WAF-blocked.
+func DirectProxyAddr(recordAddr string) string {
+	recordAddr = strings.TrimSpace(recordAddr)
+	if recordAddr == "" {
+		return ""
+	}
+	u, err := url.Parse(recordAddr)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.User = url.User("direct")
+	return u.String()
+}
+
+func directCaptureAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ALLOW_DIRECT_CAPTURE"))) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func isDirectProxyAuthHeader(val string) bool {
+	val = strings.TrimSpace(val)
+	if len(val) < 6 || !strings.EqualFold(val[:6], "basic ") {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(val[6:]))
+	if err != nil {
+		return false
+	}
+	user, _, _ := strings.Cut(string(raw), ":")
+	return user == "direct"
+}
+
+func proxyRequestsDirect(req *http.Request) bool {
+	if req == nil || !directCaptureAllowed() {
+		return false
+	}
+	return isDirectProxyAuthHeader(req.Header.Get("Proxy-Authorization"))
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
@@ -410,6 +466,21 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+// Requestheaders strips the internal `direct@` Proxy-Authorization routing
+// token from a CLONED flow header map so it never leaks to the target server or
+// into recorded traffic snapshots, while leaving the original incoming
+// *http.Request.Header intact for go-mitmproxy's lazy upstream dial callback.
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.Header == nil {
+		return
+	}
+	if isDirectProxyAuthHeader(f.Request.Header.Get("Proxy-Authorization")) {
+		cloned := f.Request.Header.Clone()
+		cloned.Del("Proxy-Authorization")
+		f.Request.Header = cloned
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

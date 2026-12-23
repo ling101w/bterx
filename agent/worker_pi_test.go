@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -920,12 +921,12 @@ for line in sys.stdin:
 
 func TestPiWallClockBudgetsLeadAndGrace(t *testing.T) {
 	soft, grace := piWallClockBudgets(10 * time.Minute)
-	if soft != 9*time.Minute || grace != 90*time.Second {
-		t.Fatalf("10m budget: got (%v, %v), want (9m, 90s)", soft, grace)
+	if soft != 8*time.Minute || grace != 180*time.Second {
+		t.Fatalf("10m budget: got (%v, %v), want (8m, 180s)", soft, grace)
 	}
 	softShort, graceShort := piWallClockBudgets(15 * time.Second)
-	if softShort != 15*time.Second || graceShort != 90*time.Second {
-		t.Fatalf("15s budget: got (%v, %v), want (15s, 90s)", softShort, graceShort)
+	if softShort != 15*time.Second || graceShort != 180*time.Second {
+		t.Fatalf("15s budget: got (%v, %v), want (15s, 180s)", softShort, graceShort)
 	}
 	softZero, graceZero := piWallClockBudgets(0)
 	if softZero != 0 || graceZero != 0 {
@@ -1259,5 +1260,290 @@ func TestExtractShadowedBashHints(t *testing.T) {
 	)
 	if empty := extractShadowedBashHints([]actool.CoreTool{plainBash}); empty != "" {
 		t.Fatalf("expected empty hints for plain Bash description, got %q", empty)
+	}
+}
+
+type testPiHooks struct {
+	pre func(ctx context.Context, toolName string, input []byte) (bool, string, []byte)
+}
+
+func (h *testPiHooks) PreToolUse(ctx context.Context, toolName string, input []byte) (bool, string, []byte) {
+	if h != nil && h.pre != nil {
+		return h.pre(ctx, toolName, input)
+	}
+	return false, "", nil
+}
+
+func (h *testPiHooks) PostToolUse(context.Context, string, []byte, []byte, bool) {}
+
+func (h *testPiHooks) Stop(context.Context, []llm.Message) (bool, []string, string) {
+	return false, nil, ""
+}
+
+func TestPiBridgeSetSettlingCancelsInFlightPreToolHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	entered := make(chan struct{})
+	hooks := &testPiHooks{
+		pre: func(callCtx context.Context, toolName string, _ []byte) (bool, string, []byte) {
+			close(entered)
+			<-callCtx.Done()
+			return true, "canceled", nil
+		},
+	}
+	srv, err := startPiBridgeServerWithOptions(ctx, nil, t.TempDir(), nil, hooks)
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithOptions: %v", err)
+	}
+	defer srv.Close()
+
+	resCh := make(chan map[string]any, 1)
+	go func() {
+		raw := `{"tool_name":"bash","input":{"command":"python3 slow.py"}}`
+		req, _ := http.NewRequest(http.MethodPost, srv.url+"/hook/pre-tool", strings.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+srv.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			resCh <- map[string]any{"err": err.Error()}
+			return
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resCh <- out
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pre-tool hook was not entered")
+	}
+
+	srv.SetSettling("墙钟预算即将用尽")
+
+	select {
+	case out := <-resCh:
+		if out["block"] != true {
+			t.Fatalf("expected settlement block after SetSettling, got %v", out)
+		}
+		reason, _ := out["reason"].(string)
+		if !strings.Contains(reason, "收尾落库阶段") {
+			t.Fatalf("expected settlement reason after cancellation, got %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked pre-tool hook was not canceled promptly by SetSettling")
+	}
+}
+
+func TestPiBridgeParallelWriteThenBashProvidesPendingScriptToPreToolHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDir := t.TempDir()
+	var captured intercept.ReviewInput
+	var captureErr error
+	hooks := &testPiHooks{
+		pre: func(callCtx context.Context, toolName string, input []byte) (bool, string, []byte) {
+			if toolName == "Bash" {
+				callCtx = intercept.WithReviewWorkingDirectory(callCtx, runDir)
+				captured, captureErr = intercept.BuildReviewInput(callCtx, toolName, input)
+			}
+			return false, "", nil
+		},
+	}
+	srv, err := startPiBridgeServerWithOptions(ctx, nil, runDir, nil, hooks)
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithOptions: %v", err)
+	}
+	defer srv.Close()
+
+	postHook := func(path string, payload map[string]any) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, srv.url+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+srv.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	// Simulate Pi's parallel tool preparation: write pre-tool runs BEFORE write
+	// creates a_corpus.py on disk, and bash pre-tool runs immediately after.
+	scriptBody := "print('hello from parallel write')\n"
+	wResp := postHook("/hook/pre-tool", map[string]any{
+		"tool_name": "write",
+		"input":     map[string]any{"path": "a_corpus.py", "content": scriptBody},
+	})
+	if wResp["block"] != false {
+		t.Fatalf("write pre-tool blocked: %v", wResp)
+	}
+	bResp := postHook("/hook/pre-tool", map[string]any{
+		"tool_name": "bash",
+		"input":     map[string]any{"command": "cd " + runDir + " && python3 a_corpus.py"},
+	})
+	if bResp["block"] != false {
+		t.Fatalf("bash pre-tool blocked: %v", bResp)
+	}
+	if captureErr != nil {
+		t.Fatalf("BuildReviewInput: %v", captureErr)
+	}
+	if captured.ScriptCaptureStatus != "complete" || len(captured.Scripts) != 1 {
+		t.Fatalf("expected complete script snapshot from pending write, got status=%q scripts=%+v", captured.ScriptCaptureStatus, captured.Scripts)
+	}
+	if captured.Scripts[0].Content != scriptBody || !captured.Scripts[0].Complete {
+		t.Fatalf("unexpected staged script content: %+v", captured.Scripts[0])
+	}
+}
+
+func TestExecuteWithPiWallClockSettleAbortsLongInFlightBashAndPersistsFact(t *testing.T) {
+	origGrace, origLead, origMin, origDrain := piSettleGraceDuration, piSettleLeadDuration, piSettleLeadMinBudget, piSettleInFlightDrain
+	piSettleGraceDuration = 5 * time.Second
+	piSettleLeadDuration = 200 * time.Millisecond
+	piSettleLeadMinBudget = 400 * time.Millisecond
+	piSettleInFlightDrain = 150 * time.Millisecond
+	t.Cleanup(func() {
+		piSettleGraceDuration = origGrace
+		piSettleLeadDuration = origLead
+		piSettleLeadMinBudget = origMin
+		piSettleInFlightDrain = origDrain
+	})
+
+	workDir := t.TempDir()
+	runDir := filepath.Join(workDir, "tasks", "t1", "i21")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePi := filepath.Join(workDir, "fake-pi-inflight-abort")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+bridge = os.environ["BTERX_BRIDGE_URL"]
+token = os.environ["BTERX_BRIDGE_TOKEN"]
+
+def post(path, obj):
+    req = urllib.request.Request(
+        bridge + path,
+        data=json.dumps(obj).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+saw_steer = False
+saw_abort = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    t = cmd.get("type")
+    if t in ("set_auto_compaction", "set_auto_retry"):
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": t, "success": True}), flush=True)
+    elif t == "prompt" and cmd.get("id") == "prompt-1":
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        # Start a long-running bash command that stays active across softBudget.
+        print(json.dumps({"type": "tool_execution_start", "toolCallId": "slow-1", "toolName": "bash", "args": {"command": "sleep 600"}}), flush=True)
+    elif t == "steer" and cmd.get("id") == "settle-steer":
+        saw_steer = True
+        # Pi cannot dequeue steer while slow bash is still running.
+    elif t == "abort" and cmd.get("id") == "abort-inflight-for-settle":
+        saw_abort = True
+        print(json.dumps({"type": "tool_execution_end", "toolCallId": "slow-1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "Command aborted"}]}, "isError": True}), flush=True)
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted", "errorMessage": "Request was aborted", "content": []}}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+    elif t == "prompt" and cmd.get("id") == "settle-followup":
+        assert saw_steer and saw_abort, f"expected steer+abort before settle-followup"
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True}), flush=True)
+        hook_res = post("/hook/pre-tool", {"tool_name": "bash", "input": {"command": "curl https://target"}})
+        assert hook_res.get("block") is True, f"bash must stay blocked during settle-followup: {hook_res}"
+        wb_res = post("/call", {"name": "record_fact", "arguments": {"summary": "saved after aborting slow bash"}})
+        assert wb_res.get("is_error") is False, f"record_fact must succeed: {wb_res}"
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "中止慢命令后已完整落库"}]}}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	var saved string
+	tools := []actool.CoreTool{
+		readTool("record_fact", "record fact", obj(map[string]any{"summary": str("summary")}), func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+			var p struct {
+				Summary string `json:"summary"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return actool.Result{}, err
+			}
+			saved = p.Summary
+			return actool.Text("ok"), nil
+		}),
+	}
+
+	w := NewWorker(nil, "glm-5.4", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "https://upstream.example/v1",
+			APIKey:  "sk-test",
+			Model:   "glm-5.4",
+		}, "glm", true
+	})
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 21, Payload: json.RawMessage(`{"summary":"test abort long bash for settle"}`)}
+	var sawSettleNote bool
+	reason, _, summary, err := w.executeWithPiSummary(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		tools, nil, func(a db.Activity) {
+			if strings.Contains(a.Summary, "[Settlement]") {
+				sawSettleNote = true
+			}
+		},
+		runDir, "exp1-worker-i21", "", "", "", "", "sys", "go", 1200*time.Millisecond, settleWrapUpPrompt,
+	)
+	if err != nil || reason != harness.ReasonTimeout {
+		t.Fatalf("expected ReasonTimeout with nil err, got reason=%q err=%v", reason, err)
+	}
+	if !sawSettleNote {
+		t.Fatalf("expected [Settlement] activity note after aborting long bash")
+	}
+	if saved != "saved after aborting slow bash" {
+		t.Fatalf("expected record_fact persisted during settle-followup, got %q", saved)
+	}
+	if summary != "中止慢命令后已完整落库" {
+		t.Fatalf("expected finalText preserved, got %q", summary)
+	}
+}
+
+func TestInstallCaptureWrapperCreatesDirectHelperAndEnv(t *testing.T) {
+	runDir := t.TempDir()
+	binDir := installCaptureWrapper(runDir, "http://127.0.0.1:8788", "/ca/mitm.pem")
+	if binDir == "" {
+		t.Fatal("installCaptureWrapper returned empty binDir")
+	}
+	directScript, err := os.ReadFile(filepath.Join(binDir, "bterx-capture-direct"))
+	if err != nil {
+		t.Fatalf("expected bterx-capture-direct wrapper: %v", err)
+	}
+	if !strings.Contains(string(directScript), "http://direct@127.0.0.1:8788") {
+		t.Fatalf("unexpected bterx-capture-direct content: %s", string(directScript))
+	}
+	env := workerBashEnv("", "http://127.0.0.1:8788", "/ca/mitm.pem", binDir)
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "ARTEX_DIRECT_RECORD_PROXY=http://direct@127.0.0.1:8788") {
+		t.Fatalf("workerBashEnv missing ARTEX_DIRECT_RECORD_PROXY: %s", joined)
 	}
 }

@@ -703,6 +703,30 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	return st, nil
 }
 
+// ListFindingsMissingReport returns recent or active-task findings whose
+// Markdown report is still empty (e.g. because Reporter was interrupted mid-run
+// by a process restart). Excludes false_positive/duplicate rows and findings
+// without a backing exploration node.
+func (d *DB) ListFindingsMissingReport(limit int) ([]*DBFinding, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := d.Query(`SELECT `+findingSelectCols+`
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE COALESCE(BTRIM(f.report), '') = ''
+		  AND f.node_id IS NOT NULL AND f.node_id > 0
+		  AND f.status IN ($1, $2)
+		  AND (t.status IS NULL OR t.status NOT IN ('done', 'failed', 'timeout') OR f.created_at >= NOW() - INTERVAL '24 hours')
+		ORDER BY f.created_at DESC, f.id DESC
+		LIMIT $3`, FindingPending, FindingConfirmed, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
 // GetFinding returns a single finding row (with task_description joined and the
 // full Markdown report), or nil when no row has that id. Unlike the list queries
 // it also selects `report` — that column is only needed on the detail page.

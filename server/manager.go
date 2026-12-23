@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1021,8 +1023,15 @@ func (m *Manager) syncBrowserMCPProxy() {
 	proxy := m.ProxyAddr()  // "" when capture off
 	cert := m.ProxyCACert() // "" when capture off
 
-	args := ensureBrowserMCPArgs(stripProxyArgs(decodeStrSlice(srv.Args)), m.pg.GetBool(settingBrowserScreenshot, false))
-	env := decodeStrMap(srv.Env)
+	origEnabled := srv.Enabled
+	origArgs := decodeStrSlice(srv.Args)
+	origEnv := decodeStrMap(srv.Env)
+
+	args := ensureBrowserMCPArgs(stripProxyArgs(origArgs), m.pg.GetBool(settingBrowserScreenshot, false))
+	env := maps.Clone(origEnv)
+	if env == nil {
+		env = map[string]string{}
+	}
 	if m.pg.GetBool(settingBrowserScreenshot, false) {
 		// A persisted screenshot opt-in must survive restart even if an older
 		// database had the seeded MCP disabled.
@@ -1034,6 +1043,9 @@ func (m *Manager) syncBrowserMCPProxy() {
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
+	}
+	if srv.Enabled == origEnabled && slices.Equal(origArgs, args) && maps.Equal(origEnv, env) {
+		return
 	}
 	srv.Args = encodeJSON(args)
 	srv.Env = encodeJSON(env)

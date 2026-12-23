@@ -326,3 +326,40 @@ func TestReviewWorkingDirectoryPreservesExplicitProvenance(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildReviewInputUsesPendingScriptsForParallelWriteBash(t *testing.T) {
+	dir := t.TempDir()
+	stagedNew := filepath.Join(dir, "new_probe.py")
+	stagedBody := []byte("import urllib.request\nprint('staged')\n")
+
+	// Also verify staged overwrite takes precedence over stale on-disk content.
+	existing := filepath.Join(dir, "overwrite.py")
+	if err := os.WriteFile(existing, []byte("print('old benign')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newOverwrite := []byte("print('new staged version')\n")
+
+	ctx := WithReviewWorkingDirectory(t.Context(), dir)
+	ctx = WithPendingScripts(ctx, map[string][]byte{
+		stagedNew: stagedBody,
+		existing:  newOverwrite,
+	})
+
+	args1 := json.RawMessage(`{"command":"cd ` + dir + ` && python3 new_probe.py"}`)
+	in1, err := BuildReviewInput(ctx, "Bash", args1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in1.ScriptCaptureStatus != "complete" || len(in1.Scripts) != 1 || !in1.Scripts[0].Complete || in1.Scripts[0].Content != string(stagedBody) {
+		t.Fatalf("staged script not captured cleanly: status=%q scripts=%+v", in1.ScriptCaptureStatus, in1.Scripts)
+	}
+
+	args2 := json.RawMessage(`{"command":"python3 overwrite.py"}`)
+	in2, err := BuildReviewInput(ctx, "Bash", args2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in2.ScriptCaptureStatus != "complete" || len(in2.Scripts) != 1 || in2.Scripts[0].Content != string(newOverwrite) {
+		t.Fatalf("staged overwrite did not take precedence over stale disk file: %+v", in2.Scripts)
+	}
+}

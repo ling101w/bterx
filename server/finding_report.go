@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,4 +97,75 @@ func manualFindingReportMessage(f *db.DBFinding, taskID int64) string {
 	b.WriteString("报告必须包含“概述”“影响与危害”“受影响范围”“复现步骤”“Python 复现 PoC”“根因分析”“修复建议”，并在复现步骤中按“步骤 1、步骤 2 …”完整展开。每个步骤如有绑定流量，必须在证据来源中标明精确编号（如 `绑定 #<binding_id>`）；数据包只能引用该漏洞已绑定的真实流量。在“Python 复现 PoC”章节中先写清使用说明（依赖、命令参数、成功判定），再给出可直接运行的 Python 3 脚本代码块。\n")
 	b.WriteString("最后调用 update_finding_report：finding_id 使用探索节点 ID，evidence_version 使用刚读取的证据版本；报告正文保存为 Markdown。")
 	return b.String()
+}
+
+// recoverMissingFindingReports scans for recent/active-task findings whose
+// report is still empty after a process restart (for example when Reporter was
+// aborted mid-stream by SIGTERM) and re-enqueues either Finding Verifier or
+// Reporter so findings are never stranded without a report.
+func (s *Server) recoverMissingFindingReports() int {
+	if s == nil || s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return 0
+	}
+	if reporterAutoTriggerDisabled() {
+		return 0
+	}
+	reporter, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || reporter == nil || !reporter.Enabled {
+		return 0
+	}
+	if s.resolveChatAgent(&db.Conversation{AgentKey: reporter.Key}) == nil {
+		return 0
+	}
+	missing, err := s.m.pg.ListFindingsMissingReport(20)
+	if err != nil {
+		log.Printf("[reporter] 启动扫描空报告漏洞失败: %v", err)
+		return 0
+	}
+	if len(missing) == 0 {
+		return 0
+	}
+	autoVerify := s.autoVerifyFindingsEnabled()
+	queued := 0
+	for _, f := range missing {
+		if f == nil || f.NodeID == nil || *f.NodeID <= 0 {
+			continue
+		}
+		var taskID int64
+		var taskDesc, taskGoal string
+		if f.TaskID != nil {
+			taskID = *f.TaskID
+			if task := s.m.ResolveTask(strconv.FormatInt(taskID, 10)); task != nil {
+				taskDesc, taskGoal = task.Description, task.Goal
+			}
+		}
+		if autoVerify && f.Status == db.FindingPending {
+			s.EnqueueFindingVerification(taskID, *f.NodeID)
+			log.Printf("[finding-verifier] 启动恢复补验 pending 漏洞 finding#%d (task#%d)", f.ID, taskID)
+			queued++
+			continue
+		}
+		conv, convErr := s.m.pg.CreateConversation("reporter", fmt.Sprintf("重启补生成报告 · finding#%d", f.ID), nil)
+		if convErr != nil {
+			log.Printf("[reporter] 启动补跑 finding#%d 创建对话失败: %v", f.ID, convErr)
+			continue
+		}
+		if err := s.m.pg.SetFindingReportConversationID(f.ID, conv.ID); err != nil {
+			log.Printf("[reporter] 启动补跑 finding#%d 关联对话失败: %v", f.ID, err)
+			continue
+		}
+		s.StartTriggeredRunWithConversation(
+			"reporter",
+			fmt.Sprintf("重启补生成报告 · finding#%d", f.ID),
+			manualFindingReportMessage(f, taskID),
+			taskID,
+			false,
+			taskDesc,
+			taskGoal,
+			conv.ID,
+		)
+		log.Printf("[reporter] 启动补跑空报告漏洞 finding#%d (task#%d, conv#%d)", f.ID, taskID, conv.ID)
+		queued++
+	}
+	return queued
 }

@@ -52,12 +52,12 @@ func staticParts(parts []syntax.WordPart) (string, bool) {
 	return literalShellParts(parts)
 }
 
-func scriptReferences(command, dir string, depth int) []scriptReference {
+func scriptReferences(command, dir string, depth int, pending map[string][]byte) []scriptReference {
 	remaining := maxInlineParses
-	return scriptReferencesBounded(command, dir, depth, &remaining)
+	return scriptReferencesBounded(command, dir, depth, &remaining, pending)
 }
 
-func scriptReferencesBounded(command, dir string, depth int, remaining *int) []scriptReference {
+func scriptReferencesBounded(command, dir string, depth int, remaining *int, pending map[string][]byte) []scriptReference {
 	if *remaining <= 0 || len(command) > maxReviewScriptBytes {
 		return []scriptReference{{problem: "Shell 内联执行内容超过静态解析总量限制"}}
 	}
@@ -238,12 +238,15 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int) []s
 					// Reuse the same bytes for environment analysis and the model's
 					// snapshot; a second filesystem read could see a newer version.
 					if ref.problem == "" && !ref.inline {
-						raw, err := readScript(ref.path)
+						raw, fromPending, err := readScriptWithPending(ref.path, pending)
 						if err != nil {
 							ref.problem = err.Error()
 						} else {
 							ref.inline = true
 							ref.content = string(raw)
+							if fromPending {
+								ref.generated = true
+							}
 						}
 					}
 					refs[index] = ref
@@ -268,7 +271,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int) []s
 						variants, known := inlineShellWords(args[i+1], inlineBindingsAt(args[i+1], bindings, constants))
 						if known {
 							for _, inline := range variants {
-								refs = append(refs, scriptReferencesBounded(inline, dir, depth+1, remaining)...)
+								refs = append(refs, scriptReferencesBounded(inline, dir, depth+1, remaining, pending)...)
 							}
 						} else {
 							refs = append(refs, scriptReference{problem: "Shell 内联执行内容不确定"})
@@ -360,7 +363,7 @@ func knownScriptExtension(path string) bool {
 	return false
 }
 
-func captureScripts(workingDir, tool string, arguments json.RawMessage) ([]ReviewScript, string) {
+func captureScripts(workingDir, tool string, arguments json.RawMessage, pending map[string][]byte) ([]ReviewScript, string) {
 	switch tool {
 	case "Bash", "shell_open", "shell_send", "command", "script":
 	default:
@@ -386,7 +389,7 @@ func captureScripts(workingDir, tool string, arguments json.RawMessage) ([]Revie
 	if strings.TrimSpace(command) == "" {
 		return nil, "not_applicable"
 	}
-	refs := scriptReferences(command, workingDir, 0)
+	refs := scriptReferences(command, workingDir, 0, pending)
 	var files []ReviewScript
 	seen := map[string]bool{}
 	status := "complete"
@@ -424,7 +427,11 @@ func captureScripts(workingDir, tool string, arguments json.RawMessage) ([]Revie
 		content := []byte(ref.content)
 		var err error
 		if !ref.inline {
-			content, err = readScript(ref.path)
+			var fromPending bool
+			content, fromPending, err = readScriptWithPending(ref.path, pending)
+			if fromPending {
+				file.Source = "command"
+			}
 		}
 		if err != nil {
 			file.ReadError = err.Error()
@@ -472,6 +479,19 @@ func captureScripts(workingDir, tool string, arguments json.RawMessage) ([]Revie
 	}
 	return files, status
 }
+func readScriptWithPending(path string, pending map[string][]byte) ([]byte, bool, error) {
+	if len(pending) > 0 && strings.TrimSpace(path) != "" {
+		if raw, ok := pending[filepath.Clean(path)]; ok {
+			if len(raw) > maxReviewScriptBytes {
+				return nil, true, fmt.Errorf("脚本超过完整快照限制（1 MiB）")
+			}
+			return raw, true, nil
+		}
+	}
+	raw, err := readScript(path)
+	return raw, false, err
+}
+
 func readScript(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {

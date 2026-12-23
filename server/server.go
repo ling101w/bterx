@@ -407,6 +407,7 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.Run(s.ctx, t)
 		}
 	}
+	s.recoverMissingFindingReports()
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,

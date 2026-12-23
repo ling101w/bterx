@@ -346,3 +346,38 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	workflowCall(t, ctx, workflowTool(t, off, "get_finding_traffic"), map[string]any{"finding_id": f.FindingID}, false)
 	workflowTool(t, off, "update_finding_report")
 }
+
+func TestListFindingsMissingReportFiltersEmptyPendingConfirmed(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+
+	// Initially f has an empty report and pending status -> must be returned.
+	rows, err := pg.ListFindingsMissingReport(20)
+	if err != nil {
+		t.Fatalf("ListFindingsMissingReport: %v", err)
+	}
+	var found bool
+	for _, r := range rows {
+		if r.ID == f.FindingID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected empty-report finding#%d to be returned by ListFindingsMissingReport", f.FindingID)
+	}
+
+	// Once a report is written, it must no longer appear.
+	if _, err := pg.SetFindingReportByNodeID(f.NodeID, "## Complete Report"); err != nil {
+		t.Fatalf("SetFindingReportByNodeID: %v", err)
+	}
+	rowsAfter, err := pg.ListFindingsMissingReport(20)
+	if err != nil {
+		t.Fatalf("ListFindingsMissingReport after report: %v", err)
+	}
+	for _, r := range rowsAfter {
+		if r.ID == f.FindingID {
+			t.Fatalf("finding#%d with non-empty report should not be returned", f.FindingID)
+		}
+	}
+}

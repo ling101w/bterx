@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -49,15 +50,19 @@ type ReviewInput struct {
 
 type reviewContextKey struct{}
 type reviewEnvironment struct {
-	workingDir string
-	background ReviewBackground
+	workingDir     string
+	background     ReviewBackground
+	pendingScripts map[string][]byte
 }
 
 // WithReviewContext explicitly binds the permitted background for one run. Never
 // fall back to the raw turn transcript: it may contain the full scheduler prompt.
 // This is application wiring, not a model-callable tool.
 func WithReviewContext(ctx context.Context, workingDir string, background ReviewBackground) context.Context {
-	return context.WithValue(ctx, reviewContextKey{}, reviewEnvironment{workingDir, background})
+	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
+	env.workingDir = workingDir
+	env.background = background
+	return context.WithValue(ctx, reviewContextKey{}, env)
 }
 
 // WithReviewWorkingDirectory preserves only explicitly selected background.
@@ -69,13 +74,48 @@ func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.
 	return context.WithValue(ctx, reviewContextKey{}, env)
 }
 
+// WithPendingScripts attaches in-turn staged script contents (e.g. from an
+// already-approved `write` tool call prepared in the same parallel tool batch
+// before disk execution begins) so script snapshot capture inspects the exact
+// bytes about to be executed instead of failing with ENOENT or reading stale
+// on-disk content.
+func WithPendingScripts(ctx context.Context, scripts map[string][]byte) context.Context {
+	if len(scripts) == 0 {
+		return ctx
+	}
+	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
+	merged := make(map[string][]byte, len(env.pendingScripts)+len(scripts))
+	for k, v := range env.pendingScripts {
+		merged[k] = v
+	}
+	for rawPath, content := range scripts {
+		clean := filepath.Clean(strings.TrimSpace(rawPath))
+		if clean == "" || clean == "." || len(content) > maxReviewScriptBytes {
+			continue
+		}
+		if len(merged) >= 32 {
+			break
+		}
+		cp := make([]byte, len(content))
+		copy(cp, content)
+		merged[clean] = cp
+	}
+	if len(merged) == 0 {
+		return ctx
+	}
+	env.pendingScripts = merged
+	return context.WithValue(ctx, reviewContextKey{}, env)
+}
+
 func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessage) (ReviewInput, error) {
 	if !json.Valid(arguments) {
 		return ReviewInput{}, fmt.Errorf("工具参数不是有效 JSON")
 	}
 	in := ReviewInput{Version: 5, Tool: tool, Arguments: append(json.RawMessage(nil), arguments...)}
+	var pending map[string][]byte
 	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
 		in.WorkingDir = env.workingDir
+		pending = env.pendingScripts
 		background := env.background
 		if background.Source == BackgroundUserMessage && strings.TrimSpace(background.Text) != "" {
 			var cut bool
@@ -84,6 +124,6 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 			in.Background = &background
 		}
 	}
-	in.Scripts, in.ScriptCaptureStatus = captureScripts(in.WorkingDir, tool, arguments)
+	in.Scripts, in.ScriptCaptureStatus = captureScripts(in.WorkingDir, tool, arguments, pending)
 	return in, nil
 }

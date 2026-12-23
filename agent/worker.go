@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -50,15 +51,15 @@ type Worker struct {
 	workDir         string
 	proxyAddr       string
 	proxyAddrFn     func() string
-	proxyCACert     string                        // legacy CA cert path when SetProxy supplies a MITM proxy directly
-	recordProxyAddr string                        // opt-in MITM recording proxy for targeted PoC/evidence capture
-	recordProxyCA   string                        // CA cert path for recordProxyAddr
-	recordProxyFn   func() (addr, caCert string)  // dynamic resolver for recording proxy
-	webSearch       WebSearchOpts                 // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	proxyCACert     string                       // legacy CA cert path when SetProxy supplies a MITM proxy directly
+	recordProxyAddr string                       // opt-in MITM recording proxy for targeted PoC/evidence capture
+	recordProxyCA   string                       // CA cert path for recordProxyAddr
+	recordProxyFn   func() (addr, caCert string) // dynamic resolver for recording proxy
+	webSearch       WebSearchOpts                // web_search tool backend selection (off by default)
+	tx              *transcript.Store            // raw LLM conversation persistence (nil = off)
+	window          int                          // context window in tokens (for compaction)
+	windowFn        func() int                   // optional dynamic task-chain minimum
+	maxTurns        int                          // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -88,18 +89,18 @@ type Worker struct {
 	// directly into bterx's multi-profile LLM selection and llm_usage metering.
 	cfgResolver   WorkerConfigResolver
 	usageRecorder WorkerUsageRecorder
-	llmProxy      http.Handler          // optional Go-managed LLM HTTP proxy for external runtimes (e.g. pi)
-	skillDir      string                // optional host skill directory passed to native pi via --skill
+	llmProxy      http.Handler // optional Go-managed LLM HTTP proxy for external runtimes (e.g. pi)
+	skillDir      string       // optional host skill directory passed to native pi via --skill
 	verifier      *evidence.Verifier
 	containerMgr  *TaskContainerManager // optional lightweight per-task Docker container runtime for Pi workers
 }
 
-func (w *Worker) SetConfigResolver(fn WorkerConfigResolver)        { w.cfgResolver = fn }
-func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)          { w.usageRecorder = fn }
-func (w *Worker) SetLLMProxy(h http.Handler)                       { w.llmProxy = h }
-func (w *Worker) SetSkillDir(dir string)                           { w.skillDir = strings.TrimSpace(dir) }
-func (w *Worker) SetVerifier(v *evidence.Verifier)                 { w.verifier = v }
-func (w *Worker) SetContainerManager(m *TaskContainerManager)      { w.containerMgr = m }
+func (w *Worker) SetConfigResolver(fn WorkerConfigResolver)   { w.cfgResolver = fn }
+func (w *Worker) SetUsageRecorder(fn WorkerUsageRecorder)     { w.usageRecorder = fn }
+func (w *Worker) SetLLMProxy(h http.Handler)                  { w.llmProxy = h }
+func (w *Worker) SetSkillDir(dir string)                      { w.skillDir = strings.TrimSpace(dir) }
+func (w *Worker) SetVerifier(v *evidence.Verifier)            { w.verifier = v }
+func (w *Worker) SetContainerManager(m *TaskContainerManager) { w.containerMgr = m }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the
@@ -363,11 +364,28 @@ func (w *Worker) resolveWorkerProxies() (egressAddr, recordAddr, recordCA string
 	return egressAddr, recordAddr, recordCA
 }
 
-// installCaptureWrapper writes a per-intent `bterx-capture` executable helper
-// into <runDir>/.bin so the worker can opt into MITM traffic recording on a
-// per-command basis (e.g. `bterx-capture curl -i https://...` or
-// `bterx-capture python3 poc.py`) without interfering with routine scans or
-// protocol-sensitive probes.
+// directRecordProxyAddr attaches the `direct@` routing userinfo to the local
+// MITM recording proxy URL (e.g. http://127.0.0.1:8788 ->
+// http://direct@127.0.0.1:8788), instructing ARTEX's MITM proxy to dial the
+// target directly instead of chaining through a slow/blocked upstream proxy
+// while still recording every request/response for finding evidence binding.
+func directRecordProxyAddr(recordAddr string) string {
+	recordAddr = strings.TrimSpace(recordAddr)
+	if recordAddr == "" {
+		return ""
+	}
+	u, err := url.Parse(recordAddr)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.User = url.User("direct")
+	return u.String()
+}
+
+// installCaptureWrapper writes per-intent `bterx-capture` and
+// `bterx-capture-direct` executable helpers into <runDir>/.bin so the worker
+// can opt into MITM traffic recording (via global upstream proxy or direct
+// egress bypass) on a per-command basis without dropping capture.
 func installCaptureWrapper(runDir, recordAddr, recordCA string) string {
 	if strings.TrimSpace(runDir) == "" || strings.TrimSpace(recordAddr) == "" {
 		return ""
@@ -376,19 +394,24 @@ func installCaptureWrapper(runDir, recordAddr, recordCA string) string {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteString("#!/usr/bin/env sh\nset -eu\n")
-	sb.WriteString("if [ \"$#\" -eq 0 ]; then\n  echo \"usage: bterx-capture <command> [args...]\" >&2\n  exit 2\nfi\n")
-	sb.WriteString("_proxy=\"${ARTEX_RECORD_PROXY:-" + strings.ReplaceAll(recordAddr, `"`, `\"`) + "}\"\n")
-	sb.WriteString("export HTTP_PROXY=\"$_proxy\" HTTPS_PROXY=\"$_proxy\" http_proxy=\"$_proxy\" https_proxy=\"$_proxy\" ALL_PROXY=\"$_proxy\" all_proxy=\"$_proxy\" NODE_USE_ENV_PROXY=1\n")
-	if strings.TrimSpace(recordCA) != "" {
-		sb.WriteString("_ca=\"${ARTEX_RECORD_CA:-" + strings.ReplaceAll(recordCA, `"`, `\"`) + "}\"\n")
-		sb.WriteString("if [ -n \"$_ca\" ]; then\n  export SSL_CERT_FILE=\"$_ca\" CURL_CA_BUNDLE=\"$_ca\" REQUESTS_CA_BUNDLE=\"$_ca\" GIT_SSL_CAINFO=\"$_ca\" NODE_EXTRA_CA_CERTS=\"$_ca\"\nfi\n")
+	writeWrapper := func(name, envVar, fallbackProxy string) error {
+		var sb strings.Builder
+		sb.WriteString("#!/usr/bin/env sh\nset -eu\n")
+		sb.WriteString("if [ \"$#\" -eq 0 ]; then\n  echo \"usage: " + name + " <command> [args...]\" >&2\n  exit 2\nfi\n")
+		sb.WriteString("_proxy=\"${" + envVar + ":-" + strings.ReplaceAll(fallbackProxy, `"`, `\"`) + "}\"\n")
+		sb.WriteString("export HTTP_PROXY=\"$_proxy\" HTTPS_PROXY=\"$_proxy\" http_proxy=\"$_proxy\" https_proxy=\"$_proxy\" ALL_PROXY=\"$_proxy\" all_proxy=\"$_proxy\" NODE_USE_ENV_PROXY=1\n")
+		if strings.TrimSpace(recordCA) != "" {
+			sb.WriteString("_ca=\"${ARTEX_RECORD_CA:-" + strings.ReplaceAll(recordCA, `"`, `\"`) + "}\"\n")
+			sb.WriteString("if [ -n \"$_ca\" ]; then\n  export SSL_CERT_FILE=\"$_ca\" CURL_CA_BUNDLE=\"$_ca\" REQUESTS_CA_BUNDLE=\"$_ca\" GIT_SSL_CAINFO=\"$_ca\" NODE_EXTRA_CA_CERTS=\"$_ca\"\nfi\n")
+		}
+		sb.WriteString("exec \"$@\"\n")
+		return os.WriteFile(filepath.Join(binDir, name), []byte(sb.String()), 0o755)
 	}
-	sb.WriteString("exec \"$@\"\n")
-	wrapperPath := filepath.Join(binDir, "bterx-capture")
-	if err := os.WriteFile(wrapperPath, []byte(sb.String()), 0o755); err != nil {
+	if err := writeWrapper("bterx-capture", "ARTEX_RECORD_PROXY", recordAddr); err != nil {
 		return ""
+	}
+	if directAddr := directRecordProxyAddr(recordAddr); directAddr != "" {
+		_ = writeWrapper("bterx-capture-direct", "ARTEX_DIRECT_RECORD_PROXY", directAddr)
 	}
 	return binDir
 }
@@ -424,6 +447,9 @@ func workerBashEnv(egressAddr, recordAddr, recordCA, captureBinDir string) []str
 	}
 	if recordAddr != "" {
 		env = append(env, "ARTEX_RECORD_PROXY="+recordAddr)
+		if directAddr := directRecordProxyAddr(recordAddr); directAddr != "" {
+			env = append(env, "ARTEX_DIRECT_RECORD_PROXY="+directAddr)
+		}
 		if recordCA != "" {
 			env = append(env, "ARTEX_RECORD_CA="+recordCA)
 		}
@@ -502,10 +528,11 @@ func workerTrafficBlock(recording bool) string {
 	if forceWorkerMITMProxy() {
 		return "\n\n**全量流量录制与查询工具（默认开启，可在设置切换）**：\n" +
 			"- **默认全量自动录包**：当前任务所有 HTTP/HTTPS 探测请求会自动经录制代理留痕并已配置信任 CA（`curl`/`python3` 无需额外传 `-x/-k`）。\n" +
+			"- **直连但仍留证（禁止 `--noproxy '*'` 漏包）**：若上游出口代理过慢或被目标 WAF 拦截（如 403/EOF）需要直连目标，**切勿用 `--noproxy '*'` 或清空 `proxies={}` 绕开录包**，请改用 `bterx-capture-direct <命令>` 或代理 `$ARTEX_DIRECT_RECORD_PROXY`（直连目标出网、同时完整录包供报告自动绑定证据）。\n" +
 			"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 	}
 	return "\n\n**按需流量留证与查询工具（全量录包已在设置中关闭）**：\n" +
-		"- **默认直连 / 按需留证（`bterx-capture`）**：常规探测直接运行；需要把关键基线/利用请求落盘留证时，在命令前加 `bterx-capture `（如 `bterx-capture curl -i https://...` 或 `bterx-capture python3 poc.py`，也可用 `$ARTEX_RECORD_PROXY` / `$ARTEX_RECORD_CA`）。\n" +
+		"- **默认直连 / 按需留证（`bterx-capture` / `bterx-capture-direct`）**：常规探测直接运行；需要把关键基线/利用请求落盘留证时，在命令前加 `bterx-capture `（走上游出口+录包）或 `bterx-capture-direct `（直连目标+录包，适合上游代理被 WAF 拦截时；也可用 `$ARTEX_RECORD_PROXY` / `$ARTEX_DIRECT_RECORD_PROXY` / `$ARTEX_RECORD_CA`）。\n" +
 		"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 }
 

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -644,6 +645,11 @@ type piBridgeToolSpec struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 
+type piPendingWrite struct {
+	content []byte
+	at      time.Time
+}
+
 type piBridgeServer struct {
 	srv          *http.Server
 	url          string
@@ -660,14 +666,24 @@ type piBridgeServer struct {
 	settleMu     sync.RWMutex
 	settling     bool
 	settleReason string
+	settleCh     chan struct{}
+	settleOnce   sync.Once
+
+	pendingMu     sync.Mutex
+	pendingWrites map[string]piPendingWrite
 }
 
 // Pi Worker settlement & writeback-guard defaults (package vars so unit tests
-// can exercise wall-clock lead, grace, and zero-writeback follow-up cleanly).
+// can exercise wall-clock lead, grace, in-flight drain, and zero-writeback
+// follow-up cleanly).
+// Grace is sized for reasoning models (e.g. glm-5.4 / deepseek-reasoner) whose
+// structured writeback turn can take 45-90s; in-flight non-writeback commands
+// are drained briefly and aborted so they never eat the settlement window.
 var (
-	piSettleGraceDuration   = 90 * time.Second
-	piSettleLeadDuration    = 60 * time.Second
-	piSettleLeadMinBudget   = 180 * time.Second
+	piSettleGraceDuration   = 180 * time.Second
+	piSettleLeadDuration    = 120 * time.Second
+	piSettleLeadMinBudget   = 240 * time.Second
+	piSettleInFlightDrain   = 15 * time.Second
 	piZeroWritebackMinTools = 3
 )
 
@@ -702,7 +718,120 @@ func (b *piBridgeServer) SetSettling(reason string) {
 	if strings.TrimSpace(reason) != "" {
 		b.settleReason = strings.TrimSpace(reason)
 	}
+	ch := b.settleCh
 	b.settleMu.Unlock()
+	if ch != nil {
+		b.settleOnce.Do(func() { close(ch) })
+	}
+}
+
+const piPendingWriteTTL = 2 * time.Minute
+
+func (b *piBridgeServer) recordPendingWrite(path string, content []byte) {
+	if b == nil || strings.TrimSpace(path) == "" || len(content) > (1<<20) {
+		return
+	}
+	clean := filepath.Clean(path)
+	cp := make([]byte, len(content))
+	copy(cp, content)
+	now := time.Now()
+	b.pendingMu.Lock()
+	if b.pendingWrites == nil {
+		b.pendingWrites = make(map[string]piPendingWrite)
+	}
+	for k, v := range b.pendingWrites {
+		if now.Sub(v.at) > piPendingWriteTTL {
+			delete(b.pendingWrites, k)
+		}
+	}
+	if len(b.pendingWrites) >= 32 {
+		// Evict oldest entry so memory stays strictly bounded.
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range b.pendingWrites {
+			if oldestKey == "" || v.at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.at
+			}
+		}
+		if oldestKey != "" {
+			delete(b.pendingWrites, oldestKey)
+		}
+	}
+	b.pendingWrites[clean] = piPendingWrite{content: cp, at: now}
+	b.pendingMu.Unlock()
+}
+
+func (b *piBridgeServer) deletePendingWrite(path string) {
+	if b == nil || strings.TrimSpace(path) == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	b.pendingMu.Lock()
+	delete(b.pendingWrites, clean)
+	b.pendingMu.Unlock()
+}
+
+func (b *piBridgeServer) clearPendingWrites() {
+	if b == nil {
+		return
+	}
+	b.pendingMu.Lock()
+	clear(b.pendingWrites)
+	b.pendingMu.Unlock()
+}
+
+func (b *piBridgeServer) pendingWritesSnapshot() map[string][]byte {
+	if b == nil {
+		return nil
+	}
+	now := time.Now()
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	if len(b.pendingWrites) == 0 {
+		return nil
+	}
+	out := make(map[string][]byte, len(b.pendingWrites))
+	for k, v := range b.pendingWrites {
+		if now.Sub(v.at) > piPendingWriteTTL {
+			delete(b.pendingWrites, k)
+			continue
+		}
+		out[k] = v.content
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractPiWritePayload(toolName string, input json.RawMessage, workDir string) (path string, content []byte, hasContent bool, ok bool) {
+	if !strings.EqualFold(canonicalPiHookToolName(toolName), "write") || len(input) == 0 {
+		return "", nil, false, false
+	}
+	var p struct {
+		Path     string  `json:"path"`
+		FilePath string  `json:"file_path"`
+		Content  *string `json:"content"`
+	}
+	if json.Unmarshal(input, &p) != nil {
+		return "", nil, false, false
+	}
+	target := strings.TrimSpace(p.Path)
+	if target == "" {
+		target = strings.TrimSpace(p.FilePath)
+	}
+	if target == "" {
+		return "", nil, false, false
+	}
+	if !filepath.IsAbs(target) && strings.TrimSpace(workDir) != "" {
+		target = filepath.Join(workDir, target)
+	}
+	target = filepath.Clean(target)
+	if p.Content != nil {
+		return target, []byte(*p.Content), true, true
+	}
+	return target, nil, false, true
 }
 
 func (b *piBridgeServer) isSettling() (bool, string) {
@@ -819,15 +948,17 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 	}
 
 	b := &piBridgeServer{
-		socketPath:   strings.TrimSpace(socketPath),
-		pathMap:      pathMap,
-		token:        token,
-		tools:        toolMap,
-		specs:        specs,
-		toolCtx:      &actool.ToolContext{WorkingDir: runDir},
-		checkpointFn: checkpointFn,
-		hooks:        hooks,
-		llmProxy:     llmProxy,
+		socketPath:    strings.TrimSpace(socketPath),
+		pathMap:       pathMap,
+		token:         token,
+		tools:         toolMap,
+		specs:         specs,
+		toolCtx:       &actool.ToolContext{WorkingDir: runDir},
+		checkpointFn:  checkpointFn,
+		hooks:         hooks,
+		llmProxy:      llmProxy,
+		settleCh:      make(chan struct{}),
+		pendingWrites: make(map[string]piPendingWrite),
 	}
 
 	mux := http.NewServeMux()
@@ -857,25 +988,52 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			}
 			return
 		}
+		hostInput := inputBytes
+		if b.pathMap != nil {
+			hostInput = b.pathMap.RewriteToolInputToHost(inputBytes)
+		}
 		if b.hooks == nil {
+			if p, c, hasContent, ok := extractPiWritePayload(req.ToolName, hostInput, b.toolCtx.WorkingDir); ok && hasContent {
+				b.recordPendingWrite(p, c)
+			}
 			if err := json.NewEncoder(w).Encode(map[string]any{"block": false}); err != nil {
 				log.Printf("[pi-bridge] encode pre-tool allow: %v", err)
 			}
 			return
 		}
-		if b.pathMap != nil {
-			inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
-		}
 		callCtx, cancel := context.WithCancel(runCtx)
 		defer cancel()
+		if pending := b.pendingWritesSnapshot(); len(pending) > 0 {
+			callCtx = intercept.WithPendingScripts(callCtx, pending)
+		}
+		var settleCh <-chan struct{}
+		if !isSettlementAllowedTool(req.ToolName, inputBytes) {
+			settleCh = b.settleCh
+		}
 		go func() {
 			select {
 			case <-r.Context().Done():
 				cancel()
+			case <-settleCh:
+				cancel()
 			case <-callCtx.Done():
 			}
 		}()
-		blocked, reason, modified := b.hooks.PreToolUse(callCtx, canonicalPiHookToolName(req.ToolName), inputBytes)
+		blocked, reason, modified := b.hooks.PreToolUse(callCtx, canonicalPiHookToolName(req.ToolName), hostInput)
+		if settleBlocked, settleReason := b.settlementBlockReason(req.ToolName, inputBytes); settleBlocked {
+			blocked = true
+			reason = settleReason
+			modified = nil
+		}
+		if !blocked {
+			effectiveHost := hostInput
+			if len(modified) > 0 && json.Valid(modified) {
+				effectiveHost = modified
+			}
+			if p, c, hasContent, ok := extractPiWritePayload(req.ToolName, effectiveHost, b.toolCtx.WorkingDir); ok && hasContent {
+				b.recordPendingWrite(p, c)
+			}
+		}
 		resp := map[string]any{"block": blocked}
 		if strings.TrimSpace(reason) != "" {
 			resp["reason"] = reason
@@ -903,14 +1061,17 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		inputBytes := req.Input
+		if len(inputBytes) == 0 || string(inputBytes) == "null" {
+			inputBytes = json.RawMessage(`{}`)
+		}
+		if b.pathMap != nil {
+			inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
+		}
+		if p, _, _, ok := extractPiWritePayload(req.ToolName, inputBytes, b.toolCtx.WorkingDir); ok {
+			b.deletePendingWrite(p)
+		}
 		if b.hooks != nil {
-			inputBytes := req.Input
-			if len(inputBytes) == 0 || string(inputBytes) == "null" {
-				inputBytes = json.RawMessage(`{}`)
-			}
-			if b.pathMap != nil {
-				inputBytes = b.pathMap.RewriteToolInputToHost(inputBytes)
-			}
 			b.hooks.PostToolUse(runCtx, canonicalPiHookToolName(req.ToolName), inputBytes, []byte(req.Result), req.IsError)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1443,7 +1604,7 @@ func buildPiEnv(baseEnv []string, egressAddr, recordAddr, recordCA, captureBinDi
 		"http_proxy": true, "https_proxy": true, "all_proxy": true,
 		"NO_PROXY": true, "no_proxy": true,
 		"NODE_USE_ENV_PROXY": true,
-		"SSL_CERT_FILE": true, "CURL_CA_BUNDLE": true, "REQUESTS_CA_BUNDLE": true,
+		"SSL_CERT_FILE":      true, "CURL_CA_BUNDLE": true, "REQUESTS_CA_BUNDLE": true,
 		"GIT_SSL_CAINFO": true, "NODE_EXTRA_CA_CERTS": true,
 		"ARTEX_RECORD_PROXY": true, "ARTEX_RECORD_CA": true,
 		"PI_CODING_AGENT_DIR": true, "PI_OFFLINE": true, "PI_TELEMETRY": true,
@@ -1478,6 +1639,9 @@ func buildPiEnv(baseEnv []string, egressAddr, recordAddr, recordCA, captureBinDi
 	}
 	if recordAddr != "" {
 		env = append(env, "ARTEX_RECORD_PROXY="+recordAddr)
+		if directAddr := directRecordProxyAddr(recordAddr); directAddr != "" {
+			env = append(env, "ARTEX_DIRECT_RECORD_PROXY="+directAddr)
+		}
 		if recordCA != "" {
 			env = append(env, "ARTEX_RECORD_CA="+recordCA)
 		}
@@ -1837,16 +2001,30 @@ func (w *Worker) executeWithPiSummary(
 
 	doneCh := make(chan struct{})
 	defer close(doneCh)
-	armHardKillCh := make(chan time.Duration, 1)
+	armHardKillCh := make(chan time.Duration, 4)
+	inFlightClearCh := make(chan struct{}, 1)
+	inFlightBusyCh := make(chan struct{}, 1)
 
 	var (
-		stateMu     sync.Mutex
-		timedOut    bool
-		abortedByCt bool
+		stateMu                  sync.Mutex
+		timedOut                 bool
+		abortedByCt              bool
+		activeNonWritebackTools  int
+		abortedInFlightForSettle bool
+		settleFollowUpSent       bool
 	)
 
-	// Watcher: context cancellation, wall-clock settlement grace (with lead time
-	// before hard deadline and bridge tool-gate enforcement), and live steer_work polling.
+	resolveSettleMsg := func() string {
+		msg := strings.TrimSpace(settlePrompt)
+		if msg == "" {
+			return settleWrapUpPrompt
+		}
+		return msg
+	}
+
+	// Watcher: context cancellation, wall-clock settlement grace (draining or
+	// aborting long in-flight commands so they never consume the writeback
+	// window), and live steer_work polling.
 	softBudget, hardGrace := piWallClockBudgets(maxDur)
 	go func() {
 		var budgetCh <-chan time.Time
@@ -1858,6 +2036,39 @@ func (w *Worker) executeWithPiSummary(
 		}
 		var hardKillCh <-chan time.Time
 		var hardKillTimer *time.Timer
+		var drainCh <-chan time.Time
+		var drainTimer *time.Timer
+		resetHardKill := func(d time.Duration) {
+			if d <= 0 {
+				return
+			}
+			if hardKillTimer != nil {
+				hardKillTimer.Stop()
+			}
+			hardKillTimer = time.NewTimer(d)
+			hardKillCh = hardKillTimer.C
+		}
+		stopTimers := func() {
+			if hardKillTimer != nil {
+				hardKillTimer.Stop()
+				hardKillTimer = nil
+				hardKillCh = nil
+			}
+			if drainTimer != nil {
+				drainTimer.Stop()
+				drainTimer = nil
+				drainCh = nil
+			}
+		}
+		defer stopTimers()
+
+		effectiveGrace := func() time.Duration {
+			if hardGrace > 0 {
+				return hardGrace
+			}
+			return piSettleGraceDuration
+		}
+
 		steerTick := time.NewTicker(1500 * time.Millisecond)
 		defer steerTick.Stop()
 
@@ -1865,9 +2076,6 @@ func (w *Worker) executeWithPiSummary(
 		for {
 			select {
 			case <-doneCh:
-				if hardKillTimer != nil {
-					hardKillTimer.Stop()
-				}
 				return
 			case <-ctx.Done():
 				stateMu.Lock()
@@ -1885,28 +2093,60 @@ func (w *Worker) executeWithPiSummary(
 			case <-budgetCh:
 				stateMu.Lock()
 				timedOut = true
+				inFlight := activeNonWritebackTools
 				stateMu.Unlock()
 				bridge.SetSettling("墙钟预算即将用尽")
-				msg := strings.TrimSpace(settlePrompt)
-				if msg == "" {
-					msg = settleWrapUpPrompt
-				}
-				if err := rpc.Send(map[string]any{"id": "settle-steer", "type": "steer", "message": msg}); err != nil {
+				if err := rpc.Send(map[string]any{"id": "settle-steer", "type": "steer", "message": resolveSettleMsg()}); err != nil {
 					log.Printf("[pi-worker %s] send settle-steer: %v", name, err)
 				}
-				if hardKillTimer == nil {
-					grace := hardGrace
-					if grace <= 0 {
-						grace = piSettleGraceDuration
-					}
-					hardKillTimer = time.NewTimer(grace)
-					hardKillCh = hardKillTimer.C
+				grace := effectiveGrace()
+				if inFlight > 0 && piSettleInFlightDrain > 0 {
+					drainTimer = time.NewTimer(piSettleInFlightDrain)
+					drainCh = drainTimer.C
+					// Outer safety cap while waiting for in-flight command drain/abort.
+					resetHardKill(piSettleInFlightDrain + grace)
+				} else {
+					resetHardKill(grace)
 				}
 				budgetCh = nil
+			case <-inFlightBusyCh:
+				if drainTimer == nil && piSettleInFlightDrain > 0 {
+					stateMu.Lock()
+					busy := timedOut && activeNonWritebackTools > 0 && !abortedInFlightForSettle && !abortedByCt
+					stateMu.Unlock()
+					if busy {
+						drainTimer = time.NewTimer(piSettleInFlightDrain)
+						drainCh = drainTimer.C
+					}
+				}
+			case <-inFlightClearCh:
+				if drainTimer != nil {
+					drainTimer.Stop()
+					drainTimer = nil
+					drainCh = nil
+					// In-flight command finished on its own; grant a full fresh
+					// settlement grace window starting now.
+					resetHardKill(effectiveGrace())
+				}
+			case <-drainCh:
+				drainTimer = nil
+				drainCh = nil
+				stateMu.Lock()
+				stillBusy := activeNonWritebackTools > 0 && !abortedByCt
+				if stillBusy {
+					abortedInFlightForSettle = true
+				}
+				stateMu.Unlock()
+				if stillBusy {
+					log.Printf("[pi-worker %s] 墙钟收尾等待 %v 仍有在途探测命令，主动中止以腾出落库回合", name, piSettleInFlightDrain)
+					if err := rpc.Send(map[string]any{"id": "abort-inflight-for-settle", "type": "abort"}); err != nil {
+						log.Printf("[pi-worker %s] send abort-inflight-for-settle: %v", name, err)
+					}
+					resetHardKill(effectiveGrace())
+				}
 			case grace := <-armHardKillCh:
-				if hardKillTimer == nil && grace > 0 {
-					hardKillTimer = time.NewTimer(grace)
-					hardKillCh = hardKillTimer.C
+				if grace > 0 {
+					resetHardKill(grace)
 				}
 			case <-hardKillCh:
 				if err := rpc.Send(map[string]any{"id": "abort-timeout", "type": "abort"}); err != nil {
@@ -1987,8 +2227,21 @@ func (w *Worker) executeWithPiSummary(
 					}
 				case "turn_start":
 					turnStartAt = time.Now()
+					bridge.clearPendingWrites()
 				case "tool_execution_start":
 					piToolCalls++
+					if !isSettlementAllowedTool(ev.ToolName, ev.Args) {
+						stateMu.Lock()
+						activeNonWritebackTools++
+						needDrain := timedOut && !abortedInFlightForSettle
+						stateMu.Unlock()
+						if needDrain {
+							select {
+							case inFlightBusyCh <- struct{}{}:
+							default:
+							}
+						}
+					}
 					argStr := string(ev.Args)
 					emitWrap(db.Activity{
 						Kind:      "tool_use",
@@ -2023,6 +2276,20 @@ func (w *Worker) executeWithPiSummary(
 						}
 					}
 				case "tool_execution_end":
+					if !isSettlementAllowedTool(ev.ToolName, ev.Args) {
+						stateMu.Lock()
+						if activeNonWritebackTools > 0 {
+							activeNonWritebackTools--
+						}
+						cleared := activeNonWritebackTools == 0
+						stateMu.Unlock()
+						if cleared {
+							select {
+							case inFlightClearCh <- struct{}{}:
+							default:
+							}
+						}
+					}
 					var resWrap struct {
 						Content json.RawMessage `json:"content"`
 					}
@@ -2055,12 +2322,15 @@ func (w *Worker) executeWithPiSummary(
 							latMs = 0
 						}
 						status := "ok"
-						if ev.Message.StopReason == "error" || ev.Message.ErrorMessage != "" {
+						stateMu.Lock()
+						suppressSettleAbortErr := abortedInFlightForSettle && ev.Message.StopReason == "aborted"
+						stateMu.Unlock()
+						if !suppressSettleAbortErr && (ev.Message.StopReason == "error" || ev.Message.ErrorMessage != "") {
 							status = "error"
 							if ev.Message.ErrorMessage != "" {
 								lastErrMsg = ev.Message.ErrorMessage
 							}
-						} else {
+						} else if !suppressSettleAbortErr {
 							// A subsequent successful assistant turn (e.g. after pi's
 							// set_auto_retry recovers from a transient 429/4055 rate
 							// limit) clears any earlier error so the run completes cleanly.
@@ -2094,8 +2364,40 @@ func (w *Worker) executeWithPiSummary(
 					stateMu.Lock()
 					curTimedOut := timedOut
 					curAborted := abortedByCt
+					curAbortedInFlight := abortedInFlightForSettle
+					curSettleFollowUpSent := settleFollowUpSent
 					stateMu.Unlock()
-					if !curTimedOut && !curAborted && !toolBudgetHit && lastErrMsg == "" && ctx.Err() == nil &&
+					if curTimedOut && curAbortedInFlight && !curSettleFollowUpSent && !curAborted && ctx.Err() == nil && bridge.hasWritebackTool() {
+						stateMu.Lock()
+						abortedInFlightForSettle = false
+						settleFollowUpSent = true
+						activeNonWritebackTools = 0
+						stateMu.Unlock()
+						lastErrMsg = ""
+						grace := hardGrace
+						if grace <= 0 {
+							grace = piSettleGraceDuration
+						}
+						select {
+						case armHardKillCh <- grace:
+						default:
+						}
+						settleMsg := resolveSettleMsg()
+						if sendErr := rpc.Send(map[string]any{
+							"id":      "settle-followup",
+							"type":    "prompt",
+							"message": settleMsg,
+						}); sendErr != nil {
+							log.Printf("[pi-worker %s] send settle-followup: %v", name, sendErr)
+							sawAgentEnd = true
+						} else {
+							emitWrap(db.Activity{
+								Kind:    "text",
+								Summary: "[Settlement] 已中止超时在途命令，进入完整收尾落库回合",
+								Detail:  settleMsg,
+							})
+						}
+					} else if !curTimedOut && !curAborted && !toolBudgetHit && lastErrMsg == "" && ctx.Err() == nil &&
 						!zeroWritebackPrompted && piToolCalls >= piZeroWritebackMinTools &&
 						tsx.Writes().Total() == 0 && bridge.hasWritebackTool() {
 						zeroWritebackPrompted = true
