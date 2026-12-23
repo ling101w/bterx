@@ -117,7 +117,7 @@ func (s *Server) recoverMissingFindingReports() int {
 	if s.resolveChatAgent(&db.Conversation{AgentKey: reporter.Key}) == nil {
 		return 0
 	}
-	missing, err := s.m.pg.ListFindingsMissingReport(20)
+	missing, err := s.m.pg.ListFindingsMissingReport(10)
 	if err != nil {
 		log.Printf("[reporter] 启动扫描空报告漏洞失败: %v", err)
 		return 0

@@ -703,13 +703,14 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	return st, nil
 }
 
-// ListFindingsMissingReport returns recent or active-task findings whose
-// Markdown report is still empty (e.g. because Reporter was interrupted mid-run
-// by a process restart). Excludes false_positive/duplicate rows and findings
-// without a backing exploration node.
+// ListFindingsMissingReport returns recent (<24h), non-paused-task findings
+// whose Markdown report is still empty (e.g. because Reporter was interrupted
+// mid-run by a process restart). Excludes false_positive/duplicate rows,
+// paused tasks, historical findings older than 24 hours, and rows without a
+// backing exploration node.
 func (d *DB) ListFindingsMissingReport(limit int) ([]*DBFinding, error) {
 	if limit <= 0 {
-		limit = 20
+		limit = 10
 	}
 	rows, err := d.Query(`SELECT `+findingSelectCols+`
 		FROM findings f
@@ -717,7 +718,8 @@ func (d *DB) ListFindingsMissingReport(limit int) ([]*DBFinding, error) {
 		WHERE COALESCE(BTRIM(f.report), '') = ''
 		  AND f.node_id IS NOT NULL AND f.node_id > 0
 		  AND f.status IN ($1, $2)
-		  AND (t.status IS NULL OR t.status NOT IN ('done', 'failed', 'timeout') OR f.created_at >= NOW() - INTERVAL '24 hours')
+		  AND f.created_at >= NOW() - INTERVAL '24 hours'
+		  AND (t.id IS NULL OR NOT COALESCE(t.paused, false))
 		ORDER BY f.created_at DESC, f.id DESC
 		LIMIT $3`, FindingPending, FindingConfirmed, limit)
 	if err != nil {

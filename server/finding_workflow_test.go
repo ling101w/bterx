@@ -367,6 +367,40 @@ func TestListFindingsMissingReportFiltersEmptyPendingConfirmed(t *testing.T) {
 		t.Fatalf("expected empty-report finding#%d to be returned by ListFindingsMissingReport", f.FindingID)
 	}
 
+	// Findings older than 24 hours must NOT be resurrected on startup.
+	if _, err := pg.Exec(`UPDATE findings SET created_at = NOW() - INTERVAL '48 hours' WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatalf("backdate finding: %v", err)
+	}
+	rowsOld, err := pg.ListFindingsMissingReport(20)
+	if err != nil {
+		t.Fatalf("ListFindingsMissingReport old: %v", err)
+	}
+	for _, r := range rowsOld {
+		if r.ID == f.FindingID {
+			t.Fatalf("historical finding#%d (>24h) must not be returned", f.FindingID)
+		}
+	}
+
+	// Restore recent timestamp and verify paused tasks are excluded.
+	if _, err := pg.Exec(`UPDATE findings SET created_at = NOW() WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatalf("restore finding ts: %v", err)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET paused = TRUE WHERE id=(SELECT task_id FROM findings WHERE id=$1)`, f.FindingID); err != nil {
+		t.Fatalf("pause task: %v", err)
+	}
+	rowsPaused, err := pg.ListFindingsMissingReport(20)
+	if err != nil {
+		t.Fatalf("ListFindingsMissingReport paused: %v", err)
+	}
+	for _, r := range rowsPaused {
+		if r.ID == f.FindingID {
+			t.Fatalf("finding#%d on paused task must not be returned", f.FindingID)
+		}
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET paused = FALSE WHERE id=(SELECT task_id FROM findings WHERE id=$1)`, f.FindingID); err != nil {
+		t.Fatalf("unpause task: %v", err)
+	}
+
 	// Once a report is written, it must no longer appear.
 	if _, err := pg.SetFindingReportByNodeID(f.NodeID, "## Complete Report"); err != nil {
 		t.Fatalf("SetFindingReportByNodeID: %v", err)
