@@ -188,7 +188,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg), piLLMGate: newLLMConcurrencyGate(0),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1),
-		workerContainers: agent.NewTaskContainerManager(agent.WorkerContainerConfigFromEnv(m.dir)),
+		workerContainers: agent.NewTaskContainerManager(m.LoadEffectiveWorkerContainerConfig()),
 		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency)}
 	m.SetTaskControlMutex(&s.concMu)
 	s.initSideQuestions()
@@ -281,6 +281,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		agent.WorkerFullMITMCaptureEnabled = m.WorkerFullMITMCaptureEnabled
+		agent.WorkerRuntimeOverride = m.WorkerRuntimeSetting
+		agent.AdvisoryDBPathOverride = m.CVEDBPathSetting
 		domainReg := buildDomainReg(m.Assets(), m.Traffic())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
@@ -3808,7 +3810,10 @@ func (s *Server) settingsPayload() map[string]any {
 		// 全量 MITM 录包开关（默认开启 true）：开启后所有 Worker HTTP 请求默认走录制代理自动留证；
 		// 关闭则切回按需 bterx-capture 模式，即时对后续启动的 Worker 生效。
 		"worker_full_mitm_capture": s.m.WorkerFullMITMCaptureEnabled(),
-		// 只读运行态摘要：供系统设置页直接展示 Worker 执行模式、容器隔离与离线 CVE 索引状态。
+		// 运行环境与隔离配置（支持设置页热修改，对后续新建 Worker/任务生效）。
+		"worker_runtime": s.m.WorkerRuntimeSetting(),
+		"cve_db_path":    s.m.CVEDBPathSetting(),
+		// 运行态摘要：供系统设置页展示生效中的 Worker 执行模式、容器隔离与离线 CVE 索引状态。
 		"runtime_info": s.runtimeInfoPayload(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
@@ -3825,12 +3830,16 @@ func (s *Server) runtimeInfoPayload() map[string]any {
 	}
 	return map[string]any{
 		"worker_runtime":           agent.WorkerRuntimeMode(),
+		"worker_runtime_setting":   s.m.WorkerRuntimeSetting(),
 		"worker_container_enabled": containerCfg.Enabled,
 		"worker_container_image":   containerCfg.Image,
 		"worker_container_memory":  containerCfg.Memory,
 		"worker_container_cpus":    containerCfg.CPUs,
+		"worker_container_pids":    containerCfg.PidsLimit,
 		"worker_container_network": containerCfg.Network,
+		"docker_available":         agent.DockerBinaryAvailable(containerCfg.DockerBin),
 		"cve_index":                agent.ResolveAdvisoryIndexInfo(s.m.dir),
+		"cve_db_path_setting":      s.m.CVEDBPathSetting(),
 		"auto_verify_env_override": strings.TrimSpace(os.Getenv("ARTEX_AUTO_VERIFY_FINDINGS")) != "",
 	}
 }
@@ -3922,6 +3931,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 全量 MITM 录包开关(默认开 true);关闭切回按需 bterx-capture 模式,每 run 读即时生效。
 		WorkerFullMITMCapture *bool `json:"worker_full_mitm_capture"`
+		// 运行环境与隔离热配置（空串=跟随环境变量默认）
+		WorkerRuntime          *string `json:"worker_runtime"`
+		WorkerContainerEnabled *bool   `json:"worker_container_enabled"`
+		WorkerContainerImage   *string `json:"worker_container_image"`
+		WorkerContainerMemory  *string `json:"worker_container_memory"`
+		WorkerContainerCPUs    *string `json:"worker_container_cpus"`
+		WorkerContainerPids    *int    `json:"worker_container_pids"`
+		WorkerContainerNetwork *string `json:"worker_container_network"`
+		CVEDBPath              *string `json:"cve_db_path"`
 		// 异步 Finding Verifier 开关(默认关 false);开启后 report_finding 先进两段式筛查,仅 confirmed 触发 Reporter。
 		AutoVerifyFindings *bool `json:"auto_verify_findings"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
@@ -3969,6 +3987,65 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := s.m.SetWorkerFullMITMCapture(*req.WorkerFullMITMCapture); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+	}
+	if req.WorkerRuntime != nil {
+		if err := s.m.SetWorkerRuntimeSetting(*req.WorkerRuntime); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.CVEDBPath != nil {
+		p := strings.TrimSpace(*req.CVEDBPath)
+		if p != "" {
+			st, statErr := os.Stat(p)
+			if statErr != nil || st.IsDir() {
+				writeErr(w, 400, fmt.Sprintf("指定的离线 CVE 索引文件不存在或不是文件：%s", p))
+				return
+			}
+		}
+		if err := s.m.SetCVEDBPathSetting(p); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.WorkerContainerEnabled != nil || req.WorkerContainerImage != nil || req.WorkerContainerMemory != nil ||
+		req.WorkerContainerCPUs != nil || req.WorkerContainerPids != nil || req.WorkerContainerNetwork != nil {
+		curCfg := s.m.LoadEffectiveWorkerContainerConfig()
+		if s.workerContainers != nil {
+			curCfg = s.workerContainers.Config()
+		}
+		if req.WorkerContainerEnabled != nil {
+			curCfg.Enabled = *req.WorkerContainerEnabled
+		}
+		if req.WorkerContainerImage != nil {
+			curCfg.Image = strings.TrimSpace(*req.WorkerContainerImage)
+		}
+		if req.WorkerContainerMemory != nil {
+			curCfg.Memory = strings.TrimSpace(*req.WorkerContainerMemory)
+		}
+		if req.WorkerContainerCPUs != nil {
+			curCfg.CPUs = strings.TrimSpace(*req.WorkerContainerCPUs)
+		}
+		if req.WorkerContainerPids != nil && *req.WorkerContainerPids > 0 {
+			curCfg.PidsLimit = *req.WorkerContainerPids
+		}
+		if req.WorkerContainerNetwork != nil {
+			curCfg.Network = strings.TrimSpace(*req.WorkerContainerNetwork)
+		}
+		if err := curCfg.Validate(); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.m.SaveWorkerContainerConfig(curCfg); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if s.workerContainers != nil {
+			if err := s.workerContainers.UpdateConfig(curCfg); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
 		}
 	}
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。

@@ -14,17 +14,17 @@ func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func TestFetchLatestUsesForkRelease(t *testing.T) {
 	client := &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
-		if got := r.URL.String(); got != "https://api.github.com/repos/RuoJi6/ARTEX/releases/latest" {
+		if got := r.URL.String(); got != "https://api.github.com/repos/ling101w/bterx/releases/latest" {
 			t.Fatalf("unexpected update source: %s", got)
 		}
 		if r.Method != http.MethodGet || r.Header.Get("Accept") != "application/vnd.github+json" {
 			t.Fatalf("invalid GitHub request: %s %v", r.Method, r.Header)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{
-			"tag_name":"v0.3.16",
+			"tag_name":"v2.7.2",
 			"assets":[
-				{"name":"artex-0.3.16-linux-arm64.zip","browser_download_url":"https://github.com/RuoJi6/ARTEX/releases/download/v0.3.16/artex-0.3.16-linux-arm64.zip"},
-				{"name":"SHA256SUMS","browser_download_url":"https://github.com/RuoJi6/ARTEX/releases/download/v0.3.16/SHA256SUMS"}
+				{"name":"artex-2.7.2-linux-arm64.zip","browser_download_url":"https://github.com/ling101w/bterx/releases/download/v2.7.2/artex-2.7.2-linux-arm64.zip","url":"https://api.github.com/repos/ling101w/bterx/releases/assets/1"},
+				{"name":"SHA256SUMS","browser_download_url":"https://github.com/ling101w/bterx/releases/download/v2.7.2/SHA256SUMS","url":"https://api.github.com/repos/ling101w/bterx/releases/assets/2"}
 			]
 		}`))}, nil
 	})}
@@ -52,7 +52,23 @@ func TestFetchLatestMissingRelease(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})}
 	_, err := FetchLatest(context.Background(), client)
-	if err == nil || !strings.Contains(err.Error(), "RuoJi6/ARTEX") || !strings.Contains(err.Error(), "不可访问或尚未发布") {
+	if err == nil || !strings.Contains(err.Error(), "ling101w/bterx") || !strings.Contains(err.Error(), "不可访问或尚未发布") {
 		t.Fatalf("unexpected missing-release error: %v", err)
+	}
+}
+
+func TestFetchLatestWithGitHubTokenHeader(t *testing.T) {
+	var gotAuth string
+	client := &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v2.7.3","assets":[]}`))}, nil
+	})}
+	ctx := WithGitHubToken(context.Background(), "ghp_test_token_123")
+	rel, err := FetchLatest(ctx, client)
+	if err != nil || rel.TagName != "v2.7.3" {
+		t.Fatalf("FetchLatest with token failed: rel=%+v err=%v", rel, err)
+	}
+	if gotAuth != "Bearer ghp_test_token_123" {
+		t.Fatalf("expected Bearer auth header, got %q", gotAuth)
 	}
 }

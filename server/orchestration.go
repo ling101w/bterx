@@ -568,6 +568,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.migrateReporterWorkflow()       // 修复旧库残留的 reproduction 工具/提示词绑定
+	s.reseedReporterPrompt()          // reporter 提示词:新增精确绑定编号规范与 Python 复现 PoC 章节(一次性)
 	if s.m.pg.GetBool(settingBrowserScreenshot, false) {
 		// Re-apply the opt-in after startup seeding so an existing database gets
 		// both reporter visibility and the repaired Playwright launch arguments.
@@ -1089,6 +1090,35 @@ func (s *Server) reseedPlannerPrompt() {
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
 	s.reseedBuiltinPrompt("worker_prompt_compact_v8", "worker", "查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性")
+}
+
+// reseedReporterPrompt upgrades existing databases' reporter agent prompt once
+// to include explicit step binding ID references and the runnable Python PoC section.
+// Previous versions remain in prompt history for rollback.
+func (s *Server) reseedReporterPrompt() {
+	const flag = "reporter_prompt_inline_poc_v3"
+	var updated bool
+	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
+		a, err := tx.GetAgentByKey("reporter")
+		if err != nil || a == nil {
+			return err
+		}
+		cur, err := tx.CurrentPrompt(a.ID)
+		if err != nil {
+			return err
+		}
+		if cur == agent.ReporterDefaultPrompt {
+			return nil
+		}
+		if _, err := tx.ResetPromptToDefault(a.ID, agent.ReporterDefaultPrompt); err != nil {
+			return fmt.Errorf("reset reporter prompt: %w", err)
+		}
+		updated = true
+		return nil
+	})
+	if ran && updated {
+		log.Printf("[prompts] reporter 提示词已追加新默认版本(精确流量编号引用+Python复现PoC,一次性)")
+	}
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。

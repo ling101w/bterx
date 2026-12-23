@@ -7,9 +7,8 @@ import { useRouter } from "next/navigation";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { headersFromReqHead, requestFromEvidence } from "@/components/repeater/repeater-http";
+import { InlinePacketCard } from "@/components/inline-packet-editor";
 import { seedFromEvidence } from "@/components/repeater/repeater-store";
-import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -29,7 +28,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
+import type { FindingTraffic, FindingTrafficBinding, FindingTrafficDetail, TrafficEvidenceRole } from "@/lib/types";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: "正常对照",
@@ -43,27 +42,30 @@ export function FindingTrafficPanel({
   contextTask,
   readOnly,
   onChanged,
+  onDetailsChange,
 }: {
   findingId: string;
   contextTask?: string;
   readOnly?: boolean;
   onChanged: () => void;
+  onDetailsChange?: (details: FindingTrafficDetail[]) => void;
 }) {
   const [data, setData] = React.useState<FindingTraffic | null>(null);
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
-  const [preview, setPreview] = React.useState<string | null>(null);
   const router = useRouter();
-  const [repeaterBusy, setRepeaterBusy] = React.useState(false);
   const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [reload, setReload] = React.useState(0);
+  const [detailsMap, setDetailsMap] = React.useState<Record<string, FindingTrafficDetail>>({});
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
   React.useEffect(() => {
     let active = true;
     setData(null);
+    setDetailsMap({});
     setError("");
     api
       .findingTraffic(findingId, contextTask)
@@ -77,6 +79,21 @@ export function FindingTrafficPanel({
       active = false;
     };
   }, [findingId, contextTask, reload]);
+
+  const handleDetailLoaded = React.useCallback((bindingId: string, detail: FindingTrafficDetail) => {
+    setDetailsMap((prev) => {
+      if (prev[bindingId] === detail) return prev;
+      return { ...prev, [bindingId]: detail };
+    });
+  }, []);
+
+  React.useEffect(() => {
+    if (!onDetailsChange || !data) return;
+    const ordered = data.bindings
+      .map((b) => detailsMap[b.id])
+      .filter((d): d is FindingTrafficDetail => Boolean(d));
+    onDetailsChange(ordered);
+  }, [data, detailsMap, onDetailsChange]);
 
   async function mutate(action: () => Promise<FindingTraffic>) {
     setBusy(true);
@@ -98,32 +115,6 @@ export function FindingTrafficPanel({
     const ids = data.bindings.map((b) => b.id);
     [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
     void mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
-  }
-
-  async function seedRepeater(bindingId: string) {
-    setRepeaterBusy(true);
-    try {
-      const detail = await api.findingTrafficDetail(findingId, bindingId, contextTask);
-      if (detail.request.binary) toast.info("请求体为二进制，已留空；完整正文请先下载");
-      else if (detail.request.truncated) toast.info("请求体为预览片段，完整正文请先下载");
-      seedFromEvidence(
-        requestFromEvidence(
-          {
-            method: detail.binding.snapshot.method || "GET",
-            url: detail.binding.snapshot.url || "",
-            headersText: headersFromReqHead(detail.binding.snapshot.req_head),
-            body: detail.request.binary ? "" : detail.request.content || "",
-          },
-          detail.binding.snapshot.req_head,
-        ),
-        { findingId, bindingId },
-      );
-      router.push("/function/repeater");
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setRepeaterBusy(false);
-    }
   }
 
   return (
@@ -153,7 +144,9 @@ export function FindingTrafficPanel({
               )}
             </div>
           </div>
-          <CardDescription>按复现顺序组织请求与响应。清理原始流量后，已绑定证据仍然保留。</CardDescription>
+          <CardDescription>
+            按复现顺序直接内联展示完整请求与响应报文（支持编辑/复制/粘贴/重发）。清理原始流量后，已绑定证据仍然保留。
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {error ? (
@@ -177,82 +170,62 @@ export function FindingTrafficPanel({
             </Empty>
           ) : (
             data.bindings.map((b, index) => (
-              <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline">
-                    {index + 1}. {ROLES[b.role]}
-                  </Badge>
-                  <Badge variant="secondary">
-                    {b.snapshot.method} · {b.snapshot.status}
-                  </Badge>
-                  <span className="text-muted-foreground text-xs">证据 #{b.id}</span>
-                </div>
-                <Button
-                  variant="link"
-                  className="h-auto justify-start whitespace-normal p-0 text-left"
-                  onClick={() => setPreview(b.id)}
-                >
-                  <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
-                </Button>
-                {b.note ? <p className="whitespace-pre-wrap text-sm">{b.note}</p> : null}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground text-xs">
-                    {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
-                      查看报文
-                    </Button>
-                    <Button variant="outline" size="sm" disabled={repeaterBusy} onClick={() => void seedRepeater(b.id)}>
-                      送入请求重发
-                    </Button>
-                    {!readOnly ? (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditing(b);
-                            setRole(b.role);
-                            setNote(b.note);
-                          }}
-                        >
-                          编辑说明
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`上移证据 ${b.id}`}
-                          disabled={busy || index === 0}
-                          onClick={() => move(index, -1)}
-                        >
-                          <ArrowUpIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`下移证据 ${b.id}`}
-                          disabled={busy || index === data.bindings.length - 1}
-                          onClick={() => move(index, 1)}
-                        >
-                          <ArrowDownIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
-                          }
-                        >
-                          解除绑定
-                        </Button>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
+              <InlinePacketCard
+                key={b.id}
+                findingId={findingId}
+                binding={b}
+                contextTask={contextTask}
+                defaultExpanded
+                onDetailLoaded={handleDetailLoaded}
+                actionsSlot={
+                  !readOnly ? (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-1.5 text-[11px]"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditing(b);
+                          setRole(b.role);
+                          setNote(b.note);
+                        }}
+                      >
+                        编辑说明
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`上移证据 ${b.id}`}
+                        disabled={busy || index === 0}
+                        onClick={() => move(index, -1)}
+                      >
+                        <ArrowUpIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`下移证据 ${b.id}`}
+                        disabled={busy || index === data.bindings.length - 1}
+                        onClick={() => move(index, 1)}
+                      >
+                        <ArrowDownIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-destructive"
+                        disabled={busy}
+                        onClick={() =>
+                          void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
+                        }
+                      >
+                        解绑
+                      </Button>
+                    </>
+                  ) : null
+                }
+              />
             ))
           )}
         </CardContent>
@@ -269,12 +242,6 @@ export function FindingTrafficPanel({
           }}
         />
       ) : null}
-      <TrafficEvidenceViewer
-        findingId={findingId}
-        bindingId={preview}
-        contextTask={contextTask}
-        onClose={() => setPreview(null)}
-      />
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {

@@ -42,11 +42,22 @@ type steerDrainer interface {
 	DrainSteer() (string, bool)
 }
 
+// WorkerRuntimeOverride optionally supplies a persisted UI runtime override
+// ("pi" or "norma"; empty falls back to ARTEX_WORKER_RUNTIME env / default pi).
+var WorkerRuntimeOverride func() string
+
 // piWorkerEnabled reports whether Workers execute on the native `pi --mode rpc`
 // runtime. Default is true (pi); set ARTEX_WORKER_RUNTIME=norma (or builtin /
-// off / false / 0) to explicitly fall back to the built-in norma session loop.
+// off / false / 0) or configure runtime in Settings to switch to norma.
 func piWorkerEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WORKER_RUNTIME"))) {
+	mode := ""
+	if WorkerRuntimeOverride != nil {
+		mode = strings.ToLower(strings.TrimSpace(WorkerRuntimeOverride()))
+	}
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WORKER_RUNTIME")))
+	}
+	switch mode {
 	case "norma", "builtin", "off", "false", "0":
 		return false
 	default:

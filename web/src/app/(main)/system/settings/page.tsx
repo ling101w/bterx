@@ -45,6 +45,15 @@ export default function SystemSettingsPage() {
   const [workerFullMitmCapture, setWorkerFullMitmCapture] = React.useState(true);
   const [autoVerifyFindings, setAutoVerifyFindings] = React.useState(false);
   const [runtimeInfo, setRuntimeInfo] = React.useState<RuntimeInfo | null>(null);
+  const [workerRuntimeSetting, setWorkerRuntimeSetting] = React.useState("");
+  const [containerEnabled, setContainerEnabled] = React.useState(false);
+  const [containerImage, setContainerImage] = React.useState("bterx-worker:latest");
+  const [containerMemory, setContainerMemory] = React.useState("1g");
+  const [containerCpus, setContainerCpus] = React.useState("1");
+  const [containerPids, setContainerPids] = React.useState("256");
+  const [containerNetwork, setContainerNetwork] = React.useState("bridge");
+  const [cveDbPath, setCveDbPath] = React.useState("");
+  const [savingRuntime, setSavingRuntime] = React.useState(false);
   const [browserScreenshot, setBrowserScreenshot] = React.useState(false);
   const [browserScreenshotTimestamp, setBrowserScreenshotTimestamp] = React.useState(false);
   const [opsecEnabled, setOpsecEnabled] = React.useState(false);
@@ -130,6 +139,14 @@ export default function SystemSettingsPage() {
     setWorkerFullMitmCapture(s.worker_full_mitm_capture !== false);
     setAutoVerifyFindings(!!s.auto_verify_findings);
     setRuntimeInfo(s.runtime_info ?? null);
+    setWorkerRuntimeSetting(s.worker_runtime ?? s.runtime_info?.worker_runtime_setting ?? "");
+    setContainerEnabled(!!s.runtime_info?.worker_container_enabled);
+    setContainerImage(s.runtime_info?.worker_container_image || "bterx-worker:latest");
+    setContainerMemory(s.runtime_info?.worker_container_memory || "1g");
+    setContainerCpus(s.runtime_info?.worker_container_cpus || "1");
+    setContainerPids(String(s.runtime_info?.worker_container_pids ?? 256));
+    setContainerNetwork(s.runtime_info?.worker_container_network || "bridge");
+    setCveDbPath(s.cve_db_path ?? s.runtime_info?.cve_db_path_setting ?? "");
     setBrowserScreenshot(!!s.browser_screenshot_enabled);
     setBrowserScreenshotTimestamp(!!s.browser_screenshot_timestamp_enabled);
     setOpsecEnabled(!!s.opsec_enabled);
@@ -300,6 +317,32 @@ export default function SystemSettingsPage() {
         toast.error(`保存失败：${(e as Error).message}`);
       })
       .finally(() => setSaving(false));
+  };
+
+  const saveRuntimeConfig = () => {
+    const pidsNum = Number(containerPids);
+    if (!Number.isInteger(pidsNum) || pidsNum <= 0) {
+      toast.error("容器 PIDs 上限必须是大于 0 的整数");
+      return;
+    }
+    setSavingRuntime(true);
+    api
+      .setSettings({
+        worker_runtime: workerRuntimeSetting,
+        worker_container_enabled: containerEnabled,
+        worker_container_image: containerImage.trim() || "bterx-worker:latest",
+        worker_container_memory: containerMemory.trim() || "1g",
+        worker_container_cpus: containerCpus.trim() || "1",
+        worker_container_pids: pidsNum,
+        worker_container_network: containerNetwork.trim() || "bridge",
+        cve_db_path: cveDbPath.trim(),
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("运行环境与隔离设置已保存（对后续新启动的 Worker/任务生效）");
+      })
+      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+      .finally(() => setSavingRuntime(false));
   };
 
   const toggleAutoVerifyFindings = (v: boolean) => {
@@ -799,73 +842,202 @@ export default function SystemSettingsPage() {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <ServerIcon className="size-4" />
-                  运行环境与隔离状态
+                  运行环境与隔离配置
                 </CardTitle>
                 <CardDescription>
-                  只读展示当前后端的 Worker 运行时、轻型容器隔离配置与宿主机共享离线 CVE 索引（
-                  <code>cve_lookup</code>）挂载状态。由启动环境变量控制，无需页面修改。
+                  配置 Worker 执行运行时、按任务轻型 Docker 容器隔离参数与宿主机共享离线 CVE 索引（
+                  <code>cve_lookup</code>）路径；保存后对后续新启动的 Worker/任务生效，无需重启。
                 </CardDescription>
               </CardHeader>
-              <CardContent className="divide-y text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
-                  <span className="text-muted-foreground">Worker 执行运行时</span>
-                  <Badge variant="outline">
-                    {runtimeInfo?.worker_runtime === "norma" ? "Norma 内置模式" : "Pi RPC 模式（默认）"}
-                  </Badge>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+              <CardContent className="space-y-4 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <span className="text-muted-foreground">Worker 轻型容器隔离</span>
-                    {runtimeInfo?.worker_container_enabled ? (
-                      <p className="mt-0.5 font-mono text-xs text-muted-foreground">
-                        {runtimeInfo.worker_container_image} · {runtimeInfo.worker_container_memory} /{" "}
-                        {runtimeInfo.worker_container_cpus} CPU · net={runtimeInfo.worker_container_network}
-                      </p>
-                    ) : (
-                      <p className="mt-0.5 text-xs text-muted-foreground">
-                        按任务单容器隔离未开启（设置 <code>ARTEX_WORKER_CONTAINER=1</code> 启用）
-                      </p>
-                    )}
+                    <Label htmlFor="worker-runtime-select" className="text-sm font-medium">
+                      Worker 执行运行时
+                    </Label>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      当前生效：
+                      <span className="font-mono text-foreground">
+                        {runtimeInfo?.worker_runtime === "norma" ? "Norma 内置模式" : "Pi RPC 模式"}
+                      </span>
+                    </p>
                   </div>
-                  <Badge
-                    variant="outline"
-                    className={
-                      runtimeInfo?.worker_container_enabled
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        : ""
-                    }
+                  <Select
+                    value={workerRuntimeSetting || "env"}
+                    onValueChange={(v) => setWorkerRuntimeSetting(v === "env" ? "" : v)}
+                    disabled={!settingsLoaded || savingRuntime}
                   >
-                    {runtimeInfo?.worker_container_enabled ? "容器隔离已启用" : "宿主机直跑"}
-                  </Badge>
+                    <SelectTrigger id="worker-runtime-select" className="w-52">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="env">跟随环境变量（默认 Pi）</SelectItem>
+                      <SelectItem value="pi">Pi RPC 模式</SelectItem>
+                      <SelectItem value="norma">Norma 内置模式</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 last:pb-0">
-                  <div className="min-w-0">
-                    <span className="text-muted-foreground">离线 CVE 索引（cve_lookup）</span>
-                    {runtimeInfo?.cve_index?.ready ? (
-                      <p
-                        className="mt-0.5 truncate font-mono text-xs text-muted-foreground"
-                        title={runtimeInfo.cve_index.db_path}
-                      >
-                        {runtimeInfo.cve_index.mode === "sqlite"
-                          ? `SQLite FTS5 · ${runtimeInfo.cve_index.db_path}`
-                          : `JSONL 目录 · ${runtimeInfo.cve_index.jsonl_count ?? 0} 个索引文件`}
-                      </p>
-                    ) : (
+
+                <div className="space-y-3 border-t pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Label htmlFor="worker-container-enabled" className="text-sm font-medium">
+                          Worker 轻型容器隔离（Docker）
+                        </Label>
+                        <Badge
+                          variant="outline"
+                          className={
+                            runtimeInfo?.docker_available
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              : "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
+                          }
+                        >
+                          {runtimeInfo?.docker_available ? "Docker 可用" : "未检测到 Docker"}
+                        </Badge>
+                      </div>
                       <p className="mt-0.5 text-xs text-muted-foreground">
-                        未挂载离线索引（设置 <code>ARTEX_CVE_DB</code> 或放入 <code>knowledge/cves/</code>）
+                        每任务单常驻容器，经 UDS 与宿主机通信，限制 CPU/内存/PID 并禁用 <code>host</code> 网络。
                       </p>
-                    )}
+                    </div>
+                    <Switch
+                      id="worker-container-enabled"
+                      checked={containerEnabled}
+                      onCheckedChange={setContainerEnabled}
+                      disabled={!settingsLoaded || savingRuntime}
+                    />
                   </div>
-                  <Badge
-                    variant="outline"
-                    className={
-                      runtimeInfo?.cve_index?.ready
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        : ""
-                    }
+                  {containerEnabled ? (
+                    <div className="grid grid-cols-1 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-2">
+                      <div className="space-y-1 sm:col-span-2">
+                        <Label htmlFor="worker-container-image" className="text-xs text-muted-foreground">
+                          容器镜像
+                        </Label>
+                        <Input
+                          id="worker-container-image"
+                          className="h-8 font-mono text-xs"
+                          value={containerImage}
+                          disabled={savingRuntime}
+                          onChange={(e) => setContainerImage(e.target.value)}
+                          placeholder="bterx-worker:latest"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="worker-container-memory" className="text-xs text-muted-foreground">
+                          内存上限
+                        </Label>
+                        <Input
+                          id="worker-container-memory"
+                          className="h-8 font-mono text-xs"
+                          value={containerMemory}
+                          disabled={savingRuntime}
+                          onChange={(e) => setContainerMemory(e.target.value)}
+                          placeholder="1g"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="worker-container-cpus" className="text-xs text-muted-foreground">
+                          CPU 核数
+                        </Label>
+                        <Input
+                          id="worker-container-cpus"
+                          className="h-8 font-mono text-xs"
+                          value={containerCpus}
+                          disabled={savingRuntime}
+                          onChange={(e) => setContainerCpus(e.target.value)}
+                          placeholder="1"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="worker-container-pids" className="text-xs text-muted-foreground">
+                          PIDs 上限
+                        </Label>
+                        <Input
+                          id="worker-container-pids"
+                          type="number"
+                          min={32}
+                          className="h-8 font-mono text-xs"
+                          value={containerPids}
+                          disabled={savingRuntime}
+                          onChange={(e) => setContainerPids(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="worker-container-network" className="text-xs text-muted-foreground">
+                          网络模式（禁止 host）
+                        </Label>
+                        <Input
+                          id="worker-container-network"
+                          className="h-8 font-mono text-xs"
+                          value={containerNetwork}
+                          disabled={savingRuntime}
+                          onChange={(e) => setContainerNetwork(e.target.value)}
+                          placeholder="bridge"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="space-y-2 border-t pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <Label htmlFor="cve-db-path" className="text-sm font-medium">
+                        离线 CVE 索引（<code>cve_lookup</code>）
+                      </Label>
+                      {runtimeInfo?.cve_index?.ready ? (
+                        <p
+                          className="mt-0.5 truncate font-mono text-xs text-muted-foreground"
+                          title={runtimeInfo.cve_index.db_path}
+                        >
+                          {runtimeInfo.cve_index.mode === "sqlite"
+                            ? `SQLite FTS5 · ${
+                                runtimeInfo.cve_index.record_count
+                                  ? `${runtimeInfo.cve_index.record_count.toLocaleString()} 条 CVE`
+                                  : "已挂载"
+                              }${
+                                runtimeInfo.cve_index.file_size_bytes
+                                  ? ` (${(runtimeInfo.cve_index.file_size_bytes / (1024 * 1024)).toFixed(1)} MB)`
+                                  : ""
+                              } · ${runtimeInfo.cve_index.db_path}`
+                            : `JSONL 目录 · ${runtimeInfo.cve_index.jsonl_count ?? 0} 个索引文件`}
+                        </p>
+                      ) : (
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          未挂载离线索引（运行 <code>./cve-sync</code> 生成 <code>knowledge/cve-index.db</code> 或填写路径）
+                        </p>
+                      )}
+                    </div>
+                    <Badge
+                      variant="outline"
+                      className={
+                        runtimeInfo?.cve_index?.ready
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          : ""
+                      }
+                    >
+                      {runtimeInfo?.cve_index?.ready ? "索引已就绪" : "未挂载"}
+                    </Badge>
+                  </div>
+                  <Input
+                    id="cve-db-path"
+                    className="h-8 font-mono text-xs"
+                    value={cveDbPath}
+                    disabled={!settingsLoaded || savingRuntime}
+                    onChange={(e) => setCveDbPath(e.target.value)}
+                    placeholder="自定义 cve-index.db 路径（留空=自动探测 knowledge/cve-index.db）"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end border-t pt-3">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!settingsLoaded || savingRuntime}
+                    onClick={saveRuntimeConfig}
                   >
-                    {runtimeInfo?.cve_index?.ready ? "索引已就绪" : "未挂载"}
-                  </Badge>
+                    {savingRuntime ? "保存中…" : "保存运行环境设置"}
+                  </Button>
                 </div>
               </CardContent>
             </Card>

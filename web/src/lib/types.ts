@@ -1007,16 +1007,22 @@ export interface AdvisoryIndexInfo {
   mode: "sqlite" | "jsonl" | "none" | string;
   db_path?: string;
   jsonl_count?: number;
+  record_count?: number;
+  file_size_bytes?: number;
 }
 
 export interface RuntimeInfo {
   worker_runtime: "pi" | "norma" | string;
+  worker_runtime_setting?: string;
   worker_container_enabled: boolean;
   worker_container_image?: string;
   worker_container_memory?: string;
   worker_container_cpus?: string;
+  worker_container_pids?: number;
   worker_container_network?: string;
+  docker_available?: boolean;
   cve_index?: AdvisoryIndexInfo;
+  cve_db_path_setting?: string;
   auto_verify_env_override?: boolean;
 }
 
@@ -1027,7 +1033,16 @@ export interface Settings {
   worker_full_mitm_capture?: boolean;
   /** 漏洞异步自动复核（Finding Verifier），默认关闭。 */
   auto_verify_findings?: boolean;
-  /** 只读运行态摘要（Worker 运行时、容器隔离、离线 CVE 索引状态）。 */
+  /** 运行环境与隔离可编辑配置项（保存后对后续新建 Worker/任务生效）。 */
+  worker_runtime?: string;
+  worker_container_enabled?: boolean;
+  worker_container_image?: string;
+  worker_container_memory?: string;
+  worker_container_cpus?: string;
+  worker_container_pids?: number;
+  worker_container_network?: string;
+  cve_db_path?: string;
+  /** 运行态摘要（Worker 运行时、容器隔离、离线 CVE 索引状态）。 */
   runtime_info?: RuntimeInfo;
   /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认关闭。 */
   browser_screenshot_enabled?: boolean;
@@ -1790,6 +1805,9 @@ export interface RepeaterSendResponse {
 
 export interface UpdateSettings {
   proxy: string;
+  github_token_set?: boolean;
+  /** write-only: 仅在 PUT 时传入以设置/清空 GitHub Token */
+  github_token?: string;
 }
 
 /** GET /api/update/check —— 当前版本与 GitHub 最新正式版的比较结果。 */

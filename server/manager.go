@@ -341,6 +341,12 @@ const (
 	// 全量 MITM 录包开关（默认开启 true）：开启时所有 Worker HTTP 请求默认走录制代理自动留证；
 	// 在平台设置里关闭后切回按需 bterx-capture 录包模式。每 run 读一次，即时生效。
 	settingWorkerFullMITM = "worker_full_mitm_capture"
+	// Worker 执行运行时覆盖（""=跟随环境变量，"pi" / "norma"）。每 run 读一次，即时生效。
+	settingWorkerRuntime = "worker_runtime"
+	// Worker 轻型容器隔离配置 JSON（覆盖环境变量默认）。保存后对后续新建的任务容器生效。
+	settingWorkerContainerCfg = "worker_container_config"
+	// 宿主机共享离线 CVE 索引文件路径覆盖（""=自动探测 ARTEX_CVE_DB / knowledge/cve-index.db）。
+	settingCVEDBPath = "cve_db_path"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend calls DeepSeek's independent web-search API.
@@ -756,6 +762,114 @@ func (m *Manager) WorkerFullMITMCaptureEnabled() bool {
 // SetWorkerFullMITMCapture persists the worker full-MITM capture setting.
 func (m *Manager) SetWorkerFullMITMCapture(on bool) error {
 	return m.pg.SetBool(settingWorkerFullMITM, on)
+}
+
+// PersistedWorkerContainerConfig stores the UI-editable subset of WorkerContainerConfig.
+type PersistedWorkerContainerConfig struct {
+	Enabled   bool   `json:"enabled"`
+	Image     string `json:"image,omitempty"`
+	Memory    string `json:"memory,omitempty"`
+	CPUs      string `json:"cpus,omitempty"`
+	PidsLimit int    `json:"pids_limit,omitempty"`
+	Network   string `json:"network,omitempty"`
+}
+
+// WorkerRuntimeSetting returns the UI-persisted runtime override ("", "pi", or "norma").
+func (m *Manager) WorkerRuntimeSetting() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	v, ok, err := m.pg.GetSetting(settingWorkerRuntime)
+	if err != nil || !ok {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "pi", "norma":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return ""
+	}
+}
+
+// SetWorkerRuntimeSetting persists the UI runtime override ("" clears back to env default).
+func (m *Manager) SetWorkerRuntimeSetting(mode string) error {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "", "pi", "norma":
+		return m.pg.SetSetting(settingWorkerRuntime, norm)
+	default:
+		return fmt.Errorf("worker_runtime 必须是空（跟随环境变量）、pi 或 norma")
+	}
+}
+
+// CVEDBPathSetting returns the UI-persisted CVE index file path override (empty = auto-detect).
+func (m *Manager) CVEDBPathSetting() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	v, ok, err := m.pg.GetSetting(settingCVEDBPath)
+	if err != nil || !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// SetCVEDBPathSetting persists the optional CVE index file path override.
+func (m *Manager) SetCVEDBPathSetting(p string) error {
+	return m.pg.SetSetting(settingCVEDBPath, strings.TrimSpace(p))
+}
+
+// LoadEffectiveWorkerContainerConfig starts from environment defaults and overlays
+// any UI-persisted worker_container_config setting from PostgreSQL.
+func (m *Manager) LoadEffectiveWorkerContainerConfig() agent.WorkerContainerConfig {
+	cfg := agent.WorkerContainerConfigFromEnv(m.dir)
+	if m == nil || m.pg == nil {
+		return cfg
+	}
+	raw, ok, err := m.pg.GetSetting(settingWorkerContainerCfg)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	var saved PersistedWorkerContainerConfig
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return cfg
+	}
+	cfg.Enabled = saved.Enabled
+	if strings.TrimSpace(saved.Image) != "" {
+		cfg.Image = strings.TrimSpace(saved.Image)
+	}
+	if strings.TrimSpace(saved.Memory) != "" {
+		cfg.Memory = strings.TrimSpace(saved.Memory)
+	}
+	if strings.TrimSpace(saved.CPUs) != "" {
+		cfg.CPUs = strings.TrimSpace(saved.CPUs)
+	}
+	if saved.PidsLimit > 0 {
+		cfg.PidsLimit = saved.PidsLimit
+	}
+	if strings.TrimSpace(saved.Network) != "" {
+		cfg.Network = strings.TrimSpace(saved.Network)
+	}
+	return cfg
+}
+
+// SaveWorkerContainerConfig persists the UI-editable worker container settings.
+func (m *Manager) SaveWorkerContainerConfig(cfg agent.WorkerContainerConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(PersistedWorkerContainerConfig{
+		Enabled:   cfg.Enabled,
+		Image:     strings.TrimSpace(cfg.Image),
+		Memory:    strings.TrimSpace(cfg.Memory),
+		CPUs:      strings.TrimSpace(cfg.CPUs),
+		PidsLimit: cfg.PidsLimit,
+		Network:   strings.TrimSpace(cfg.Network),
+	})
+	if err != nil {
+		return err
+	}
+	return m.pg.SetSetting(settingWorkerContainerCfg, string(raw))
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；

@@ -10,6 +10,7 @@ import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
 import { FindingAutoChat } from "@/components/finding-auto-chat";
+import { FindingPythonPocCard } from "@/components/finding-python-poc-card";
 import { FindingReproductionPanel } from "@/components/finding-reproduction-panel";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
@@ -26,7 +27,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingStatus, FindingTrafficDetail, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -74,6 +75,7 @@ function FindingDetailInner() {
   const [reportGenerating, setReportGenerating] = React.useState(false);
   const [autoChatOpen, setAutoChatOpen] = React.useState(false);
   const [reportChatOpen, setReportChatOpen] = React.useState(false);
+  const [trafficDetails, setTrafficDetails] = React.useState<FindingTrafficDetail[]>([]);
   const title = finding?.name || finding?.vulnclass || "未分类";
 
   const load = React.useCallback(() => {
@@ -252,6 +254,13 @@ function FindingDetailInner() {
                     contextTask={contextTaskId || undefined}
                     readOnly={finding.inherited}
                     onChanged={load}
+                    onDetailsChange={setTrafficDetails}
+                  />
+                  <FindingPythonPocCard
+                    findingId={finding.id}
+                    findingTitle={title}
+                    report={finding.report ?? ""}
+                    trafficDetails={trafficDetails}
                   />
                   <Card>
                     <CardHeader className="flex-row items-center justify-between">

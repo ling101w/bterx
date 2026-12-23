@@ -49,10 +49,11 @@ export function UpdateCard() {
 
   const [network, setNetwork] = React.useState<UpdateSettings | null>(null);
   const [savedNetwork, setSavedNetwork] = React.useState<UpdateSettings | null>(null);
+  const [tokenInput, setTokenInput] = React.useState("");
   const [savingNetwork, setSavingNetwork] = React.useState(false);
   const [networkError, setNetworkError] = React.useState("");
   const streamRef = React.useRef<ReturnType<typeof openSSE> | null>(null);
-  const networkDirty = network?.proxy !== savedNetwork?.proxy;
+  const networkDirty = network?.proxy !== savedNetwork?.proxy || tokenInput.trim() !== "";
 
   React.useEffect(() => {
     let active = true;
@@ -97,17 +98,24 @@ export function UpdateCard() {
     check(true);
   }, [check]);
 
-  const saveNetwork = async () => {
+  const saveNetwork = async (clearToken = false) => {
     if (!network) return;
     setSavingNetwork(true);
     setNetworkError("");
     try {
-      const settings = await api.saveUpdateSettings({
+      const payload: UpdateSettings = {
         proxy: network.proxy,
-      });
+      };
+      if (clearToken) {
+        payload.github_token = "";
+      } else if (tokenInput.trim() !== "") {
+        payload.github_token = tokenInput.trim();
+      }
+      const settings = await api.saveUpdateSettings(payload);
       setNetwork(settings);
       setSavedNetwork(settings);
-      toast.success("更新网络设置已保存");
+      setTokenInput("");
+      toast.success(clearToken ? "已清除 GitHub Token" : "更新设置已保存");
       check();
     } catch (e) {
       setNetworkError((e as Error).message);
@@ -241,7 +249,19 @@ export function UpdateCard() {
           <DownloadIcon className="size-4" />
           版本与更新
         </CardTitle>
-        <CardDescription>从 GitHub 检查并安装新版本。更新会重启程序，正在运行的任务会被中断。</CardDescription>
+        <CardDescription>
+          从 GitHub 仓库{" "}
+          <a
+            href={`https://github.com/${info?.repo || "ling101w/bterx"}/releases`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-0.5 font-mono text-foreground underline underline-offset-4"
+          >
+            {info?.repo || "ling101w/bterx"}
+            <ExternalLinkIcon className="size-3" />
+          </a>{" "}
+          检查并安装新版本。更新会重启程序，正在运行的任务会被中断。
+        </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <FieldGroup>
@@ -260,13 +280,14 @@ export function UpdateCard() {
                 onChange={(e) =>
                   network &&
                   setNetwork({
+                    ...network,
                     proxy: e.target.value,
                   })
                 }
               />
               <Button
                 type="button"
-                onClick={() => void saveNetwork()}
+                onClick={() => void saveNetwork(false)}
                 disabled={!network || savingNetwork || checking || busy || restarting}
               >
                 {savingNetwork ? "保存中…" : "保存"}
@@ -282,6 +303,47 @@ export function UpdateCard() {
                 {networkError}
               </p>
             )}
+          </Field>
+          <Field data-disabled={busy || restarting || savingNetwork || !network}>
+            <div className="flex items-center justify-between gap-2">
+              <FieldLabel htmlFor="update-github-token" className="text-sm font-normal text-muted-foreground">
+                GitHub Token（可选）
+              </FieldLabel>
+              {network?.github_token_set ? (
+                <Badge variant="secondary" className="text-[11px]">
+                  已配置
+                </Badge>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                id="update-github-token"
+                type="password"
+                autoComplete="new-password"
+                placeholder={
+                  network?.github_token_set
+                    ? "已保存，留空保持不变；输入新值覆盖"
+                    : "私有仓库访问或突破 60 次/小时限流时填写 PAT"
+                }
+                value={tokenInput}
+                disabled={busy || restarting || savingNetwork || !network}
+                onChange={(e) => setTokenInput(e.target.value)}
+              />
+              {network?.github_token_set ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void saveNetwork(true)}
+                  disabled={savingNetwork || checking || busy || restarting}
+                >
+                  清除
+                </Button>
+              ) : null}
+            </div>
+            <FieldDescription className="text-xs">
+              若 <code>{info?.repo || "ling101w/bterx"}</code> 为私有仓库或提示限流/404，填写只读 Releases 权限的
+              Fine-grained PAT 后点击上方“保存”即可生效（也可通过环境变量 <code>ARTEX_GITHUB_TOKEN</code> 注入）。
+            </FieldDescription>
           </Field>
         </FieldGroup>
         <div className="flex flex-wrap items-center gap-2 text-sm">

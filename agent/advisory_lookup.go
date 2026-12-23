@@ -217,7 +217,18 @@ CREATE VIRTUAL TABLE advisories_fts USING fts5(
 	return os.Rename(tmpPath, dbPath)
 }
 
+// AdvisoryDBPathOverride optionally supplies a persisted UI override path for
+// the SQLite FTS5 CVE index (empty falls back to ARTEX_CVE_DB and auto-discovery).
+var AdvisoryDBPathOverride func() string
+
 func resolveAdvisoryDBPath(workDir string) string {
+	if AdvisoryDBPathOverride != nil {
+		if custom := strings.TrimSpace(AdvisoryDBPathOverride()); custom != "" {
+			if st, err := os.Stat(custom); err == nil && !st.IsDir() {
+				return custom
+			}
+		}
+	}
 	if env := strings.TrimSpace(os.Getenv("ARTEX_CVE_DB")); env != "" {
 		if st, err := os.Stat(env); err == nil && !st.IsDir() {
 			return env
@@ -273,21 +284,33 @@ func resolveAdvisoryJSONLFiles(workDir string) []string {
 
 // AdvisoryIndexInfo describes the currently mounted host-shared offline CVE index.
 type AdvisoryIndexInfo struct {
-	Ready      bool   `json:"ready"`
-	Mode       string `json:"mode"` // "sqlite" | "jsonl" | "none"
-	DBPath     string `json:"db_path,omitempty"`
-	JSONLCount int    `json:"jsonl_count,omitempty"`
+	Ready         bool   `json:"ready"`
+	Mode          string `json:"mode"` // "sqlite" | "jsonl" | "none"
+	DBPath        string `json:"db_path,omitempty"`
+	JSONLCount    int    `json:"jsonl_count,omitempty"`
+	RecordCount   int    `json:"record_count,omitempty"`
+	FileSizeBytes int64  `json:"file_size_bytes,omitempty"`
 }
 
 // ResolveAdvisoryIndexInfo inspects whether a host-shared SQLite FTS5 or JSONL
 // offline advisory catalog is currently available for cve_lookup.
 func ResolveAdvisoryIndexInfo(workDir string) AdvisoryIndexInfo {
 	if dbPath := resolveAdvisoryDBPath(workDir); dbPath != "" {
-		return AdvisoryIndexInfo{
+		info := AdvisoryIndexInfo{
 			Ready:  true,
 			Mode:   "sqlite",
 			DBPath: dbPath,
 		}
+		if st, err := os.Stat(dbPath); err == nil {
+			info.FileSizeBytes = st.Size()
+		}
+		if dbh, err := openSharedAdvisoryDB(dbPath); err == nil {
+			var cnt int
+			if qerr := dbh.QueryRow(`SELECT COUNT(*) FROM advisories`).Scan(&cnt); qerr == nil {
+				info.RecordCount = cnt
+			}
+		}
+		return info
 	}
 	if files := resolveAdvisoryJSONLFiles(workDir); len(files) > 0 {
 		return AdvisoryIndexInfo{

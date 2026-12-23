@@ -1,6 +1,9 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,10 +12,14 @@ import (
 	"github.com/Autumn-27/artex/selfupdate"
 )
 
-const updateSettingsKey = "update.network"
+const (
+	updateSettingsKey    = "update.network"
+	updateGitHubTokenKey = "update.github_token"
+)
 
 type updateSettings struct {
-	Proxy string `json:"proxy"`
+	Proxy          string `json:"proxy"`
+	GitHubTokenSet bool   `json:"github_token_set,omitempty"`
 }
 
 func (cfg *updateSettings) validate() error {
@@ -37,7 +44,20 @@ func (s *Server) loadUpdateSettings() (updateSettings, error) {
 	if err := cfg.validate(); err != nil {
 		return cfg, err
 	}
+	if tok, ok, err := s.m.pg.GetSetting(updateGitHubTokenKey); err == nil && ok && strings.TrimSpace(tok) != "" {
+		cfg.GitHubTokenSet = true
+	}
 	return cfg, nil
+}
+
+func (s *Server) loadUpdateGitHubToken() string {
+	if s.m == nil || s.m.pg == nil {
+		return ""
+	}
+	if tok, ok, err := s.m.pg.GetSetting(updateGitHubTokenKey); err == nil && ok {
+		return strings.TrimSpace(tok)
+	}
+	return ""
 }
 
 func (s *Server) getUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -50,16 +70,22 @@ func (s *Server) getUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var cfg updateSettings
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&cfg); err != nil {
+	var body struct {
+		Proxy       string  `json:"proxy"`
+		GitHubToken *string `json:"github_token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 		writeErr(w, 400, "更新网络设置格式无效")
 		return
 	}
+	cfg := updateSettings{Proxy: body.Proxy}
 	if err := cfg.validate(); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	raw, err := json.Marshal(cfg)
+	raw, err := json.Marshal(struct {
+		Proxy string `json:"proxy"`
+	}{Proxy: cfg.Proxy})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -68,7 +94,19 @@ func (s *Server) putUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存更新网络设置失败")
 		return
 	}
-	writeJSON(w, 200, cfg)
+	if body.GitHubToken != nil {
+		tok := strings.TrimSpace(*body.GitHubToken)
+		if err := s.m.pg.SetSettingContext(r.Context(), updateGitHubTokenKey, tok); err != nil {
+			writeErr(w, 500, "保存 GitHub Token 失败")
+			return
+		}
+	}
+	reloaded, err := s.loadUpdateSettings()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, reloaded)
 }
 
 // Capture one effective proxy for both release discovery and all asset downloads.
@@ -80,4 +118,13 @@ func (s *Server) updateClient() (*http.Client, string, error) {
 	}
 	client, err := selfupdate.NewClient(cfg.Proxy)
 	return client, cfg.Proxy, err
+}
+
+func (s *Server) updateContext(ctx context.Context) (context.Context, string) {
+	tok := s.loadUpdateGitHubToken()
+	if tok == "" {
+		return ctx, ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return selfupdate.WithGitHubToken(ctx, tok), "|tok:" + hex.EncodeToString(sum[:6])
 }

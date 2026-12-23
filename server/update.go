@@ -234,7 +234,8 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer client.CloseIdleConnections()
-	rel, err := relCache.get(r.Context(), client, force, network)
+	uCtx, tokTag := s.updateContext(r.Context())
+	rel, err := relCache.get(uCtx, client, force, network+tokTag)
 	if err != nil {
 		out["error"] = err.Error()
 		writeJSON(w, 200, out)
@@ -283,7 +284,8 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer client.CloseIdleConnections()
-	rel, err := relCache.get(r.Context(), client, false, network)
+	uCtx, tokTag := s.updateContext(r.Context())
+	rel, err := relCache.get(uCtx, client, false, network+tokTag)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -306,7 +308,8 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
 		defer client.CloseIdleConnections()
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		stageCtx, _ := s.updateContext(s.ctx)
+		err := selfupdate.Stage(stageCtx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)

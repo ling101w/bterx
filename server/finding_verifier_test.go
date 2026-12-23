@@ -280,6 +280,33 @@ func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T
 		t.Fatal("expected auto_verify_findings to be enabled after POST /api/settings")
 	}
 
+	// 1b. Dynamic runtime & container isolation settings validation + persistence.
+	prevRT := m.WorkerRuntimeSetting()
+	t.Cleanup(func() { _ = m.SetWorkerRuntimeSetting(prevRT) })
+	badNetW := httptest.NewRecorder()
+	s.putSettings(badNetW, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"worker_container_enabled":true,"worker_container_network":"host"}`))))
+	if badNetW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for forbidden host network, got %d %s", badNetW.Code, badNetW.Body.String())
+	}
+	badCVEW := httptest.NewRecorder()
+	s.putSettings(badCVEW, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"cve_db_path":"/nonexistent/path/cve-index.db"}`))))
+	if badCVEW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing cve_db_path, got %d %s", badCVEW.Code, badCVEW.Body.String())
+	}
+	rtW := httptest.NewRecorder()
+	s.putSettings(rtW, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"worker_runtime":"norma","worker_container_enabled":false,"worker_container_memory":"2g","worker_container_cpus":"2","worker_container_pids":512,"worker_container_network":"bridge"}`))))
+	if rtW.Code != http.StatusOK {
+		t.Fatalf("PUT runtime settings failed: %d %s", rtW.Code, rtW.Body.String())
+	}
+	if got := agent.WorkerRuntimeMode(); got != "norma" {
+		t.Fatalf("expected WorkerRuntimeMode() == norma after settings update, got %q", got)
+	}
+	if cfg := s.workerContainers.Config(); cfg.Memory != "2g" || cfg.CPUs != "2" || cfg.PidsLimit != 512 {
+		t.Fatalf("expected hot-updated container config, got %+v", cfg)
+	}
+	// Restore runtime to default.
+	_ = m.SetWorkerRuntimeSetting("")
+
 	// 2. Verify raw unverified reporter trigger is suppressed while auto_verify_findings is enabled.
 	s.StartTriggeredRun("reporter", "raw finding", "unverified report trigger", 1, true, "", "")
 	s.queueMu.Lock()

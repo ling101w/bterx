@@ -237,12 +237,19 @@ type evidencePreview struct {
 	Binary     bool   `json:"binary"`
 }
 
+const (
+	defaultEvidencePreviewBytes = 256 * 1024 // 256 KiB initial inline preview so full HTTP bodies render directly
+	maxEvidencePreviewBytes     = 512 * 1024 // 512 KiB per paged fetch
+)
+
 func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnapshot, side string, offset, length int64) (out evidencePreview, err error) {
 	if offset < 0 || length < 0 {
 		return out, errors.New("offset / length 不能为负数")
 	}
-	if length == 0 || length > 8192 {
-		length = 8192
+	if length == 0 {
+		length = defaultEvidencePreviewBytes
+	} else if length > maxEvidencePreviewBytes {
+		length = maxEvidencePreviewBytes
 	}
 	f, total, err := store.OpenBody(snapshot, side)
 	if err != nil {
@@ -293,11 +300,11 @@ func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request)
 	store := s.evidenceStore()
 	var result any
 	err = store.WithBinding(r.Context(), id, bid, func(b db.FindingTrafficBinding) error {
-		req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
+		req, err := readEvidencePreview(store, b.Snapshot, "request", 0, defaultEvidencePreviewBytes)
 		if err != nil {
 			return err
 		}
-		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
+		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, defaultEvidencePreviewBytes)
 		if err != nil {
 			return err
 		}
@@ -345,7 +352,7 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, f)
 		return
 	}
-	offset, length := int64(0), int64(8192)
+	offset, length := int64(0), int64(defaultEvidencePreviewBytes)
 	for name, dst := range map[string]*int64{"offset": &offset, "length": &length} {
 		if raw := r.URL.Query().Get(name); raw != "" {
 			v, err := strconv.ParseInt(raw, 10, 64)

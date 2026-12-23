@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	defaultWorkerContainerImage       = "bterx-worker:latest"
-	defaultWorkerContainerMemory      = "1g"
-	defaultWorkerContainerCPUs        = "1"
-	defaultWorkerContainerPidsLimit   = 256
-	defaultWorkerContainerNetwork     = "bridge"
+	defaultWorkerContainerImage      = "bterx-worker:latest"
+	defaultWorkerContainerMemory     = "1g"
+	defaultWorkerContainerCPUs       = "1"
+	defaultWorkerContainerPidsLimit  = 256
+	defaultWorkerContainerNetwork    = "bridge"
 	defaultWorkerContainerWorkRoot   = "/work"
 	defaultWorkerContainerBridgeRoot = "/run/bterx-bridge"
 	defaultWorkerContainerBridgePort = 18789
@@ -177,17 +177,49 @@ func NewTaskContainerManager(cfg WorkerContainerConfig) *TaskContainerManager {
 	}
 }
 
-// Enabled reports whether worker container isolation is turned on.
-func (m *TaskContainerManager) Enabled() bool {
-	return m != nil && m.cfg.Enabled
+// DockerBinaryAvailable reports whether the configured docker binary is in PATH.
+func DockerBinaryAvailable(bin string) bool {
+	if strings.TrimSpace(bin) == "" {
+		bin = defaultWorkerContainerDockerBin
+	}
+	_, err := exec.LookPath(bin)
+	return err == nil
 }
 
-// Config returns the normalized container runtime configuration.
+// Enabled reports whether worker container isolation is turned on.
+func (m *TaskContainerManager) Enabled() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg.Enabled
+}
+
+// Config returns a copy of the normalized container runtime configuration.
 func (m *TaskContainerManager) Config() WorkerContainerConfig {
 	if m == nil {
 		return WorkerContainerConfig{}
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.cfg
+}
+
+// UpdateConfig validates and hot-replaces the container runtime configuration.
+// Applies immediately to newly started task containers without restarting ARTEX.
+func (m *TaskContainerManager) UpdateConfig(cfg WorkerContainerConfig) error {
+	if m == nil {
+		return errors.New("worker container manager is nil")
+	}
+	norm := cfg.normalized()
+	if err := norm.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.cfg = norm
+	m.mu.Unlock()
+	return nil
 }
 
 // EnsureTaskContainer lazily creates (or verifies and reuses) the resident
@@ -195,10 +227,11 @@ func (m *TaskContainerManager) Config() WorkerContainerConfig {
 // dir at /run/bterx-bridge:rw (avoiding the 104/108-byte sockaddr_un limit),
 // and optional wordlists at /opt/wordlists:ro.
 func (m *TaskContainerManager) EnsureTaskContainer(ctx context.Context, taskKey, hostTaskDir string) (containerName, hostBridgeDir string, err error) {
-	if !m.Enabled() {
+	cfg := m.Config()
+	if !cfg.Enabled {
 		return "", "", errors.New("worker container manager is disabled")
 	}
-	if err := m.cfg.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return "", "", err
 	}
 	taskKey = strings.TrimSpace(taskKey)
@@ -258,13 +291,15 @@ func (m *TaskContainerManager) EnsureTaskContainer(ctx context.Context, taskKey,
 }
 
 func (m *TaskContainerManager) isRunning(ctx context.Context, name string) bool {
+	cfg := m.Config()
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := m.runner.Run(cctx, m.cfg.DockerBin, "inspect", "-f", "{{.State.Running}}", name)
+	out, err := m.runner.Run(cctx, cfg.DockerBin, "inspect", "-f", "{{.State.Running}}", name)
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
 func (m *TaskContainerManager) startContainer(ctx context.Context, taskKey, absTaskDir string) (string, string, error) {
+	cfg := m.Config()
 	name := buildTaskContainerName(taskKey)
 	var tag [4]byte
 	if _, err := rand.Read(tag[:]); err != nil {
@@ -274,10 +309,10 @@ func (m *TaskContainerManager) startContainer(ctx context.Context, taskKey, absT
 	if err := os.MkdirAll(hostBridgeDir, 0o755); err != nil {
 		return "", "", fmt.Errorf("worker container create bridge dir: %w", err)
 	}
-	args := m.buildRunArgs(name, absTaskDir, hostBridgeDir)
+	args := m.buildRunArgsWithConfig(cfg, name, absTaskDir, hostBridgeDir)
 	cctx, cancel := context.WithTimeout(ctx, workerContainerStartTimeout)
 	defer cancel()
-	out, err := m.runner.Run(cctx, m.cfg.DockerBin, args...)
+	out, err := m.runner.Run(cctx, cfg.DockerBin, args...)
 	if err != nil {
 		if rmErr := os.RemoveAll(hostBridgeDir); rmErr != nil {
 			log.Printf("[worker-container] remove bridge dir after failed start: %v", rmErr)
@@ -303,17 +338,21 @@ func buildTaskContainerName(taskKey string) string {
 }
 
 func (m *TaskContainerManager) buildRunArgs(name, absTaskDir, hostBridgeDir string) []string {
+	return m.buildRunArgsWithConfig(m.Config(), name, absTaskDir, hostBridgeDir)
+}
+
+func (m *TaskContainerManager) buildRunArgsWithConfig(cfg WorkerContainerConfig, name, absTaskDir, hostBridgeDir string) []string {
 	args := []string{
 		"run", "-d", "--rm", "--init",
 		"--name", name,
 		"--label", "bterx.role=worker",
-		"--memory", m.cfg.Memory,
-		"--memory-swap", m.cfg.Memory,
-		"--cpus", m.cfg.CPUs,
-		"--pids-limit", strconv.Itoa(m.cfg.PidsLimit),
+		"--memory", cfg.Memory,
+		"--memory-swap", cfg.Memory,
+		"--cpus", cfg.CPUs,
+		"--pids-limit", strconv.Itoa(cfg.PidsLimit),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
-		"--network", m.cfg.Network,
+		"--network", cfg.Network,
 	}
 	// On Linux non-root hosts, align container UID:GID with the host artex process
 	// so bind-mounted /work:rw and /run/bterx-bridge/*.sock avoid EACCES mismatches.
@@ -324,9 +363,9 @@ func (m *TaskContainerManager) buildRunArgs(name, absTaskDir, hostBridgeDir stri
 		"-v", absTaskDir+":"+defaultWorkerContainerWorkRoot+":rw",
 		"-v", hostBridgeDir+":"+defaultWorkerContainerBridgeRoot+":rw",
 		"-e", "BTERX_UDS_BRIDGE_DIR="+defaultWorkerContainerBridgeRoot,
-		"-e", "BTERX_UDS_PROXY_PORT="+strconv.Itoa(m.cfg.BridgeForwarderPort),
+		"-e", "BTERX_UDS_PROXY_PORT="+strconv.Itoa(cfg.BridgeForwarderPort),
 	)
-	if wd := strings.TrimSpace(m.cfg.WordlistsDir); wd != "" {
+	if wd := strings.TrimSpace(cfg.WordlistsDir); wd != "" {
 		if st, err := os.Stat(wd); err == nil && st.IsDir() {
 			if absWD, err := filepath.Abs(wd); err == nil {
 				args = append(args,
@@ -336,13 +375,14 @@ func (m *TaskContainerManager) buildRunArgs(name, absTaskDir, hostBridgeDir stri
 			}
 		}
 	}
-	args = append(args, m.cfg.Image)
+	args = append(args, cfg.Image)
 	return args
 }
 
 // BuildExecArgs constructs the `docker exec -i` command arguments to run one Pi
 // intent inside an existing resident task container.
 func (m *TaskContainerManager) BuildExecArgs(containerName, containerWorkDir string, env []string, piArgs []string) (string, []string) {
+	cfg := m.Config()
 	args := []string{"exec", "-i", "-w", containerWorkDir}
 	for _, kv := range env {
 		if strings.TrimSpace(kv) == "" {
@@ -352,7 +392,7 @@ func (m *TaskContainerManager) BuildExecArgs(containerName, containerWorkDir str
 	}
 	args = append(args, containerName, "pi")
 	args = append(args, piArgs...)
-	return m.cfg.DockerBin, args
+	return cfg.DockerBin, args
 }
 
 // ReleaseTask stops and removes the resident container for taskKey if present.
@@ -362,6 +402,7 @@ func (m *TaskContainerManager) ReleaseTask(ctx context.Context, taskKey string) 
 	}
 	m.mu.Lock()
 	entry := m.containers[taskKey]
+	dockerBin := m.cfg.DockerBin
 	delete(m.containers, taskKey)
 	m.mu.Unlock()
 	if entry == nil {
@@ -369,7 +410,7 @@ func (m *TaskContainerManager) ReleaseTask(ctx context.Context, taskKey string) 
 	}
 	cctx, cancel := context.WithTimeout(ctx, workerContainerStopTimeout)
 	defer cancel()
-	out, err := m.runner.Run(cctx, m.cfg.DockerBin, "rm", "-f", entry.name)
+	out, err := m.runner.Run(cctx, dockerBin, "rm", "-f", entry.name)
 	if entry.hostBridgeDir != "" {
 		if rmErr := os.RemoveAll(entry.hostBridgeDir); rmErr != nil {
 			log.Printf("[worker-container] remove bridge dir %s: %v", entry.hostBridgeDir, rmErr)
@@ -387,6 +428,7 @@ func (m *TaskContainerManager) CloseAll(ctx context.Context) {
 		return
 	}
 	m.mu.Lock()
+	dockerBin := m.cfg.DockerBin
 	entries := make([]*taskContainerEntry, 0, len(m.containers))
 	for k, e := range m.containers {
 		entries = append(entries, e)
@@ -395,7 +437,7 @@ func (m *TaskContainerManager) CloseAll(ctx context.Context) {
 	m.mu.Unlock()
 	for _, e := range entries {
 		cctx, cancel := context.WithTimeout(ctx, workerContainerStopTimeout)
-		if out, err := m.runner.Run(cctx, m.cfg.DockerBin, "rm", "-f", e.name); err != nil {
+		if out, err := m.runner.Run(cctx, dockerBin, "rm", "-f", e.name); err != nil {
 			log.Printf("[worker-container] cleanup rm -f %s: %v (%s)", e.name, err, strings.TrimSpace(string(out)))
 		}
 		cancel()

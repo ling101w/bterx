@@ -2,17 +2,10 @@
 
 import * as React from "react";
 
-import { useRouter } from "next/navigation";
-
-import { ChevronDownIcon, ChevronRightIcon, LoaderCircleIcon } from "lucide-react";
-import { toast } from "sonner";
-
-import { HttpCodeBlock } from "@/components/http-code-block";
+import { FindingPythonPocCard } from "@/components/finding-python-poc-card";
+import { InlinePacketCard } from "@/components/inline-packet-editor";
 import { Markdown } from "@/components/markdown";
-import { headersFromReqHead, requestFromEvidence } from "@/components/repeater/repeater-http";
-import { seedFromEvidence } from "@/components/repeater/repeater-store";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { Finding, FindingTrafficBinding, FindingTrafficDetail } from "@/lib/types";
@@ -21,6 +14,7 @@ type ReproductionStep = {
   number: number;
   title: string;
   body: string;
+  rawText: string;
 };
 
 function extractSection(report: string) {
@@ -39,18 +33,13 @@ function withoutPacket(text: string) {
 function parseSteps(report: string, fallback: string): ReproductionStep[] {
   const section = extractSection(report);
   if (!section) {
-    return [
-      {
-        number: 1,
-        title: "执行验证并确认结果",
-        body: fallback.trim() || "暂无结构化复现步骤，查看下方原始报告。",
-      },
-    ];
+    const body = fallback.trim() || "暂无结构化复现步骤，查看下方原始报告。";
+    return [{ number: 1, title: "执行验证并确认结果", body, rawText: body }];
   }
 
   const markers = [...section.matchAll(/^\s*(?:###\s*)?(?:步骤\s*)?(\d+)[.、:：)）]\s*(.+)$/gim)];
   if (markers.length === 0) {
-    return [{ number: 1, title: "复现过程", body: withoutPacket(section) }];
+    return [{ number: 1, title: "复现过程", body: withoutPacket(section), rawText: section }];
   }
 
   return markers.map((marker, index) => {
@@ -63,6 +52,7 @@ function parseSteps(report: string, fallback: string): ReproductionStep[] {
       number: Number(marker[1]),
       title: firstLine,
       body: withoutPacket(rest),
+      rawText: `${firstLine}\n${rest}`,
     };
   });
 }
@@ -76,151 +66,110 @@ function reportSection(report: string, headings: string[]) {
   return (end >= 0 ? tail.slice(0, end) : tail).trim();
 }
 
-function packetText(detail: FindingTrafficDetail, side: "request" | "response") {
-  const head = side === "request" ? detail.binding.snapshot.req_head : detail.binding.snapshot.resp_head;
-  const body = detail[side].content;
-  return [head, body].filter(Boolean).join("\n\n").trim();
+function normalizeUrlPath(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.pathname}${u.search}`.toLowerCase();
+  } catch {
+    return rawUrl.toLowerCase();
+  }
 }
 
-function formatCapturedAt(value: number | string | null | undefined) {
-  if (value === null || value === undefined || value === "") return "";
-  const numeric = typeof value === "number" ? value : Number(value);
-  const date = Number.isFinite(numeric)
-    ? new Date(numeric < 10_000_000_000 ? numeric * 1000 : numeric)
-    : new Date(String(value));
-  if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
-}
-
-function PacketDisclosure({
-  findingId,
-  bindingId,
-  contextTask,
-}: {
-  findingId: string;
-  bindingId?: string;
-  contextTask?: string;
-}) {
-  const [open, setOpen] = React.useState(false);
-  const [detail, setDetail] = React.useState<FindingTrafficDetail | null>(null);
-  const [error, setError] = React.useState("");
-  const [repeaterBusy, setRepeaterBusy] = React.useState(false);
-  const router = useRouter();
-
-  React.useEffect(() => {
-    if (!open || !bindingId || detail) return;
-    let active = true;
-    setError("");
-    api
-      .findingTrafficDetail(findingId, bindingId, contextTask)
-      .then((value) => {
-        if (active) setDetail(value);
-      })
-      .catch((e: Error) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [bindingId, contextTask, detail, findingId, open]);
-
-  if (!bindingId) {
-    return <p className="mt-3 border-t pt-3 text-xs text-muted-foreground">此步骤暂无已绑定的真实流量证据。</p>;
+/**
+ * resolveStepBindings maps each reproduction step to its exact bound traffic
+ * evidence instead of blindly indexing by array position.
+ *
+ * Matching precedence per step:
+ *   1. Explicit binding IDs mentioned in step text (e.g. "绑定 162、163", "证据 #163", "binding_id=163")
+ *   2. Explicit traffic IDs mentioned in step text (e.g. "traffic 1797940971-3097")
+ *   3. Exact HTTP method + path mentioned in step text (e.g. "GET /api/%67raphql")
+ *   4. Position fallback ONLY when zero steps in the entire report have explicit refs.
+ */
+function resolveStepBindings(
+  steps: ReproductionStep[],
+  traffic: FindingTrafficBinding[] | undefined,
+): { perStep: FindingTrafficBinding[][]; unassigned: FindingTrafficBinding[] } {
+  const list = traffic ?? [];
+  if (list.length === 0) {
+    return { perStep: steps.map(() => []), unassigned: [] };
   }
 
-  async function sendToRepeater() {
-    if (!detail) return;
-    setRepeaterBusy(true);
-    try {
-      if (detail.request.binary) toast.info("请求体为二进制，已留空；完整正文请先下载");
-      else if (detail.request.truncated) toast.info("请求体为预览片段，完整正文请先下载");
-      seedFromEvidence(
-        requestFromEvidence(
-          {
-            method: detail.binding.snapshot.method || "GET",
-            url: detail.binding.snapshot.url || "",
-            headersText: headersFromReqHead(detail.binding.snapshot.req_head),
-            body: detail.request.binary ? "" : detail.request.content || "",
-          },
-          detail.binding.snapshot.req_head,
-        ),
-        { findingId, bindingId: detail.binding.id },
-      );
-      router.push("/function/repeater");
-    } catch (e) {
-      toast.error(`送入请求重发失败：${(e as Error).message}`);
-    } finally {
-      setRepeaterBusy(false);
+  const byId = new Map<string, FindingTrafficBinding>();
+  const byTrafficId = new Map<string, FindingTrafficBinding>();
+  for (const b of list) {
+    byId.set(String(b.id), b);
+    if (b.snapshot.source_traffic_id) {
+      byTrafficId.set(b.snapshot.source_traffic_id.trim(), b);
     }
   }
 
-  return (
-    <div className="mt-3 border-t pt-3">
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-7 gap-1.5 text-xs"
-          aria-expanded={open}
-          onClick={() => setOpen((current) => !current)}
-        >
-          {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
-          {open ? "收起数据包" : "查看数据包"}
-        </Button>
-        {open && detail ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-7 text-xs"
-            disabled={repeaterBusy}
-            onClick={() => void sendToRepeater()}
-          >
-            {repeaterBusy ? "准备中…" : "送入请求重发"}
-          </Button>
-        ) : null}
-      </div>
-      {open ? (
-        <div className="mt-3 rounded-lg border bg-muted/20 p-3">
-          {error ? <p className="text-destructive text-xs">数据包加载失败：{error}</p> : null}
-          {!error && bindingId && !detail ? (
-            <div className="flex items-center gap-2 text-muted-foreground text-xs">
-              <LoaderCircleIcon className="size-3.5 animate-spin" /> 正在读取已保存的真实流量…
-            </div>
-          ) : null}
-          {detail ? (
-            <div className="space-y-3">
-              <div className="flex min-w-0 items-center gap-2 text-xs">
-                <Badge variant="secondary">{detail.binding.snapshot.method}</Badge>
-                <Badge variant="outline">{detail.binding.snapshot.status}</Badge>
-                <span className="min-w-0 flex-1 break-all text-muted-foreground">{detail.binding.snapshot.url}</span>
-                <span className="shrink-0 whitespace-nowrap text-muted-foreground">
-                  {formatCapturedAt(detail.binding.snapshot.captured_at) || "时间未知"}
-                </span>
-              </div>
-              <div>
-                <p className="mb-1 text-[11px] text-muted-foreground">请求 Request</p>
-                <HttpCodeBlock raw={packetText(detail, "request")} />
-              </div>
-              <div>
-                <p className="mb-1 text-[11px] text-muted-foreground">响应 Response</p>
-                <HttpCodeBlock raw={packetText(detail, "response")} />
-              </div>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
+  const perStep: FindingTrafficBinding[][] = steps.map(() => []);
+  const referencedIds = new Set<string>();
+  let anyExplicitMatch = false;
+
+  for (let i = 0; i < steps.length; i++) {
+    const text = steps[i].rawText;
+    const matched: FindingTrafficBinding[] = [];
+    const seen = new Set<string>();
+    const add = (b: FindingTrafficBinding | undefined) => {
+      if (!b || seen.has(b.id)) return;
+      seen.add(b.id);
+      matched.push(b);
+      referencedIds.add(b.id);
+      anyExplicitMatch = true;
+    };
+
+    // 1a. Explicit "绑定 162 ...、163 ..." / "证据 #163" / "binding_id=163"
+    const directRefRe = /(?:绑定|证据|binding(?:_id)?)\s*[#:=：]?\s*(\d+)/gi;
+    for (const m of text.matchAll(directRefRe)) {
+      add(byId.get(m[1]));
+    }
+    // 1b. Handle multi-item lists following "证据来源：绑定 162（...）、163（...）"
+    for (const line of text.split("\n")) {
+      if (!/(?:证据来源|绑定|证据\s*#|binding)/i.test(line)) continue;
+      for (const m of line.matchAll(/(?:^|[\s、,，(（#:=：])(\d{1,7})(?=\s*(?:[(（、,，。.\s]|$))/g)) {
+        add(byId.get(m[1]));
+      }
+    }
+
+    // 2. Explicit traffic_id references (e.g. 1797940971-3097)
+    for (const m of text.matchAll(/\b(\d{8,14}-\d{1,8})\b/g)) {
+      add(byTrafficId.get(m[1]));
+    }
+
+    // 3. Exact HTTP METHOD + /path signature fallback (only if step didn't already match by ID)
+    if (matched.length === 0) {
+      const methodPathRe = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/[^\s`'")]+)?(\/[^\s`'"),;，。；]+)/gi;
+      for (const m of text.matchAll(methodPathRe)) {
+        const wantMethod = m[1].toUpperCase();
+        const wantPath = m[2].toLowerCase();
+        for (const b of list) {
+          if (b.snapshot.method.toUpperCase() !== wantMethod) continue;
+          const snapPath = normalizeUrlPath(b.snapshot.url);
+          if (snapPath === wantPath || snapPath.startsWith(`${wantPath}?`) || wantPath.startsWith(`${snapPath}?`)) {
+            add(b);
+          }
+        }
+      }
+    }
+
+    perStep[i] = matched;
+  }
+
+  // 4. Legacy fallback: if the report never cited any binding/traffic/method-path explicitly,
+  // align by position without inventing duplicate mappings.
+  if (!anyExplicitMatch) {
+    for (let i = 0; i < steps.length; i++) {
+      const b = list.find((item) => item.position === i) ?? list[i];
+      if (b && !referencedIds.has(b.id)) {
+        perStep[i] = [b];
+        referencedIds.add(b.id);
+      }
+    }
+  }
+
+  const unassigned = list.filter((b) => !referencedIds.has(b.id));
+  return { perStep, unassigned };
 }
 
 export function FindingReproductionPanel({ finding, contextTask }: { finding: Finding; contextTask?: string }) {
@@ -229,15 +178,19 @@ export function FindingReproductionPanel({ finding, contextTask }: { finding: Fi
     [finding.evidence, finding.report, finding.summary],
   );
   const [traffic, setTraffic] = React.useState<FindingTrafficBinding[] | undefined>(undefined);
+  const [loadedDetailsMap, setLoadedDetailsMap] = React.useState<Record<string, FindingTrafficDetail>>({});
+
   const overviewSections = ["概述", "影响与危害", "受影响范围"]
     .map((heading) => ({ heading, content: reportSection(finding.report ?? "", [heading]) }))
     .filter((item) => item.content);
+  const evidenceSection = reportSection(finding.report ?? "", ["证据"]);
   const outcome = reportSection(finding.report ?? "", ["最终结果"]);
   const rootCause = reportSection(finding.report ?? "", ["根因分析"]);
   const remediation = reportSection(finding.report ?? "", ["修复建议"]);
 
   React.useEffect(() => {
     let active = true;
+    setLoadedDetailsMap({});
     api
       .findingTraffic(finding.id, contextTask)
       .then((value) => {
@@ -251,30 +204,47 @@ export function FindingReproductionPanel({ finding, contextTask }: { finding: Fi
     };
   }, [contextTask, finding.id]);
 
+  const handleDetailLoaded = React.useCallback((bindingId: string, detail: FindingTrafficDetail) => {
+    setLoadedDetailsMap((prev) => {
+      if (prev[bindingId] === detail) return prev;
+      return { ...prev, [bindingId]: detail };
+    });
+  }, []);
+
+  const { perStep, unassigned } = React.useMemo(() => resolveStepBindings(steps, traffic), [steps, traffic]);
+
+  const orderedTrafficDetails = React.useMemo(() => {
+    if (!traffic) return [];
+    return traffic.map((b) => loadedDetailsMap[b.id]).filter((d): d is FindingTrafficDetail => Boolean(d));
+  }, [loadedDetailsMap, traffic]);
+
   return (
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle>复现步骤</CardTitle>
-            <CardDescription>步骤同时展示，数据包默认隐藏；需要核对原始请求时再按步骤展开。</CardDescription>
+            <CardTitle>复现步骤与流量证据</CardTitle>
+            <CardDescription>
+              按步骤内引用的绑定编号自动匹配对应真实流量并直接内联展示；请求与响应框均可自由编辑、粘贴、复制或送入重发。
+            </CardDescription>
           </div>
           <Badge variant={steps.length > 0 ? "secondary" : "outline"}>
             {steps.length} 个步骤 · {traffic?.length ?? finding.traffic_count ?? 0} 个数据包
           </Badge>
         </div>
       </CardHeader>
-      <CardContent className="space-y-3">
+      <CardContent className="space-y-4">
         {overviewSections.map((section) => (
           <div key={section.heading} className="rounded-lg bg-muted/30 px-3 py-2.5 text-sm">
             <Markdown text={`## ${section.heading}\n\n${section.content}`} />
           </div>
         ))}
+
         {steps.map((step, index) => {
-          const binding = traffic?.find((item) => item.position === index) ?? traffic?.[index];
+          const stepBindings = perStep[index] ?? [];
           return (
             <div key={`${step.number}-${step.title}`} className="relative rounded-lg border bg-background p-4">
-              <div className="min-w-0">
+              <div className="min-w-0 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <Badge variant="outline" className="shrink-0 font-medium">
@@ -282,15 +252,63 @@ export function FindingReproductionPanel({ finding, contextTask }: { finding: Fi
                     </Badge>
                     <h3 className="min-w-0 break-words font-semibold text-sm leading-5">{step.title}</h3>
                   </div>
+                  {stepBindings.length > 0 ? (
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      已关联 {stepBindings.map((b) => `#${b.id}`).join("、")}
+                    </Badge>
+                  ) : null}
                 </div>
                 {step.body ? <Markdown text={step.body} /> : null}
-                <PacketDisclosure findingId={finding.id} bindingId={binding?.id} contextTask={contextTask} />
+                {stepBindings.length > 0 ? (
+                  <div className="space-y-3 border-t pt-3">
+                    {stepBindings.map((b) => (
+                      <InlinePacketCard
+                        key={`${step.number}-${b.id}`}
+                        findingId={finding.id}
+                        binding={b}
+                        contextTask={contextTask}
+                        defaultExpanded
+                        onDetailLoaded={handleDetailLoaded}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="border-t pt-2 text-xs text-muted-foreground">此步骤无直接关联的 HTTP 数据包。</p>
+                )}
               </div>
             </div>
           );
         })}
-        {outcome || rootCause || remediation ? (
+
+        {unassigned.length > 0 ? (
+          <div className="space-y-3 rounded-lg border border-dashed bg-muted/10 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-medium">其他已关联流量（{unassigned.length}）</h3>
+              <span className="text-xs text-muted-foreground">未在具体步骤正文显式标号引用，保留完整报文供核对</span>
+            </div>
+            {unassigned.map((b) => (
+              <InlinePacketCard
+                key={`unassigned-${b.id}`}
+                findingId={finding.id}
+                binding={b}
+                contextTask={contextTask}
+                defaultExpanded
+                onDetailLoaded={handleDetailLoaded}
+              />
+            ))}
+          </div>
+        ) : null}
+
+        <FindingPythonPocCard
+          findingId={finding.id}
+          findingTitle={finding.name || finding.vulnclass || "未分类"}
+          report={finding.report ?? ""}
+          trafficDetails={orderedTrafficDetails}
+        />
+
+        {evidenceSection || outcome || rootCause || remediation ? (
           <div className="space-y-3 border-t pt-3">
+            {evidenceSection ? <Markdown text={`## 证据\n\n${evidenceSection}`} /> : null}
             {outcome ? <Markdown text={`## 最终结果\n\n${outcome}`} /> : null}
             {rootCause ? <Markdown text={`## 根因分析\n\n${rootCause}`} /> : null}
             {remediation ? <Markdown text={`## 修复建议\n\n${remediation}`} /> : null}
