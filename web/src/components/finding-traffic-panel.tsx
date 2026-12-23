@@ -129,7 +129,7 @@ export function FindingTrafficPanel({
                 size="sm"
                 onClick={() => {
                   seedFromEvidence({ method: "GET", url: "", headersText: "", body: "" });
-                  router.push("/function/traffic?tab=repeater");
+                  router.push("/function/traffic/?tab=repeater");
                 }}
               >
                 打开请求重发

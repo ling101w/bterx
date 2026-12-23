@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 
 import { ActivityIcon, RepeatIcon } from "lucide-react";
 
@@ -14,11 +14,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type TrafficTab = "history" | "repeater";
 
+function normalizeTrafficTab(raw: string | null): TrafficTab {
+  return raw === "repeater" ? "repeater" : "history";
+}
+
 function TrafficPageInner() {
   const searchParams = useSearchParams();
-  const router = useRouter();
   const tabParam = searchParams.get("tab");
-  const activeTab: TrafficTab = tabParam === "repeater" ? "repeater" : "history";
+  const [activeTab, setActiveTab] = React.useState<TrafficTab>(() => normalizeTrafficTab(tabParam));
+
+  React.useEffect(() => {
+    setActiveTab(normalizeTrafficTab(tabParam));
+  }, [tabParam]);
 
   const { workspace, hydrate } = useRepeaterStore();
   React.useEffect(() => {
@@ -26,25 +33,26 @@ function TrafficPageInner() {
   }, [hydrate]);
   const repeaterCount = workspace?.tabs.length ?? 0;
 
-  const switchTab = React.useCallback(
-    (next: string) => {
-      const target: TrafficTab = next === "repeater" ? "repeater" : "history";
-      router.replace(target === "repeater" ? "/function/traffic?tab=repeater" : "/function/traffic", {
-        scroll: false,
-      });
-    },
-    [router],
-  );
+  const switchTab = React.useCallback((next: string) => {
+    const target = normalizeTrafficTab(next);
+    setActiveTab(target);
+    if (typeof window !== "undefined") {
+      const nextUrl = target === "repeater" ? "/function/traffic/?tab=repeater" : "/function/traffic/";
+      if (window.location.pathname + window.location.search !== nextUrl) {
+        window.history.replaceState(window.history.state, "", nextUrl);
+      }
+    }
+  }, []);
 
   return (
     <Tabs value={activeTab} onValueChange={switchTab} className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
         <TabsList>
-          <TabsTrigger value="history" className="gap-1.5">
+          <TabsTrigger value="history" className="gap-1.5" onClick={() => switchTab("history")}>
             <ActivityIcon className="size-3.5" />
             流量记录
           </TabsTrigger>
-          <TabsTrigger value="repeater" className="gap-1.5">
+          <TabsTrigger value="repeater" className="gap-1.5" onClick={() => switchTab("repeater")}>
             <RepeatIcon className="size-3.5" />
             请求重发
             {repeaterCount > 0 ? (

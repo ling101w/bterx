@@ -365,7 +365,7 @@ export function TrafficHistory({
         toast.success(`已送入 ${imported} 条请求，可编辑后发送`);
         setSelected(null);
         if (onOpenRepeater) onOpenRepeater();
-        else router.push("/function/traffic?tab=repeater");
+        else router.push("/function/traffic/?tab=repeater");
       }
     } finally {
       importLock.current = false;
