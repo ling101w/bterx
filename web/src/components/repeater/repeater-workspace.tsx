@@ -55,7 +55,7 @@ function statusColor(status: number) {
   return "text-muted-foreground";
 }
 
-export function RepeaterWorkspace() {
+export function RepeaterWorkspace({ embedded = false }: { embedded?: boolean }) {
   const store = useRepeaterStore();
   const { workspace, hydrate } = store;
   const [rename, setRename] = React.useState<{ kind: "tab" | "group"; id: string; name: string } | null>(null);
@@ -75,7 +75,14 @@ export function RepeaterWorkspace() {
   }
 
   return (
-    <div className="flex min-h-[calc(100dvh-7rem)] min-w-0 flex-col gap-2 xl:h-[calc(100dvh-8rem)] xl:min-h-[600px]">
+    <div
+      className={cn(
+        "flex min-w-0 flex-col gap-2",
+        embedded
+          ? "min-h-[calc(100dvh-11rem)] xl:h-[calc(100dvh-11.5rem)] xl:min-h-[540px]"
+          : "min-h-[calc(100dvh-7rem)] xl:h-[calc(100dvh-8rem)] xl:min-h-[600px]",
+      )}
+    >
       <div className="flex flex-wrap items-center gap-2 border-b pb-2">
         <div className="min-w-0">
           <h1 className="font-semibold text-lg tracking-tight">请求重发</h1>

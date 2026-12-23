@@ -197,7 +197,7 @@ export function InlinePacketCard({
         ),
         { findingId, bindingId: detail.binding.id },
       );
-      router.push("/function/repeater");
+      router.push("/function/traffic?tab=repeater");
     } catch (e) {
       toast.error(`送入请求重发失败：${(e as Error).message}`);
     }

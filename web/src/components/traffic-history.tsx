@@ -114,7 +114,13 @@ const SORT_STORAGE_KEY = "traffic-sort";
 // which the backend reads as either an exact code or an "Nxx" class band.
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
-export function TrafficHistory({ taskId }: { taskId?: string }) {
+export function TrafficHistory({
+  taskId,
+  onOpenRepeater,
+}: {
+  taskId?: string;
+  onOpenRepeater?: () => void;
+}) {
   const taskScoped = Boolean(taskId);
   const [selectedFlows, setSelectedFlows] = React.useState<Map<string, TrafficExchange>>(() => new Map());
   const router = useRouter();
@@ -358,7 +364,8 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
       if (imported) {
         toast.success(`已送入 ${imported} 条请求，可编辑后发送`);
         setSelected(null);
-        router.push("/function/repeater");
+        if (onOpenRepeater) onOpenRepeater();
+        else router.push("/function/traffic?tab=repeater");
       }
     } finally {
       importLock.current = false;

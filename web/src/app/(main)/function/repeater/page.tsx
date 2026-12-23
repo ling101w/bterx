@@ -1,7 +1,13 @@
 "use client";
 
-import { RepeaterWorkspace } from "@/components/repeater/repeater-workspace";
+import * as React from "react";
 
-export default function RepeaterPage() {
-  return <RepeaterWorkspace />;
+import { useRouter } from "next/navigation";
+
+export default function RepeaterRedirectPage() {
+  const router = useRouter();
+  React.useEffect(() => {
+    router.replace("/function/traffic?tab=repeater");
+  }, [router]);
+  return null;
 }

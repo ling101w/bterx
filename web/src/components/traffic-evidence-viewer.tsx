@@ -102,7 +102,7 @@ export function TrafficEvidenceViewer({
       ),
       { findingId, bindingId: detail.binding.id },
     );
-    router.push("/function/repeater");
+    router.push("/function/traffic?tab=repeater");
   }
 
   return (
