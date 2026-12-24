@@ -198,8 +198,15 @@ func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string
 	if objs, err := deps.PG.ListUncleanedObjectExperiments(ctx, deps.TaskID); err == nil && len(objs) > 0 {
 		parts = append(parts, fmt.Sprintf("有 %d 个未清理活体测试对象（写修改类越权前调 object_lease_acquire，完结调 object_lease_restore）", len(objs)))
 	}
-	if mem, err := deps.PG.GetProjectMemory(ctx, fmt.Sprintf("task:%d", deps.TaskID)); err == nil && mem != nil && (strings.TrimSpace(mem.Preferences) != "" || strings.TrimSpace(mem.Notes) != "") {
-		parts = append(parts, fmt.Sprintf("存在项目长期记忆(rev %d，INV-008 reference_only，调 project_memory_read 按需查证)", mem.Revision))
+	if mem, err := deps.PG.GetProjectMemory(ctx, fmt.Sprintf("task:%d", deps.TaskID)); err == nil && mem != nil {
+		pref := strings.TrimSpace(mem.Preferences)
+		notes := strings.TrimSpace(mem.Notes)
+		if pref != "" {
+			parts = append(parts, fmt.Sprintf("项目短偏好（rev %d，INV-008 reference_only 仅作查证/策略参考）：%s", mem.Revision, truncateRunes(pref, 400)))
+		}
+		if notes != "" {
+			parts = append(parts, fmt.Sprintf("存在项目长期技术笔记(rev %d，INV-008 reference_only，调 project_memory_read 按需查证)", mem.Revision))
+		}
 	}
 	if sugs, err := deps.PG.ListWorkbenchSuggestions(ctx, deps.TaskID, "pending"); err == nil && len(sugs) > 0 {
 		parts = append(parts, fmt.Sprintf("工作台有 %d 条待跟进人工/协同建议", len(sugs)))

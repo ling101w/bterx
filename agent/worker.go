@@ -533,10 +533,12 @@ func workerTrafficBlock(recording bool) string {
 		return "\n\n**全量流量录制与查询工具（默认开启，可在设置切换）**：\n" +
 			"- **默认全量自动录包**：当前任务所有 HTTP/HTTPS 探测请求会自动经录制代理留痕并已配置信任 CA（`curl`/`python3` 无需额外传 `-x/-k`）。\n" +
 			"- **直连但仍留证（禁止 `--noproxy '*'` 漏包）**：若上游出口代理过慢或被目标 WAF 拦截（如 403/EOF）需要直连目标，**切勿用 `--noproxy '*'` 或清空 `proxies={}` 绕开录包**，请改用 `bterx-capture-direct <命令>` 或代理 `$ARTEX_DIRECT_RECORD_PROXY`（直连目标出网、同时完整录包供报告自动绑定证据）。\n" +
+			"- **脚本透明身份与加签（零明文凭据）**：若工作台已配密封身份或加签器，在 `curl`/`python3` 请求走录包代理时附加请求头 `X-Bterx-Identity: <taskID>:<context_id>` 和/或 `X-Bterx-Mutator: <taskID>:<mutator_id>`，代理会自动剥离控制头、注入凭据/重算签名并在归档前脱敏，脚本中无需也禁止硬编码明文 Cookie/密钥。\n" +
 			"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 	}
 	return "\n\n**按需流量留证与查询工具（全量录包已在设置中关闭）**：\n" +
 		"- **默认直连 / 按需留证（`bterx-capture` / `bterx-capture-direct`）**：常规探测直接运行；需要把关键基线/利用请求落盘留证时，在命令前加 `bterx-capture `（走上游出口+录包）或 `bterx-capture-direct `（直连目标+录包，适合上游代理被 WAF 拦截时；也可用 `$ARTEX_RECORD_PROXY` / `$ARTEX_DIRECT_RECORD_PROXY` / `$ARTEX_RECORD_CA`）。\n" +
+		"- **脚本透明身份与加签（零明文凭据）**：走录包代理发请求时可附带 `X-Bterx-Identity: <taskID>:<context_id>` 和/或 `X-Bterx-Mutator: <taskID>:<mutator_id>`，由代理透明注入密封凭据/重算签名并在归档前脱敏。\n" +
 		"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
 }
 
@@ -591,6 +593,17 @@ func workerKnowledgeAndWordlistsNote(dataDir string) string {
 		return ""
 	}
 	return "\n**已挂载只读参考路径（白名单放行）**：" + strings.Join(parts, "；")
+}
+
+func workerSRCPrimitivesNote(hasSRCTools bool) string {
+	if !hasSRCTools {
+		return ""
+	}
+	return "\n\n## SRC 专项原语路由（经 `bterx_tools_discover` → `bterx_tools_call` 按需调用）" +
+		"\n- **多身份越权 / IDOR 对比**：已配密封身份时优先调 `identity_diff`（传 URL 与多个 `identities`，自动做去噪 JSON 结构差分与登录壳识别），替代手工拼装多套 Cookie。" +
+		"\n- **并发竞态 / 限次绕过 / 双花**：优先调 `race_probe`（2～20 并发末字节同步屏障 / HTTP/2 单连接屏障 + Body 去噪聚类），勿用普通非同步并发脚本冒充竞态。" +
+		"\n- **盲打外带（盲 SSRF / XXE / 盲 RCE / 盲注）**：先调 `oast_allocate` 领带签名回调地址，发探测包后调 `oast_poll` 查真实回调。" +
+		"\n- **受控单步发包 / 脏对象 / 覆盖率**：需自动带密封身份、动态加签且跨源跳转防凭据泄露时调 `http_send`；修改共享业务对象前调 `object_lease_acquire`、测完调 `object_lease_restore`；完成关键路由实测后调 `coverage_record` 登记 `verified` 证据。"
 }
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
@@ -887,6 +900,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		displayProxy = recordAddr
 	}
 	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir) +
+		workerSRCPrimitivesNote(activeSRCDeps != nil) +
 		workerAvailableCLIHintWithSRC(w.workDir, w.containerMgr != nil && w.containerMgr.Enabled(), activeSRCDeps != nil)
 	if constraintText != "" {
 		sysBody += constraintText // 操作约束(若有)注入系统提示,worker 执行时严格遵守

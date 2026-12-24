@@ -17,6 +17,21 @@ func TestWorkerCLIHintSurfacesSRCDiscoveryGateway(t *testing.T) {
 			t.Fatalf("expected %q in worker SRC hint, got:\n%s", want, withSRC)
 		}
 	}
+	if got := workerSRCPrimitivesNote(false); got != "" {
+		t.Fatalf("expected empty primitives note when SRC tools off, got %q", got)
+	}
+	note := workerSRCPrimitivesNote(true)
+	for _, want := range []string{"identity_diff", "race_probe", "oast_allocate", "oast_poll", "http_send", "object_lease_acquire", "coverage_record"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("expected %q in worker SRC primitives note, got:\n%s", want, note)
+		}
+	}
+	tb := workerTrafficBlock(true)
+	for _, want := range []string{"X-Bterx-Identity", "X-Bterx-Mutator"} {
+		if !strings.Contains(tb, want) {
+			t.Fatalf("expected %q in workerTrafficBlock, got:\n%s", want, tb)
+		}
+	}
 }
 
 func TestBuildSRCWorkbenchIndexesZeroWasteWhenUnconfigured(t *testing.T) {

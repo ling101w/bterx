@@ -182,13 +182,24 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 	}
 
 	// 8. Verify Worker & Planner dynamic SRC workbench awareness indexes surface
-	// safe identity/coverage metadata without leaking plaintext cookies.
-	wIdx := agent.BuildWorkerSRCWorkbenchIndex(context.Background(), ts.workerSRCToolDeps(task.ID))
-	if !strings.Contains(wIdx, "user_a(member)") || !strings.Contains(wIdx, "bterx_tools_discover") {
-		t.Fatalf("expected worker SRC index to advertise configured identity and discovery gateway, got:\n%s", wIdx)
+	// safe identity/coverage/preferences metadata without leaking plaintext cookies.
+	rec = doJSON("POST", "/api/project-memory", map[string]any{
+		"scope_key":   "task:" + tid,
+		"task_id":     task.ID,
+		"mode":        "replace",
+		"preferences": "单主机并发<=5，优先测多租户越权",
+		"notes":       "登录网关走 /oauth/cb",
+		"updated_by":  "operator",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("save project memory failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(wIdx, "top_secret_cookie_value") || strings.Contains(wIdx, "secret_jwt_xyz") {
-		t.Fatalf("worker SRC index must NEVER leak plaintext secrets: %s", wIdx)
+	wIdx := agent.BuildWorkerSRCWorkbenchIndex(context.Background(), ts.workerSRCToolDeps(task.ID))
+	if !strings.Contains(wIdx, "user_a(member)") || !strings.Contains(wIdx, "bterx_tools_discover") || !strings.Contains(wIdx, "单主机并发<=5") {
+		t.Fatalf("expected worker SRC index to advertise configured identity, inline preferences, and discovery gateway, got:\n%s", wIdx)
+	}
+	if strings.Contains(wIdx, "top_secret_cookie_value") || strings.Contains(wIdx, "secret_jwt_xyz") || strings.Contains(wIdx, "/oauth/cb") {
+		t.Fatalf("worker SRC index must NEVER leak plaintext secrets or inline long notes: %s", wIdx)
 	}
 	pSum := agent.BuildPlannerSRCWorkbenchSummary(context.Background(), ts.m.pg, task.ID)
 	if !strings.Contains(pSum, "user_a(member)") || !strings.Contains(pSum, "SRC 细粒度覆盖率") {
