@@ -1430,13 +1430,21 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		}
 	}
 	assetBriefExcerpt := ""
-	if strings.TrimSpace(runDir) != "" && len(intentAssets) > 0 {
+	if len(intentAssets) > 0 {
 		aids := make([]int64, 0, len(intentAssets))
 		for aid := range intentAssets {
 			aids = append(aids, aid)
 		}
 		sort.Slice(aids, func(i, j int) bool { return aids[i] < aids[j] })
-		assetBriefExcerpt = RenderAssetBriefsExcerpt(filepath.Dir(filepath.Clean(runDir)), aids, 2000)
+		taskDir := ""
+		if strings.TrimSpace(runDir) != "" {
+			taskDir = filepath.Dir(filepath.Clean(runDir))
+		}
+		var curID int64
+		if intent != nil {
+			curID = intent.ID
+		}
+		assetBriefExcerpt = RenderProjectedAssetBriefs(ts, taskDir, aids, curID, 2000)
 	}
 
 	hasScopeAnchor := intent != nil && (len(intentAssets) > 0 || len(yielded) > 0 || len(parents) > 0)
@@ -1466,7 +1474,7 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 	)
 	var localFindings []*db.Node
 	for _, n := range findings {
-		if n == nil || n.State == "retracted" {
+		if n == nil || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || n.State == "false_positive" {
 			continue
 		}
 		if inScope(n) && len(localFindings) < maxLocalFindings {
@@ -1480,7 +1488,7 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		localFactCap = maxFallbackFacts
 	}
 	for _, n := range facts {
-		if n == nil || n.State == "retracted" || isAssetTriagePayload(n.Payload) {
+		if n == nil || n.State == db.StateOrigin || n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded || n.State == db.StateIntentDeleted || isAssetTriagePayload(n.Payload) {
 			continue
 		}
 		if inScope(n) {

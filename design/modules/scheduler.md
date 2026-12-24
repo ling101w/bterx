@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-驱动单个任务的完整生命周期：协调 Planner 唤醒节流、多 Worker 并发领取、双车道同 Host 互斥、WAF 冷却避让、零成本运行期遥测、协调者容错暂停、孤儿意图自愈、后台冷图分批压缩、跨 Go Agent 与 Pi Worker 的统一并发限流与故障转移。
+驱动单个任务的完整生命周期：协调 Planner 唤醒节流、多 Worker 默认并发领取与按需显式互斥（`host_lock` / `resource_key`）、WAF 冷却避让、零成本运行期遥测、协调者容错暂停、孤儿意图自愈、后台冷图分批压缩、跨 Go Agent 与 Pi Worker 的统一并发限流与故障转移。
 
 ## 2. 输入与事件源
 
@@ -12,10 +12,10 @@
 
 ## 3. 核心调度机制
 
-1. **双车道领取与 WAF 冷却（`Engine.claimNext`）**：
-   - `lane="recon"`：默认不加 Host 锁，可跨多资产并行铺开；
-   - `lane="deep"`：默认 `host_lock=true`，自动解析并锁定关联主机及源站 IP，防止同主机多路撞车互踢登录态或重复报洞；
-   - **WAF 冷却避让**：单主机连续命中 ≥3 次 429/WAF 信号时，自动触发 5 分钟 Host 级冷却，`claimNext` 暂避该主机。
+1. **默认并发领取、按需显式锁与 WAF 冷却（`Engine.claimNext`）**：
+   - **取消双车道默认整机锁**：`lane="deep"` 不再默认设置 `host_lock=true`，单一大站的多模块深挖默认放开并发，避免多 Worker 退化为单线程空转（旧 `lane` 字段保持向后兼容解析）；
+   - **按需显式互斥（Opt-In Lock）**：仅当意图显式声明 `host_lock: true`（整机独占，自动解析并锁定关联主机及源站 IP）或显式声明细粒度 `resource_key`（如 `session:admin`、`object:order-1`，经 `activeLockedResources` 互斥）时才加硬锁；
+   - **三层分工协同**：防 WAF/限流炸站交给内存探针 + 5 分钟 Host 级 WAF 冷却（单主机连续命中 ≥3 次 429/WAF 信号触发）+ 穿透 Quiet Gate 唤醒 Planner；防重复测试与测试数据污染交给 `coverage_key`、`coverage_items` 与 `object_experiments`。
 2. **单目标开路种子意图与短天花板（`seed_first_intent`）**：
    - **工作方式**：默认建任务时，若目标是单个站点/单道题（描述+目标中不足 2 个独立域名/IP），系统自动直接创建 1 条“开路种子意图（`seed=true`）”，让 Worker 跳过首轮 Planner 等待立即开始摸底；若检测到 ≥2 个独立主机/IP 的多资产清单，则自动关闭该开关，交由 Planner 首轮直接并行拆分多条任务线（调用方显式传 `true`/`false` 时严格按传参生效）；
    - **短天花板保护**：开路种子意图强制绑定 `tool_budget=100`、`run_seconds=900`（15 分钟硬墙钟上限）且禁止自动续租（`0` 次），确保摸底后按时交棒给 Planner 统筹后续多路攻坚，不会单路死磕。
@@ -56,7 +56,7 @@
 | 冷图后台快模型分批压缩 | `agent/compaction.go`, `server/task_llm.go` | `Compactor`, `fastFallbackProvider`, `maxBlocksPerRun`(6), `blockTimeout`(90s) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | 统一 Profile 并发限流与 Pi 本地代理 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `db/config.go` | `RequestLimiter.Configure`, `Acquire`, `releaseOnCloseBody`, `llmConcurrencyGate.WaitPacing`, `piLLMProxy.acquireSlot` |
-| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v18` |
+| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v19`, `planner_prompt_src_commander_v12` |
 | 通用重试、看门狗与原子续时硬顶 | `server/llmretry.go`, `server/watchdog.go`, `server/engine_timeout.go`, `db/tasks.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent`, `MaxDeadlineExtensionCap`, `reserveDeadlineExtension`, `clearDeadlineExtensions` |
 
 ## 6. 关联约束

@@ -61,21 +61,37 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 }
 
 func TestNormalizeIntentLaneAndCheckInMinutes(t *testing.T) {
+	// Deep tier/lane is unlocked by default (concurrency open unless host_lock=true is explicitly passed).
 	lane, lock, err := NormalizeIntentLane("", BudgetTierDeep, nil)
-	if err != nil || lane != LaneDeep || !lock {
-		t.Fatalf("deep tier default = (%q,%v,%v), want (deep,true,nil)", lane, lock, err)
+	if err != nil || lane != LaneDeep || lock {
+		t.Fatalf("deep tier default = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
+	}
+	lane, lock, err = NormalizeIntentLane(LaneDeep, "", nil)
+	if err != nil || lane != LaneDeep || lock {
+		t.Fatalf("deep lane default = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
 	}
 	lane, lock, err = NormalizeIntentLane("", BudgetTierQuick, nil)
 	if err != nil || lane != LaneRecon || lock {
 		t.Fatalf("quick tier default = (%q,%v,%v), want (recon,false,nil)", lane, lock, err)
 	}
+	tr := true
+	lane, lock, err = NormalizeIntentLane(LaneDeep, "", &tr)
+	if err != nil || lane != LaneDeep || !lock {
+		t.Fatalf("explicit host_lock=true = (%q,%v,%v), want (deep,true,nil)", lane, lock, err)
+	}
 	f := false
 	lane, lock, err = NormalizeIntentLane(LaneDeep, "", &f)
 	if err != nil || lane != LaneDeep || lock {
-		t.Fatalf("explicit host_lock=false override = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
+		t.Fatalf("explicit host_lock=false = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
 	}
 	if _, _, err := NormalizeIntentLane("invalid", "", nil); err == nil {
 		t.Fatal("expected invalid lane to error")
+	}
+	if rk := NormalizeResourceKey("  Session:Admin-1  "); rk != "session:admin-1" {
+		t.Fatalf("NormalizeResourceKey = %q, want session:admin-1", rk)
+	}
+	if rk := NormalizeResourceKey(strings.Repeat("a", 200)); len([]rune(rk)) != MaxResourceKeyRunes {
+		t.Fatalf("NormalizeResourceKey cap len = %d, want %d", len([]rune(rk)), MaxResourceKeyRunes)
 	}
 	if m, err := NormalizeCheckInMinutes(20); err != nil || m != 20 {
 		t.Fatalf("valid check_in_minutes=20 failed: %d %v", m, err)
@@ -261,9 +277,9 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 		t.Fatalf("ProveGoal must reject asset_triage node #%d, got err=%v res=%+v", id2, err, proofRes)
 	}
 
-	// 4. add_intent with lane=deep and check_in_minutes=20 persists cleanly.
+	// 4. add_intent with lane=deep defaults host_lock off, and persists optional resource_key + check_in_minutes cleanly.
 	addRes, err := ts.addIntent().Call(t.Context(), json.RawMessage(fmt.Sprintf(
-		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","budget_tier":"deep","check_in_minutes":20}`,
+		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","budget_tier":"deep","resource_key":"Session:PayAdmin","check_in_minutes":20}`,
 		aHigh,
 	)), nil)
 	if err != nil || addRes.IsError {
@@ -281,7 +297,7 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 	if err := json.Unmarshal(node.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["lane"] != LaneDeep || payload["host_lock"] != true || int(payload["check_in_minutes"].(float64)) != 20 {
+	if payload["lane"] != LaneDeep || payload["host_lock"] == true || payload["resource_key"] != "session:payadmin" || int(payload["check_in_minutes"].(float64)) != 20 {
 		t.Fatalf("unexpected persisted SRC intent payload: %+v", payload)
 	}
 

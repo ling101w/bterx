@@ -761,7 +761,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v18"
+	const flag = "src_planner_funnel_v19"
 	var disabledReviewers, deletedTools int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		if err := tx.AddAgentToToolBinding("planner", []string{
@@ -1100,7 +1100,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPrompt("planner_prompt_src_commander_v11", "planner", "精简重构+克制降级去重+深度优先+否定复核上界,一次性")
+	s.reseedBuiltinPrompt("planner_prompt_src_commander_v12", "planner", "取消双车道默认整机锁，改为默认并发与按需显式 host_lock/resource_key,一次性")
 }
 
 // reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论

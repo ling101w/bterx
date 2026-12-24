@@ -71,6 +71,7 @@ type intentTelemetry struct {
 	worker                 string
 	lane                   string
 	hostLock               bool
+	resourceKey            string
 	targetHost             string
 	lockedHosts            []string
 	pinnedProfileID        int64
@@ -154,6 +155,21 @@ func intentSchedulingMeta(intent *db.Node) (lane string, hostLock bool, targetHo
 		checkInMin = mins
 	}
 	return lane, hostLock, targetHost, checkInMin
+}
+
+// intentResourceKey extracts the optional opt-in fine-grained mutual-exclusion
+// lock key (`resource_key`) from an intent's JSON payload. Empty means unlocked.
+func intentResourceKey(intent *db.Node) string {
+	if intent == nil || len(intent.Payload) == 0 {
+		return ""
+	}
+	var p struct {
+		ResourceKey string `json:"resource_key"`
+	}
+	if json.Unmarshal(intent.Payload, &p) != nil {
+		return ""
+	}
+	return agent.NormalizeResourceKey(p.ResourceKey)
 }
 
 func normalizeHostString(raw string) string {
@@ -269,6 +285,15 @@ func (tm *intentTelemetry) setLockedHosts(hosts []string) {
 	if tm.targetHost == "" && len(norm) > 0 {
 		tm.targetHost = norm[0]
 	}
+	tm.mu.Unlock()
+}
+
+func (tm *intentTelemetry) setResourceKey(key string) {
+	if tm == nil {
+		return
+	}
+	tm.mu.Lock()
+	tm.resourceKey = agent.NormalizeResourceKey(key)
 	tm.mu.Unlock()
 }
 

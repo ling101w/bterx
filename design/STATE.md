@@ -2,7 +2,7 @@
 
 - **当前开发基线**：双轨演进至 `design-v2.8`
   - 基线分支 `fix/v2.6-hardening-and-cleanup`（`design-v2.8.0-6a2f16b`）：补齐 6 项纯 Go 核心能力（审批冻结墙钟、不可伪造 `artifact_id`/`traffic_id` 溯源、探索图 6 项治理、一手证据透视 `peek_intent_evidence` + 盲点破局官、宿主机共享 15,452 篇离线知识库 + `cmd/kb-sync` + 秒级索引、确认漏洞动态脱敏经验沉淀）
-  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8-290093e`，PG 迁移标志 `src_planner_funnel_v18`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力（含 4-Agent SRC 工作台感知、Worker 场景化路由与代理头指引、只读离线知识库前端浏览器 `/system/knowledge`）
+  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.1`，PG 迁移标志 `src_planner_funnel_v19` / `planner_prompt_src_commander_v12`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并落地 `CHG-008`（取消 `deep` 默认整机锁改为按需 `host_lock`/`resource_key`、补全 19 个 Worker 懒加载 SRC 工具含 `ws_probe`/`mutator_*`/`openapi_*`/`graphql_*`、升级同资产跨轮交接为 PG 实时投影 + 防静默截断）
 - **最后更新**：2026-12-24
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -12,10 +12,10 @@
 
 | 维度 | 当前状态 | 说明 |
 |---|---|---|
-| Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v28_test` 上 `go test -p 1 -race -count=1 ./...` 23/23 含测试包全绿（0 failures，0 data races）；后续 `7ce496a` / `55f7628` / `290093e` 均通过 `./agent/...` 与 `./server/...` PG `-race` 回归；新增关键写路径无静默 `_ =` 吞错 |
+| Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v28_fix_test` 上 `go test -p 1 -race -count=1 ./agent/... ./server/...` 全绿（`agent` 22.6s、`server` 87.1s，0 failures，0 data races，含 `CHG-008` 按需锁/懒加载工具/PG实时投影新测试）；基线 23/23 包全绿 |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit && npm run build:static` 35/35 静态页全绿通过（含 `/system/knowledge` 只读知识库浏览器与 `SrcWorkbenchTab`） |
-| 嵌入式单二进制（`INV-012`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8-290093e' -o artex ./cmd/artex` 编译成功；实测 `/`、`/function/tasks/detail/` 与 `/system/knowledge/` 均返回 HTTP `200` |
-| 本机 / 远端实例升级部署 | `双入口已部署` | 蓝旭服务器（`lanxu-cf`）已双入口并行运行：主入口 `https://artex.nenuctf.pw`（`18919`）稳定运行原版 `design-v2.8.0-6a2f16b`；独立预览实例 `bterx-v28-src.service`（`18929`，独立克隆库 `bterx_v28_src_preview`，代理端口 `18930`，预埋 `artex2.nenuctf.pw` 路由）运行 `design-v2.8-290093e` |
+| 嵌入式单二进制（`INV-012`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.1' -o artex ./cmd/artex` 编译成功 |
+| 本机 / 远端实例升级部署 | `预览实例待热更` | 蓝旭服务器（`lanxu-cf`）双入口运行中：主入口 `https://artex.nenuctf.pw`（`18919`）稳定运行原版 `design-v2.8.0-6a2f16b`；预览实例 `18929` 当前运行 `290093e`（本次 `CHG-008` 改动尚未推送热更至 `18929`） |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）

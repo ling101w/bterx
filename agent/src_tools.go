@@ -37,7 +37,7 @@ type SRCToolDeps struct {
 func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 	var tools []actool.CoreTool
 
-	// 1. traffic-exploit: managed http_send + synchronized race_probe + OAST
+	// 1. traffic-exploit: managed http_send + synchronized race_probe + ws_probe + OAST
 	tools = append(tools, NewHTTPSendTool(HTTPSendDeps{
 		ProxyURL: deps.ProxyAddrFn,
 		ResolveIdentity: func(contextID string) (*vault.SessionJar, error) {
@@ -58,26 +58,41 @@ func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 			return deps.ResolveMutator(context.Background(), mutatorID)
 		},
 	}))
-	tools = append(tools, newRaceProbeTool(deps))
+	tools = append(tools, newRaceProbeTool(deps), newWSProbeTool(deps))
 	if deps.OAST != nil {
 		tools = append(tools, newOASTAllocateTool(deps), newOASTPollTool(deps))
 	}
 
-	// 2. identity: zero-secret identity list + live multi-identity diff
+	// 2. surface-ingest: OpenAPI shadow-API diff + GraphQL/gRPC schema & BFLA matrix
+	tools = append(tools,
+		newOpenAPIIngestTool(deps),
+		newOpenAPICompareTool(),
+		newGraphQLGRPCIngestTool(deps),
+		newGraphQLBFLAMatrixTool(),
+	)
+
+	// 3. identity + mutators + coverage-objects + memory-intel
 	if deps.PG != nil {
-		tools = append(tools, newIdentityListTool(deps), newIdentityDiffTool(deps))
-		// 3. coverage-objects: coverage audit/record + live object lease/restore
+		tools = append(tools,
+			newIdentityListTool(deps),
+			newIdentityDiffTool(deps),
+			newMutatorListTool(deps),
+		)
+		// coverage-objects: coverage audit/record + live object lease/restore
 		tools = append(tools,
 			newCoverageAuditTool(deps),
 			newCoverageRecordTool(deps),
 			newObjectLeaseAcquireTool(deps),
 			newObjectLeaseRestoreTool(deps),
 		)
-		// 4. memory-intel: persistent company/project memory (INV-008 reference_only)
+		// memory-intel: persistent company/project memory (INV-008 reference_only)
 		tools = append(tools, newProjectMemoryReadTool(deps), newProjectMemorySaveTool(deps))
 	}
+	if deps.PG != nil || deps.ResolveMutator != nil {
+		tools = append(tools, newMutatorTestTool(deps))
+	}
 
-	// 5. reports-retest: deterministic FIRST CVSS 3.1 calculator
+	// 4. reports-retest: deterministic FIRST CVSS 3.1 calculator
 	tools = append(tools, NewCVSSEvaluateTool())
 
 	return tools
@@ -824,6 +839,449 @@ func newCVSSEvaluateTool() actool.CoreTool {
 			b, _ := json.MarshalIndent(map[string]any{
 				"cvss":      res,
 				"effective": eff,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newWSProbeTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "ws_probe",
+		Description: "有界 WebSocket / SSE 流式协议探测工具：支持透明注入密封身份（输出自动脱敏）、发送 WS 消息帧、SSE Last-Event-ID 断线续传重放，返回握手状态、帧序列与断连缺口。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"protocol":        map[string]any{"type": "string", "enum": []any{"ws", "sse"}, "description": "协议类型：ws 或 sse"},
+				"url":             map[string]any{"type": "string", "description": "完整目标 ws:// / wss:// / http(s):// URL"},
+				"headers":         map[string]any{"type": "object", "description": "可选自定义请求头"},
+				"send_messages":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "仅 WS：握手后依次发送的消息帧"},
+				"last_event_id":   map[string]any{"type": "string", "description": "仅 SSE：重连续传用的 Last-Event-ID"},
+				"max_frames":      map[string]any{"type": "integer", "description": "最多捕获帧数（1~64，默认 16）"},
+				"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数（1~60，默认 10）"},
+				"identity_id":     map[string]any{"type": "string", "description": "可选：注入的密封身份 context_id"},
+			},
+			"required": []any{"protocol", "url"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				traffic.StreamProbeRequest
+				IdentityID string `json:"identity_id"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid ws_probe args: " + err.Error()), nil
+			}
+			sReq := args.StreamProbeRequest
+			sReq.IdentityID = strings.TrimSpace(args.IdentityID)
+			if sReq.IdentityID != "" {
+				if deps.ResolveJar == nil {
+					return actool.Errorf("identity vault unavailable"), nil
+				}
+				jar, err := deps.ResolveJar(ctx, sReq.IdentityID)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("resolve identity %q failed: %v", sReq.IdentityID, err)), nil
+				}
+				sReq.Identity = jar
+			}
+			res, err := traffic.ProbeProtocolStream(ctx, sReq)
+			if err != nil {
+				return actool.Errorf("ws_probe failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newMutatorListTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "mutator_list",
+		Description: "列出当前任务已配置的动态加签器元数据（零明文密钥；配合 http_send 的 mutator_id 或代理头 X-Bterx-Mutator 使用）。",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			rows, err := deps.PG.ListTaskMutators(ctx, deps.TaskID)
+			if err != nil {
+				return actool.Errorf("mutator_list failed: " + err.Error()), nil
+			}
+			out := make([]map[string]any, 0, len(rows))
+			for _, r := range rows {
+				out = append(out, map[string]any{
+					"mutator_id":         r.MutatorID,
+					"name":               r.Name,
+					"mode":               r.Mode,
+					"has_sealed_secrets": strings.TrimSpace(r.SealedSecrets) != "",
+					"updated_at":         r.UpdatedAt,
+				})
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"task_id":  deps.TaskID,
+				"count":    len(out),
+				"mutators": out,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newMutatorTestTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "mutator_test",
+		Description: "离线干跑指定动态加签器（纯 Go goja 1s 沙箱，不发真实网络包，输出自动打码全部密钥），用于验证签名头/参数改写是否符合预期。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"mutator_id": map[string]any{"type": "string", "description": "加签器 mutator_id（先用 mutator_list 查询）"},
+				"method":     map[string]any{"type": "string", "description": "HTTP 方法，默认 GET"},
+				"url":        map[string]any{"type": "string", "description": "目标请求 URL"},
+				"headers":    map[string]any{"type": "object", "description": "可选原始请求头"},
+				"body":       map[string]any{"type": "string", "description": "可选原始请求体"},
+			},
+			"required": []any{"mutator_id", "url"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				MutatorID string            `json:"mutator_id"`
+				Method    string            `json:"method"`
+				URL       string            `json:"url"`
+				Headers   map[string]string `json:"headers"`
+				Body      string            `json:"body"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid mutator_test args: " + err.Error()), nil
+			}
+			mid := strings.TrimSpace(args.MutatorID)
+			if mid == "" || strings.TrimSpace(args.URL) == "" {
+				return actool.Errorf("mutator_id and url are required"), nil
+			}
+			if deps.ResolveMutator == nil {
+				return actool.Errorf("mutator vault unavailable"), nil
+			}
+			mut, err := deps.ResolveMutator(ctx, mid)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("resolve mutator %q failed: %v", mid, err)), nil
+			}
+			method := strings.TrimSpace(args.Method)
+			if method == "" {
+				method = http.MethodGet
+			}
+			res, err := mut.DryRunTest(ctx, method, strings.TrimSpace(args.URL), args.Headers, []byte(args.Body))
+			if err != nil {
+				return actool.Errorf("mutator_test failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newOpenAPIIngestTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "openapi_ingest",
+		Description: "解析 OpenAPI 3.x / Swagger 2.0（JSON 或 YAML，强制拒绝外部 $ref 防 SSRF），提取路由/参数/鉴权声明，并可选择性回写 pending 覆盖率项。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"spec_text":     map[string]any{"type": "string", "description": "OpenAPI / Swagger 原始 JSON 或 YAML 文本"},
+				"seed_coverage": map[string]any{"type": "boolean", "description": "可选：是否将解析到的操作以 pending 状态写入覆盖率台账（默认 false）"},
+			},
+			"required": []any{"spec_text"},
+		},
+		ReadOnly: func(in json.RawMessage) bool {
+			var a struct {
+				SeedCoverage bool `json:"seed_coverage"`
+			}
+			_ = json.Unmarshal(in, &a)
+			return !a.SeedCoverage
+		},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				SpecText     string `json:"spec_text"`
+				SeedCoverage bool   `json:"seed_coverage"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid openapi_ingest args: " + err.Error()), nil
+			}
+			if len(args.SpecText) > 8<<20 {
+				return actool.Errorf("spec_text exceeds 8 MiB limit"), nil
+			}
+			doc, err := ParseOpenAPISpec([]byte(args.SpecText))
+			if err != nil {
+				return actool.Errorf("openapi_ingest failed: " + err.Error()), nil
+			}
+			seeded := 0
+			if args.SeedCoverage && deps.PG != nil && deps.TaskID > 0 {
+				for _, op := range doc.Operations {
+					it := &db.CoverageItem{
+						TaskID:        deps.TaskID,
+						Method:        op.Method,
+						RouteTemplate: op.PathTemplate,
+						State:         "pending",
+						SourceKind:    "openapi",
+					}
+					if deps.PG.UpsertCoverageItem(ctx, it) == nil {
+						seeded++
+					}
+				}
+			}
+			ops := doc.Operations
+			truncated := false
+			if len(ops) > 200 {
+				ops = ops[:200]
+				truncated = true
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"title":           doc.Title,
+				"version":         doc.Version,
+				"server_prefixes": doc.ServerPrefixes,
+				"status":          doc.Status,
+				"unresolved_refs": doc.UnresolvedRefs,
+				"operation_count": len(doc.Operations),
+				"truncated":       truncated,
+				"seeded_coverage": seeded,
+				"operations":      ops,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newOpenAPICompareTool() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "openapi_compare",
+		Description: "将 OpenAPI / Swagger 声明与实测观测到的 HTTP 流量比对，识别影子 API、未声明参数、鉴权漂移、未声明状态码与未探测操作（差异仅作高价值线索，不直接等同漏洞）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"spec_text": map[string]any{"type": "string", "description": "OpenAPI / Swagger 原始 JSON 或 YAML 文本"},
+				"observed": map[string]any{
+					"type":        "array",
+					"description": "观测到的 HTTP 请求数组，每项含 id/method/url/status_code/has_auth/query_keys/body_keys/resp_keys",
+					"items":       map[string]any{"type": "object"},
+				},
+			},
+			"required": []any{"spec_text"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				SpecText string                 `json:"spec_text"`
+				Observed []ObservedHTTPExchange `json:"observed"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid openapi_compare args: " + err.Error()), nil
+			}
+			if len(args.SpecText) > 8<<20 {
+				return actool.Errorf("spec_text exceeds 8 MiB limit"), nil
+			}
+			doc, err := ParseOpenAPISpec([]byte(args.SpecText))
+			if err != nil {
+				return actool.Errorf("openapi_compare parse failed: " + err.Error()), nil
+			}
+			diff := CompareOpenAPIWithTraffic(doc, args.Observed)
+			b, _ := json.MarshalIndent(map[string]any{
+				"spec_title":      doc.Title,
+				"spec_operations": len(doc.Operations),
+				"observed_count":  len(args.Observed),
+				"comparison":      diff,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newGraphQLGRPCIngestTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "graphql_grpc_ingest",
+		Description: "解析 GraphQL Introspection JSON 或 gRPC .proto 源码，提取 Query/Mutation/Subscription/RPC 操作清单，并可选回写 pending 覆盖率项。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"protocol":      map[string]any{"type": "string", "enum": []any{"graphql", "grpc"}, "description": "协议类型：graphql（默认）或 grpc"},
+				"payload":       map[string]any{"type": "string", "description": "GraphQL Introspection JSON 或 .proto 源码"},
+				"seed_coverage": map[string]any{"type": "boolean", "description": "可选：是否将提取到的操作写入覆盖率台账（默认 false）"},
+			},
+			"required": []any{"payload"},
+		},
+		ReadOnly: func(in json.RawMessage) bool {
+			var a struct {
+				SeedCoverage bool `json:"seed_coverage"`
+			}
+			_ = json.Unmarshal(in, &a)
+			return !a.SeedCoverage
+		},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Protocol     string `json:"protocol"`
+				Payload      string `json:"payload"`
+				SeedCoverage bool   `json:"seed_coverage"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid graphql_grpc_ingest args: " + err.Error()), nil
+			}
+			if len(args.Payload) > 4<<20 {
+				return actool.Errorf("payload exceeds 4 MiB limit"), nil
+			}
+			proto := strings.ToLower(strings.TrimSpace(args.Protocol))
+			if proto == "" {
+				proto = "graphql"
+			}
+			var (
+				ops []GraphQLGRPCOperation
+				err error
+			)
+			switch proto {
+			case "grpc":
+				ops = ParseProtoText(args.Payload)
+			case "graphql":
+				ops, err = ParseGraphQLIntrospection([]byte(args.Payload))
+				if err != nil {
+					return actool.Errorf("graphql_grpc_ingest failed: " + err.Error()), nil
+				}
+			default:
+				return actool.Errorf(fmt.Sprintf("unsupported protocol %q (use graphql or grpc)", args.Protocol)), nil
+			}
+			seeded := 0
+			if args.SeedCoverage && deps.PG != nil && deps.TaskID > 0 {
+				for _, op := range ops {
+					route := op.Name
+					if op.Service != "" {
+						route = op.Service + "/" + op.Name
+					}
+					it := &db.CoverageItem{
+						TaskID:        deps.TaskID,
+						Method:        strings.ToUpper(op.Kind),
+						RouteTemplate: "/" + proto + "/" + route,
+						State:         "pending",
+						SourceKind:    proto,
+					}
+					if deps.PG.UpsertCoverageItem(ctx, it) == nil {
+						seeded++
+					}
+				}
+			}
+			view := ops
+			truncated := false
+			if len(view) > 200 {
+				view = view[:200]
+				truncated = true
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"protocol":        proto,
+				"operation_count": len(ops),
+				"truncated":       truncated,
+				"seeded_coverage": seeded,
+				"operations":      view,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newGraphQLBFLAMatrixTool() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "graphql_bfla_matrix",
+		Description: "基于 GraphQL Introspection / gRPC .proto 与多身份实测调用记录，按真实 POST Body（operationName/根字段）与 GraphQL errors+data 语义生成 BFLA 越权矩阵。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"protocol": map[string]any{"type": "string", "enum": []any{"graphql", "grpc"}, "description": "协议类型：graphql（默认）或 grpc"},
+				"payload":  map[string]any{"type": "string", "description": "GraphQL Introspection JSON 或 .proto 源码"},
+				"calls": map[string]any{
+					"type":        "array",
+					"description": "观测到的多身份调用记录（exchange_id/identity_id/url/request_body/status_code/content_type/response_body）",
+					"items":       map[string]any{"type": "object"},
+				},
+			},
+			"required": []any{"payload", "calls"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Protocol string `json:"protocol"`
+				Payload  string `json:"payload"`
+				Calls    []struct {
+					ExchangeID   string `json:"exchange_id"`
+					IdentityID   string `json:"identity_id"`
+					URL          string `json:"url"`
+					RequestBody  string `json:"request_body"`
+					StatusCode   int    `json:"status_code"`
+					ContentType  string `json:"content_type"`
+					ResponseBody string `json:"response_body"`
+				} `json:"calls"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid graphql_bfla_matrix args: " + err.Error()), nil
+			}
+			if len(args.Payload) > 4<<20 {
+				return actool.Errorf("payload exceeds 4 MiB limit"), nil
+			}
+			proto := strings.ToLower(strings.TrimSpace(args.Protocol))
+			if proto == "" {
+				proto = "graphql"
+			}
+			var (
+				ops []GraphQLGRPCOperation
+				err error
+			)
+			switch proto {
+			case "grpc":
+				ops = ParseProtoText(args.Payload)
+			case "graphql":
+				ops, err = ParseGraphQLIntrospection([]byte(args.Payload))
+				if err != nil {
+					return actool.Errorf("graphql_bfla_matrix parse failed: " + err.Error()), nil
+				}
+			default:
+				return actool.Errorf(fmt.Sprintf("unsupported protocol %q (use graphql or grpc)", args.Protocol)), nil
+			}
+			obs := make([]GraphQLObservedCall, 0, len(args.Calls))
+			for _, c := range args.Calls {
+				obs = append(obs, GraphQLObservedCall{
+					ExchangeID:   c.ExchangeID,
+					IdentityID:   c.IdentityID,
+					URL:          c.URL,
+					RequestBody:  []byte(c.RequestBody),
+					StatusCode:   c.StatusCode,
+					ContentType:  c.ContentType,
+					ResponseBody: []byte(c.ResponseBody),
+				})
+			}
+			matrix := BuildGraphQLGRPCBFLAMatrix(ops, obs)
+			candidates := 0
+			for _, row := range matrix {
+				if row.BFLACandidate {
+					candidates++
+				}
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"protocol":         proto,
+				"total_operations": len(ops),
+				"bfla_candidates":  candidates,
+				"matrix":           matrix,
 			}, "", "  ")
 			return actool.Text(string(b)), nil
 		},

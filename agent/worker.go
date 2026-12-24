@@ -603,6 +603,7 @@ func workerSRCPrimitivesNote(hasSRCTools bool) string {
 		"\n- **多身份越权 / IDOR 对比**：已配密封身份时优先调 `identity_diff`（传 URL 与多个 `identities`，自动做去噪 JSON 结构差分与登录壳识别），替代手工拼装多套 Cookie。" +
 		"\n- **并发竞态 / 限次绕过 / 双花**：优先调 `race_probe`（2～20 并发末字节同步屏障 / HTTP/2 单连接屏障 + Body 去噪聚类），勿用普通非同步并发脚本冒充竞态。" +
 		"\n- **盲打外带（盲 SSRF / XXE / 盲 RCE / 盲注）**：先调 `oast_allocate` 领带签名回调地址，发探测包后调 `oast_poll` 查真实回调。" +
+		"\n- **流式协议 / 接口规范差分 / 动态加签**：WebSocket/SSE 探测调 `ws_probe`；拿到 OpenAPI/GraphQL/gRPC 规范时调 `openapi_ingest`/`openapi_compare`/`graphql_grpc_ingest`/`graphql_bfla_matrix`；查验动态签名器调 `mutator_list`/`mutator_test`。" +
 		"\n- **受控单步发包 / 脏对象 / 覆盖率**：需自动带密封身份、动态加签且跨源跳转防凭据泄露时调 `http_send`；修改共享业务对象前调 `object_lease_acquire`、测完调 `object_lease_restore`；完成关键路由实测后调 `coverage_record` 登记 `verified` 证据。"
 }
 
@@ -1068,8 +1069,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding，达成验证目标或证实不可行后收尾。"
 	}
-	if briefExcerpt := RenderAssetBriefsExcerpt(taskDir, briefAssetIDs, assetBriefInjectMaxRunes); briefExcerpt != "" {
-		input += "\n\n【同资产历史轮次简报（只读交接记忆，勿照抄过期凭据，优先切入新面）】\n" + workerEnv.wrap("asset_briefs", briefExcerpt)
+	if briefExcerpt := RenderProjectedAssetBriefs(ts, taskDir, briefAssetIDs, intent.ID, assetBriefInjectMaxRunes); briefExcerpt != "" {
+		input += "\n\n【同资产历史轮次实时投影（由 PG 黑板实时生成，已剔除 retracted/superseded 节点；仅作导航提示，勿照抄过期凭据，优先切入新面）】\n" + workerEnv.wrap("asset_briefs", briefExcerpt)
 	}
 	if terminalOnlyHandoff {
 		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workpad, workerEnv); hb != "" {

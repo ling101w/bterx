@@ -1696,6 +1696,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		tm.setToolBudget(calls)
 	}
 	tm.setLockedHosts(intentHosts)
+	tm.setResourceKey(intentResourceKey(intent))
 	defer e.endIntentTelemetry(intent.ID)
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
@@ -2203,6 +2204,23 @@ func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
 	return locked
 }
 
+func (e *Engine) activeLockedResources(taskID string) map[string]bool {
+	locked := map[string]bool{}
+	e.telemetry.Range(func(_, v any) bool {
+		tm, ok := v.(*intentTelemetry)
+		if !ok || tm == nil || tm.taskID != taskID {
+			return true
+		}
+		tm.mu.Lock()
+		if tm.resourceKey != "" {
+			locked[tm.resourceKey] = true
+		}
+		tm.mu.Unlock()
+		return true
+	})
+	return locked
+}
+
 // resolveIntentHosts collects all normalized hosts that an intent targets so
 // host_lock and WAF cooldown protect against both omitted target_host fields
 // and origin-IP + Host-header overlaps (e.g. one deep intent targeting
@@ -2312,8 +2330,13 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	}
 	now := time.Now()
 	lockedHosts := e.activeLockedHosts(t.ID)
+	lockedResources := e.activeLockedResources(t.ID)
 	for _, in := range fr {
 		_, hostLock, _, _ := intentSchedulingMeta(in)
+		resKey := intentResourceKey(in)
+		if resKey != "" && lockedResources[resKey] {
+			continue
+		}
 		hosts := e.resolveIntentHosts(t, in)
 		blocked := false
 		for _, h := range hosts {

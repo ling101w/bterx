@@ -135,7 +135,7 @@ func TestAssetBriefCountRoundsAndRecordPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Round 1", "低权限用户可越权导出他人订单", "/api/export 匿名返回 401", "/api/login 爆破触发 429 限速", "换 GraphQL 端点测跨租户变更"} {
+	for _, want := range []string{"实时投影交接", "body_delivered: true", "低权限用户可越权导出他人订单", "/api/export 匿名返回 401", "/api/login 爆破触发 429 限速", "换 GraphQL 端点测跨租户变更"} {
 		if !strings.Contains(briefText, want) {
 			t.Fatalf("asset brief missing %q:\n%s", want, briefText)
 		}
@@ -207,4 +207,138 @@ func TestRecordIntentAssetBriefsZeroWritebackFallbackNoFalseNegative(t *testing.
 	if !strings.Contains(brief2, "核对终端轨迹与目录产物") {
 		t.Fatalf("expected neutral trace-check guidance in brief:\n%s", brief2)
 	}
+}
+
+func TestProjectAssetBriefsExcludesRetractedAndSupersededImmediatelyPG(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("asset-proj-retract", "PG实时投影剔除撤回/替换毒Fact测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	as := d.Assets()
+	assetID, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://proj.corp.test/api", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	i1ID, err := es.AddNode(db.KindIntent, map[string]any{"summary": "首轮探测", "asset_ids": []int64{assetID}}, 5, "done", "planner", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodFactID, err := es.AddNode(db.KindFact, map[string]any{"summary": "实测 /api/v2/me 返回租户字段 tenant_id", "confidence": "observed"}, 5, db.StateFactConfirmed, "work#1", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toxicRetractID, err := es.AddNode(db.KindFact, map[string]any{"summary": "TOXIC_RETRACT_CLAIM: 全站无鉴权接口", "confidence": "observed"}, 5, db.StateFactConfirmed, "work#1", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toxicSuperID, err := es.AddNode(db.KindFact, map[string]any{"summary": "TOXIC_SUPERSEDED_CLAIM: 旧假设403为硬封禁", "confidence": "observed"}, 5, db.StateFactConfirmed, "work#1", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadEndID, err := es.AddNode(db.KindDeadEnd, map[string]any{
+		"coverage_key": "proj.corp.test::/login::default-creds",
+		"tested_scope": "POST /login 默认弱口令 admin/admin",
+		"observed":     "HTTP 429 限速锁死",
+	}, 3, db.StateDeadEndActive, "work#1", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(i1ID, db.RelYields, goodFactID)
+	_ = es.Link(i1ID, db.RelYields, toxicRetractID)
+	_ = es.Link(i1ID, db.RelYields, toxicSuperID)
+	_ = es.Link(i1ID, db.RelYields, deadEndID)
+
+	taskDir := t.TempDir()
+	i1Node, _ := es.GetNode(i1ID)
+	RecordIntentAssetBriefs(taskDir, es, i1Node, []int64{assetID}, 1, filepath.Join(taskDir, fmt.Sprintf("i%d", i1ID)), harness.ReasonCompleted, nil)
+
+	// Retract one toxic fact and supersede the other in PG WITHOUT touching disk briefs.
+	if _, err := es.RetractFact(toxicRetractID, db.StateFactRetracted, "证伪误报", "planner", 0); err != nil {
+		t.Fatalf("RetractFact: %v", err)
+	}
+	newFactID, err := es.AddNode(db.KindFact, map[string]any{"summary": "新证：加 X-Forwarded-For 后 /admin 可达", "confidence": "observed"}, 5, db.StateFactConfirmed, "challenger", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.SupersedeFactStandalone(toxicSuperID, "一手原始输出反证", "challenger"); err != nil {
+		t.Fatalf("SupersedeFactStandalone: %v", err)
+	}
+
+	// Next Worker launch calls ProjectAssetBriefs directly -> toxic claims vanish immediately!
+	proj := ProjectAssetBriefs(es, taskDir, []int64{assetID}, 0, 4500)
+	if !proj.BodyDelivered || proj.TotalOmitted != 0 {
+		t.Fatalf("expected full delivery, got delivered=%v omitted=%d", proj.BodyDelivered, proj.TotalOmitted)
+	}
+	if strings.Contains(proj.Text, "TOXIC_RETRACT_CLAIM") || strings.Contains(proj.Text, "TOXIC_SUPERSEDED_CLAIM") {
+		t.Fatalf("retracted/superseded toxic fact leaked into live projection:\n%s", proj.Text)
+	}
+	for _, want := range []string{"tenant_id", fmt.Sprintf("#%d", newFactID), "X-Forwarded-For", "dead_end:proj.corp.test::/login::default-creds", "HTTP 429 限速锁死"} {
+		if !strings.Contains(proj.Text, want) {
+			t.Fatalf("live projection missing %q:\n%s", want, proj.Text)
+		}
+	}
+
+	// Pi compaction checkpoint must also exclude both retracted and superseded facts.
+	i2Node := &db.Node{ID: 99999, Payload: json.RawMessage(fmt.Sprintf(`{"summary":"二轮","asset_ids":[%d]}`, assetID))}
+	ckpt := buildPiCheckpoint(es, i2Node, filepath.Join(taskDir, "i99999"))
+	if strings.Contains(ckpt, "TOXIC_RETRACT_CLAIM") || strings.Contains(ckpt, "TOXIC_SUPERSEDED_CLAIM") {
+		t.Fatalf("retracted/superseded toxic fact leaked into buildPiCheckpoint:\n%s", ckpt)
+	}
+}
+
+func TestProjectAssetBriefsExplicitOmittedIDsNoSilentTruncationPG(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("asset-proj-budget", "PG实时投影防静默截断测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	as := d.Assets()
+	assetID, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://big.corp.test/app", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	findID, err := es.AddNode(db.KindFinding, map[string]any{"summary": "核心高危 SSRF 已验证", "severity": "high"}, 5, "confirmed", "work#1", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var factIDs []int64
+	for i := 0; i < 16; i++ {
+		fid, err := es.AddNode(db.KindFact, map[string]any{
+			"summary":    fmt.Sprintf("端点 #%02d /api/v1/module_%02d/resource 存在复杂租户鉴权与业务状态转换详情 %s", i, i, strings.Repeat("详细观测数据", 12)),
+			"confidence": "observed",
+		}, 5, db.StateFactConfirmed, "work#1", []int64{assetID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		factIDs = append(factIDs, fid)
+	}
+
+	proj := ProjectAssetBriefs(es, t.TempDir(), []int64{assetID}, 0, 950)
+	if proj.BodyDelivered {
+		t.Fatalf("expected partial delivery (body_delivered=false) under tight budget, got full:\n%s", proj.Text)
+	}
+	if len(proj.OmittedFacts) == 0 || proj.TotalOmitted != len(proj.OmittedFacts) {
+		t.Fatalf("expected omitted_facts recorded, got facts=%v total=%d", proj.OmittedFacts, proj.TotalOmitted)
+	}
+	// High-priority finding must be preserved first.
+	if !strings.Contains(proj.Text, fmt.Sprintf("#%d", findID)) || !strings.Contains(proj.Text, "核心高危 SSRF 已验证") {
+		t.Fatalf("expected high-priority finding preserved:\n%s", proj.Text)
+	}
+	for _, want := range []string{"body_delivered: false", "未展开节点清单", "omitted_facts:", "node_detail(id)", fmt.Sprintf("#%d", proj.OmittedFacts[0])} {
+		if !strings.Contains(proj.Text, want) {
+			t.Fatalf("projection missing explicit omission marker %q:\n%s", want, proj.Text)
+		}
+	}
+	_ = factIDs
 }

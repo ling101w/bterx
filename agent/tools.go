@@ -1489,6 +1489,7 @@ type intentItem struct {
 	RunSeconds         json.RawMessage   `json:"run_seconds"`
 	Lane               string            `json:"lane"`
 	HostLock           *bool             `json:"host_lock"`
+	ResourceKey        string            `json:"resource_key"`
 	TargetHost         string            `json:"target_host"`
 	ToolBudget         json.RawMessage   `json:"tool_budget"`
 	CheckInMinutes     json.RawMessage   `json:"check_in_minutes"`
@@ -1755,6 +1756,9 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if hostLock || it.HostLock != nil {
 		payload["host_lock"] = hostLock
 	}
+	if rk := NormalizeResourceKey(it.ResourceKey); rk != "" {
+		payload["resource_key"] = rk
+	}
 	if h := strings.TrimSpace(it.TargetHost); h != "" {
 		payload["target_host"] = h
 	}
@@ -1783,8 +1787,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"tool_budget":         intp("工具调用预算(30~600)"),
 			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
 			"run_seconds":         intp("墙钟秒数上限(180~3600)"),
-			"lane":                map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "recon(并发)/deep(深挖)"},
-			"host_lock":           map[string]any{"type": "boolean", "description": "覆盖同 Host 互斥锁"},
+			"lane":                map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "可选标签(recon/deep，默认不锁)"},
+			"host_lock":           map[string]any{"type": "boolean", "description": "默认 false 并发；仅需整机独占时传 true"},
+			"resource_key":        str("细粒度互斥锁键(默认不锁，如 session:admin)"),
 			"target_host":         str("主目标主机/域名"),
 			"check_in_minutes":    intp("复查间隔(5~60m)"),
 			"idempotency_key":     str("幂等键"),

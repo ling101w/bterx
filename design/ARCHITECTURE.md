@@ -18,7 +18,7 @@ flowchart TD
     Planner -->|核对 confirmed 证据 -> prove_goal| Engine
     Planner -. "后台冷图分批压缩(快模型)" .-> Compactor["冷图压缩 Compactor<br/>agent/compaction.go"]
 
-    Engine -->|"claimNext (双车道 + 同Host互斥 + WAF冷却)"| Worker["Worker 执行池<br/>agent/worker.go"]
+    Engine -->|"claimNext (默认并发 + 按需host_lock/resource_key + WAF冷却)"| Worker["Worker 执行池<br/>agent/worker.go"]
     Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>agent/worker_pi.go"]
     Worker -. 回退模式 .-> Norma["内置 Norma 会话<br/>agent/worker.go"]
 
@@ -61,16 +61,16 @@ sequenceDiagram
     U->>G: 创建任务（描述 + 目标 + 约束）
     G->>DB: 解析范围并导入资产、约束与验收目标
     E->>P: 预取全局态势摘要 graph_overview + 末尾附 PLANNER_MEMO.md（Nonce 围栏包裹）
-    P->>DB: add_intent(自定 tool_budget 30~600, lane, host_lock, asset_ids)
+    P->>DB: add_intent(自定 tool_budget 30~600, 按需 host_lock / resource_key, asset_ids)
     P-->>DB: 回复末尾 <planner_memo> 更新三段滚动备忘
 
-    E->>W: 派发 Worker（工具预算主控 + 注入 briefs/ + 同资产换面提醒）
+    E->>W: 派发 Worker（工具预算主控 + PG 实时投影交接(剔除 retracted/superseded) + 同资产换面提醒）
     loop 工具调用主循环
         W->>E: 调用前输出 1 句进展摘要 -> 更新探针 last_progress_note
         W->>W: PreToolUse 护栏 -> 执行 -> PostToolUse 审计与时间戳
         W->>DB: 实时写回 insert_assets / record_fact / report_finding
     end
-    W->>DB: 轮末自动汇总 findings/facts/目录真实产物写入 briefs/asset_<id>.md
+    W->>DB: 轮末由 PG 实时投影覆盖写入 briefs/asset_<id>.md 派生快照
 
     P->>DB: 逐字核对目标硬指标与 confirmed 证据 -> prove_goal
     alt 全部目标达成
@@ -107,7 +107,7 @@ stateDiagram-v2
 | `cmd/artex/` | 程序入口与版本注入（编译须携带 `-tags embedui`） | `main` |
 | `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账、停机优雅排空 | `New`, `Close`, `restoreTaskRuntimes` |
 | `server/logsink.go`, `server/broadcast.go` | 实时日志与事件订阅广播（锁内同步关闭 + `StopDB` 2s 排空与可重绑） | `logSinkT.SetDB`, `logSinkT.StopDB`, `broadcaster` |
-| `server/engine.go`, `server/engine_timeout.go` | 任务主循环、双车道领取、Host 互斥、纠偏/升档/止损、僵尸回收、动态续时原子硬顶 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| `server/engine.go`, `server/engine_timeout.go` | 任务主循环、默认并发领取与按需 `host_lock`/`resource_key` 互斥 + WAF 冷却、纠偏/升档/止损、僵尸回收、动态续时原子硬顶 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `activeLockedResources`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
 | `server/supervisor_probe.go` | 零成本内存探针（实时追踪步数/预算/进展/异常）、WAF 冷却、无进展复查闹钟 | `intentTelemetry.observeWithSignals`, `RunningIntentTelemetryForPlanner` |
 | `agent/request_limiter.go`, `server/pi_llm_proxy.go` | 跨 Go Agent 与 Pi Worker 统一 Profile 级 `max_concurrency` 信号量 + RPS/RPM 限流、429 冷却退避与故障转移 | `RequestLimiter.Configure`, `RequestLimiter.Acquire`, `piLLMProxy.acquireSlot` |
 | `agent/compaction.go`, `server/task_llm.go` | 冷图后台快模型分批压缩（单轮 ≤6 块、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
@@ -123,7 +123,7 @@ stateDiagram-v2
 | `oast/` | 原生 Go OAST 外带回调管理器（内嵌 HTTP/1.x + UDP DNS 监听器、HMAC-SHA256 关联令牌、迟到回调标记） | `Manager`, `Allocate`, `Poll`, `IngestExternalCallback` |
 | `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |
 | `server/finding_verifier.go`, `server/src_workbench_api.go`, `server/monitors.go` | 异步两段式漏洞筛查、30+ Co-Pilot SRC 工作台 API（含双向 SSE 焦点同步与脱敏诊断日志 `.tar.gz` 打包）、去噪差分持续 ASM 监控引擎 | `EnqueueFindingVerification`, `registerV28SRCWorkbenchRoutes`, `RunAssetMonitorOnce`, `ComputeDenoisedMonitorDiff` |
-| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产跨轮 Markdown 简报与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `LoadAssetBrief`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
+| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产 PG 实时投影交接（立即剔除 `retracted`/`superseded`、超预算显式返回 `body_delivered: false` 与未展开节点 ID 列表）与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `WriteAssetBriefSnapshot`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
 | `evidence/verifier.go`, `evidence/verifier_oob.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 8 模式纯 Go 确定性验真器（含 `oob_callback`）、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |

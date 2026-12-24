@@ -286,6 +286,91 @@ func TestMultiHostLockFromSummaryAndOriginIP(t *testing.T) {
 	}
 }
 
+func TestOptInHostLockResourceKeyAndDeepConcurrencyPG(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("opt-in-lock-test", "默认并发深挖与按需显式 resource_key 互斥测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+
+	taskIDInt, _ := strconv.ParseInt(task.ID, 10, 64)
+	aBig, err := m.assets.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://portal.corp.test/app", TaskID: taskIDInt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(m)
+
+	// 1. Two deep intents on the SAME big host WITHOUT explicit host_lock must run concurrently.
+	idDeepModA, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "深挖模块A订单越权", "asset_ids": []int64{aBig}, "lane": agent.LaneDeep, "budget_tier": agent.BudgetTierDeep,
+	}, 9, []int64{aBig}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idDeepModB, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "深挖模块B报表导出", "asset_ids": []int64{aBig}, "lane": agent.LaneDeep, "budget_tier": agent.BudgetTierDeep,
+	}, 8, []int64{aBig}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1 := e.claimNext(task, "work#1")
+	if c1 == nil || c1.ID != idDeepModA {
+		t.Fatalf("expected first deep intent #%d claimed, got %+v", idDeepModA, c1)
+	}
+	// Register active telemetry for c1 using actual intentSchedulingMeta (hostLock must be false).
+	lane1, hostLock1, host1, checkIn1 := intentSchedulingMeta(c1)
+	if hostLock1 {
+		t.Fatalf("expected deep intent without explicit host_lock to default hostLock=false")
+	}
+	tm1 := e.beginIntentTelemetryWithMeta(task.ID, c1.ID, "work#1", 0, lane1, hostLock1, host1, checkIn1, 0)
+	tm1.setLockedHosts(e.resolveIntentHosts(task, c1))
+	defer e.endIntentTelemetry(c1.ID)
+
+	c2 := e.claimNext(task, "work#2")
+	if c2 == nil || c2.ID != idDeepModB {
+		t.Fatalf("expected second deep intent #%d on same host claimed concurrently, got %+v", idDeepModB, c2)
+	}
+
+	// 2. Explicit resource_key mutual exclusion: two intents sharing session:admin serialize,
+	// while an unlocked or differently keyed intent on the same host still runs concurrently.
+	idResSame, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "修改管理员 MFA 策略", "asset_ids": []int64{aBig}, "resource_key": "Session:Admin",
+	}, 9, []int64{aBig}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idResOther, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "测普通用户退款流", "asset_ids": []int64{aBig}, "resource_key": "session:user_b",
+	}, 7, []int64{aBig}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmHolder := e.beginIntentTelemetryWithMeta(task.ID, 7777, "work#0", 0, "", false, "portal.corp.test", 0, 0)
+	tmHolder.setResourceKey("session:admin")
+	defer e.endIntentTelemetry(7777)
+
+	c3 := e.claimNext(task, "work#3")
+	if c3 == nil || c3.ID != idResOther {
+		t.Fatalf("expected different resource_key intent #%d claimed while session:admin #%d held, got %+v", idResOther, idResSame, c3)
+	}
+	if cBlocked := e.claimNext(task, "work#4"); cBlocked != nil {
+		t.Fatalf("expected same resource_key intent #%d blocked while holder active, got %+v", idResSame, cBlocked)
+	}
+	e.endIntentTelemetry(7777)
+	c4 := e.claimNext(task, "work#4")
+	if c4 == nil || c4.ID != idResSame {
+		t.Fatalf("expected #%d claimed after session:admin lock released, got %+v", idResSame, c4)
+	}
+}
+
 func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {
 	e := NewEngine(nil)
 	const iid int64 = 4242

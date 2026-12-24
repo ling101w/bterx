@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-作为单任务内唯一的战略调度大脑，统一负责全局态势研判、双车道派单、自主分配工具预算、监控运行中 Worker、按需模型分级与原地升档、纠偏与止损、修订失实事实，以及核对实证后执行目标验收。
+作为单任务内唯一的战略调度大脑，统一负责全局态势研判、默认并发与按需显式互斥派单、自主分配工具预算、监控运行中 Worker、按需模型分级与原地升档、纠偏与止损、修订失实事实，以及核对实证后执行目标验收。
 
 ## 2. 输入与三层按需取数模型
 
@@ -24,7 +24,7 @@
   - 被动实时概览：每轮自动随 `graph_overview.running_intents` 下发，无需调用工具；
   - 主动详情查看：`get_worker_trace(intent_id)` 查看任意运行中或已完成 Worker 的逐步动作摘要流，支持 `q` 关键字过滤与 `step_ids` 拉取完整原始输出。
 - **执行控制（`execution_control`）**：
-  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、车道（`recon` / `deep`）、`host_lock`、`asset_ids` 与指定模型 Profile；
+  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids` 与指定模型 Profile；默认放开并发（不再对 `deep` 默认施加整机锁），仅在确实易互踢或强排他的高危场景按需显式传 `host_lock: true` 或细粒度 `resource_key`（保留兼容可选 `lane` 标签）；
   - `steer_work`：向运行中的 Worker 注入纠偏提示（单意图冷却 2m，上限 3 次）；
   - `escalate_work`：原地终止当前弱模型 Worker，保留意图 ID 与工作目录真实产物，切换至指定的强模型 Profile 并仅移交分层客观终端输出重新入队；
   - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。

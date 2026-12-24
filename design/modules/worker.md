@@ -6,15 +6,15 @@
 
 ## 2. 输入上下文
 
-- **System Prompt（静态不可压缩）**：角色纪律 + 流量留证与透明身份/加签代理头说明（`X-Bterx-Identity` / `X-Bterx-Mutator`）+ 4 行 SRC 专项原语场景路由（`workerSRCPrimitivesNote`）+ 运行环境规约 + 工具箱速览（含 `bterx_tools_discover`/`bterx_tools_call`）+ 当前意图任务书（含 `tool_budget`、宽限步数与墙钟安全上限，审批等待期间自动冻结扣时上限 30m）+ 同资产第 ≥2 轮换面提醒 + 按需资源与动态 SRC 工作台索引（`BuildWorkerSRCWorkbenchIndex`，空配置 0 字符损耗，有配置直出密封身份名/加签器/待测覆盖/脏对象/≤400 字短偏好）+ 任务操作约束。
-- **首轮 User 消息（Nonce 围栏包裹）**：精简全局态势摘要 + 意图锚定资产元数据 + 同资产跨轮简报 `briefs/asset_<id>.md` 尾部摘要（含历史轮真实产物文件清单）+（若为原地升档任务）分层客观终端输出 `terminal_evidence`。
+- **System Prompt（静态不可压缩）**：角色纪律 + 流量留证与透明身份/加签代理头说明（`X-Bterx-Identity` / `X-Bterx-Mutator`）+ 5 行 SRC 专项原语场景路由（`workerSRCPrimitivesNote`）+ 运行环境规约 + 工具箱速览（含 `bterx_tools_discover`/`bterx_tools_call`）+ 当前意图任务书（含 `tool_budget`、宽限步数与墙钟安全上限，审批等待期间自动冻结扣时上限 30m）+ 同资产第 ≥2 轮换面提醒 + 按需资源与动态 SRC 工作台索引（`BuildWorkerSRCWorkbenchIndex`，空配置 0 字符损耗，有配置直出密封身份名/加签器/待测覆盖/脏对象/≤400 字短偏好）+ 任务操作约束。
+- **首轮 User 消息（Nonce 围栏包裹）**：精简全局态势摘要 + 意图锚定资产元数据 + **同资产 PG 实时投影交接**（`RenderProjectedAssetBriefs`，启动时直接从 PG 实时投影 findings / `dead_end` / facts / 历史轮次及目录产物，自动剔除 `retracted`/`superseded` 毒节点；超预算时显式附 `body_delivered: false` 与未展开节点 ID 列表引导 `node_detail` 按需拉取）+（若为原地升档任务）分层客观终端输出 `terminal_evidence`。
 
 ## 3. 输出与落盘产物
 
 - **实时进展摘要**：每次工具调用前输出 1 句话进展，由 `supervisor_probe` 实时捕获为 `last_progress_note` 透出给 Planner 与前端。
 - **黑板结构化写回**：`insert_assets`、`record_fact`、`report_finding`，跨账号/跨子域复测场景按需使用 `save_material` / `get_material`。
 - **工作目录产物**：本意图脚本与结果文件、大输出溢出文件（Pi 落 `.tool-results/`，Norma 落 `cmd-output/`）。
-- **轮末自动简报**：意图结束时代码确定性汇总本轮 findings、facts 与目录真实产物清单，追加写入 `<taskDir>/briefs/asset_<id>.md`（超过 8 个锚定资产的广度扫描意图自动跳过，防止广播噪音污染单资产简报）。
+- **轮末快照物化**：意图结束时将最新 PG 实时投影覆盖写入 `<taskDir>/briefs/asset_<id>.md` 作为派生只读快照（不再追加旧文，零写回意图仅留小体积 `.exit-summary.txt` 兜底；超过 8 个锚定资产的广度扫描意图自动跳过）。
 
 ## 4. 双运行时后端
 
@@ -43,7 +43,7 @@
 | 宿主机共享离线 CVE 检索与信息收集工具 | `agent/advisory_lookup.go`, `agent/recon_tools.go` | `NewCVELookupTool`, `BuildAdvisoryIndex`, `VersionMatchesRange`, `NewReconProbeTool`, `NewJSExtractTool` |
 | 同源多别名非阻塞去重软提醒 | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
 | 工具调用预算与墙钟安全上限 | `agent/budget.go` | `MinToolBudget`(30), `MaxToolBudget`(600), `NormalizeToolBudget`, `IntentToolCallBudget`, `graceForToolBudget` |
-| 同资产跨轮简报、目录产物提取与换面提醒 | `agent/asset_brief.go` | `LoadAssetBrief`, `AppendAssetBrief`, `listRunDirArtifacts`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
+| 同资产 PG 实时投影交接、防静默截断与换面提醒 | `agent/asset_brief.go` | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `WriteAssetBriefSnapshot`, `listRunDirArtifacts`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
 
 ## 7. 轻量容器化运行模式与内置工具箱
 
@@ -53,7 +53,7 @@
   - **只读共享低内存设计**：精简词典以 `:ro` 共享挂载；离线 CVE 索引留存在宿主机 Go 进程单份共享，不打进容器镜像；通用镜像不含 Chromium/Playwright。
 - **混合渐进式工具披露与内置顺手工具（仅绑定 `worker`，遵守 `INV-001` / `INV-006` / `INV-008`）**：
   - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与依赖包离线 CVE 联动）、`cve_lookup`（宿主机共享只读 SQLite FTS5 SemVer 检索）；
-  - 扩展 SRC 工具（折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`oast_allocate`/`oast_poll`、`identity_list`/`identity_diff`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`、`cvss_evaluate`；
+  - 扩展 SRC 工具（全部 19 个均折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，零常驻 Schema 膨胀，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`ws_probe`、`oast_allocate`/`oast_poll`、`mutator_list`/`mutator_test`、`identity_list`/`identity_diff`、`openapi_ingest`/`openapi_compare`、`graphql_grpc_ingest`/`graphql_bfla_matrix`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`、`cvss_evaluate`；
   - 宿主机 `intercept` 脚本审查加固为 `O_NOFOLLOW` + `(dev,ino)` 防 TOCTOU 读取；`ArtifactRegistry` 拒绝 0 字节及自报类产物。
 
 ## 8. 关联约束

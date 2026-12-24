@@ -19,8 +19,8 @@ const (
 	BudgetTierDeep     = "deep"     // 40m: complex chain, reverse engineering, slow reasoning model
 	BudgetTierEndgame  = "endgame"  // 60m: high-value endgame / hard-target final push
 
-	LaneRecon = "recon" // fast breadth sweep / triage, concurrent across hosts
-	LaneDeep  = "deep"  // deep single-host audit/exploitation, per-host exclusive by default
+	LaneRecon = "recon" // legacy optional hint: fast breadth sweep / triage (unlocked by default)
+	LaneDeep  = "deep"  // legacy optional hint: deep audit/exploitation (unlocked by default; pass host_lock=true or resource_key only when exclusive access is required)
 
 	MinIntentRunSeconds = 180  // 3m floor
 	MaxIntentRunSeconds = 3600 // 60m cap (still clamped by task-level deadline)
@@ -28,14 +28,15 @@ const (
 	MinCheckInMinutes = 5
 	MaxCheckInMinutes = 60
 
-	MinToolBudget = 30
-	MaxToolBudget = 600
+	MinToolBudget        = 30
+	MaxToolBudget        = 600
+	MaxResourceKeyRunes  = 128
 )
 
-// NormalizeIntentLane validates optional lane ("recon" | "deep") and resolves
-// the effective per-host lock flag. Explicit hostLock overrides lane defaults;
-// lane="deep" defaults hostLock=true so concurrent deep workers never clobber
-// each other's session or trip the same host's WAF.
+// NormalizeIntentLane validates optional legacy lane ("recon" | "deep") and
+// resolves the effective per-host lock flag. Concurrency is unlocked by default
+// (even for deep intents); per-host mutual exclusion is opt-in and activates
+// ONLY when hostLock is explicitly set to true.
 func NormalizeIntentLane(lane, budgetTier string, hostLock *bool) (normLane string, lock bool, err error) {
 	normLane = strings.ToLower(strings.TrimSpace(lane))
 	switch normLane {
@@ -53,9 +54,23 @@ func NormalizeIntentLane(lane, budgetTier string, hostLock *bool) (normLane stri
 	if hostLock != nil {
 		lock = *hostLock
 	} else {
-		lock = normLane == LaneDeep
+		lock = false
 	}
 	return normLane, lock, nil
+}
+
+// NormalizeResourceKey canonicalizes an optional opt-in fine-grained mutual
+// exclusion lock key (e.g. "account:admin", "session:userA", "object:order-1").
+// Empty means unlocked (default).
+func NormalizeResourceKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if r := []rune(s); len(r) > MaxResourceKeyRunes {
+		s = string(r[:MaxResourceKeyRunes])
+	}
+	return s
 }
 
 // NormalizeCheckInMinutes validates Planner's optional check_in_minutes alarm

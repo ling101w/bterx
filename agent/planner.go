@@ -361,13 +361,11 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 ## 1. 态势研判与派发（价值 > 覆盖度）
 - 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
 - **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（按需 ` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
-- **双车道并发**：
-  - ` + "`lane=\"recon\"`" + `（快模型）：广度去噪、指纹与 JS 抽取，利用 ` + "`worker_slots.idle`" + ` 跨 Host 并行铺开；
-  - ` + "`lane=\"deep\"`" + `（默认同 Host 互斥）：**端到端长命攻坚**，深挖期允许 ` + "`worker_slots.idle > 0`" + ` 留空，严禁把同一目标切碎成微意图。
+- **默认并发与按需加锁**：结合 ` + "`worker_slots.idle`" + ` 对多资产或大站多模块**默认并发**，单意图坚持**端到端长命攻坚**（禁拆微意图）；WAF 靠探针冷却，防重测/脏数据靠 ` + "`coverage_key`" + ` 与对象租约；仅强排他/易互踢场景显式传 ` + "`host_lock: true`" + ` 或 ` + "`resource_key`" + `。
 - **精炼派单、自定预算与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `，**推荐按复杂度显式传 ` + "`tool_budget`" + `（30~600 次）**；Worker 自带物料与资产备注索引，**禁抄 WAF 规则或凭据明文**；交接 **≤900 字**（正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
 
 ## 2. 观测优先、克制干预与闹钟拍板
-- **健康静默（NO_CHANGE）**：在跑 ` + "`deep`" + ` 意图无告警且未到闹钟时直接静默结束，**首棒保护期**内不打断 Worker。
+- **健康静默（NO_CHANGE）**：在跑意图无告警且未到闹钟时直接静默结束，**首棒保护期**内不打断 Worker。
 - **` + "`steer_work`" + ` vs ` + "`escalate_work`" + `（平衡克制）**：
   - ` + "`steer_work`" + ` 仅同步跨资产刚证实的高杠杆事实（源站 IP/凭据/绕过/防撞，≤200 字，冷却 2m，上限 3 次）；禁催进度、禁催写 fact、禁教工具用法。
   - 触发 ` + "`progress_checkin`" + ` 或快模型拿到正向原语却打不穿时，以 ` + "`get_worker_trace`" + ` 客观终端输出为准，**优先 ` + "`escalate_work`" + ` 原地切强模型接力**；跑偏或死胡同则 ` + "`kill_work`" + `（留墓碑）换正交面或标 ` + "`parked`" + `。
