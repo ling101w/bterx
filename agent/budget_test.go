@@ -140,7 +140,7 @@ func TestSlimmedToolSchemasPreserveContractAndPiClock(t *testing.T) {
 		props    []string
 	}{
 		"insert_assets":  {maxBytes: 2350, props: []string{"assets"}},
-		"add_intent":     {maxBytes: 2200, props: []string{"intents", "summary", "asset_ids", "parent_ids", "tool_budget", "budget_tier", "lane", "host_lock", "target_host", "pinned_profile_id"}},
+		"add_intent":     {maxBytes: 2200, props: []string{"intents", "summary", "asset_ids", "parent_ids", "tool_budget", "budget_tier", "target_host", "pinned_profile_id"}},
 		"report_finding": {maxBytes: 1150, props: []string{"vulnclass", "name", "severity", "summary", "intent_id", "asset_ids", "evidence", "artifact_ids", "evidence_hint_id", "traffic_refs"}},
 	}
 	for key, want := range checks {

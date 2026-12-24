@@ -9,7 +9,7 @@ import (
 
 func TestSupervisorProgressNoteLastToolAndBudget(t *testing.T) {
 	eng := &Engine{}
-	tm := eng.beginIntentTelemetryWithMeta("task-progress-1", 42, "work#1", 0, "deep", true, "api.corp.test", 15, 0)
+	tm := eng.beginIntentTelemetryWithMeta("task-progress-1", 42, "work#1", 0, "api.corp.test", 15, 0)
 	tm.setToolBudget(200)
 
 	// Worker emits a 1-sentence progress note before calling Bash.

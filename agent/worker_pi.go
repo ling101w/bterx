@@ -351,7 +351,7 @@ func isPiNativeShadowedTool(name string) bool {
 const bterxPiBridgeJS = `// Auto-generated bterx <-> pi-coding-agent RPC bridge extension.
 // 1. Dynamically fetches all bterx blackboard/kb_query tools from localhost HTTP bridge.
 // 2. Spills oversized tool_result outputs (>24KB) to .tool-results/ with head+tail previews.
-// 3. Takes over session_before_compact via deterministic /checkpoint from bterx facts/findings/workpad.
+// 3. Takes over session_before_compact via deterministic /checkpoint from bterx PG facts/findings.
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -406,7 +406,7 @@ function serializeToolContent(content) {
 
 function shouldSkipSpill(toolName, input) {
   const name = String(toolName || "").toLowerCase();
-  if (name === "kb_query" || name === "get_workpad") return true;
+  if (name === "kb_query") return true;
   if (name === "read" && input && typeof input === "object") {
     const rawPath = String(input.path || input.file_path || "").trim();
     if (rawPath) {
@@ -903,7 +903,7 @@ func isSettlementAllowedTool(toolName string, input json.RawMessage) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	switch name {
 	case "record_fact", "record_dead_end", "report_finding", "insert_assets", "save_material",
-		"record_intelligence", "update_workpad",
+		"record_intelligence",
 		"list_facts", "list_findings", "finding_list", "list_assets", "node_detail",
 		"read":
 		return true

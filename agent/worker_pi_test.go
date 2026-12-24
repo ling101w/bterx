@@ -324,27 +324,8 @@ func TestPiBridgeCheckpointAndJSExtensionHooks(t *testing.T) {
 		t.Fatalf("expected empty checkpoint with no state, got %q", got)
 	}
 
-	// Write substantive per-asset brief (ADR-005 replacement for retired WORKPAD.json)
-	// and verify deterministic checkpoint output.
-	if err := AppendAssetBrief(
-		taskDir,
-		42,
-		19,
-		1,
-		"verifying_admin_access",
-		"next: check backend expression evaluator; limit: tested /login default creds -> 401",
-	); err != nil {
-		t.Fatalf("AppendAssetBrief: %v", err)
-	}
-	cp := buildPiCheckpoint(nil, intent, runDir)
-	for _, want := range []string{"确定性进度检查点", "#19", "verifying_admin_access", ".tool-results/"} {
-		if !strings.Contains(cp, want) {
-			t.Fatalf("checkpoint missing %q:\n%s", want, cp)
-		}
-	}
-
 	srv, err := startPiBridgeServerWithCheckpoint(context.Background(), nil, runDir, func() string {
-		return buildPiCheckpoint(nil, intent, runDir)
+		return "# bterx Worker 确定性进度检查点\n- intent_id: #19\n- verifying_admin_access\n- .tool-results/"
 	})
 	if err != nil {
 		t.Fatalf("startPiBridgeServerWithCheckpoint: %v", err)
@@ -486,22 +467,25 @@ func TestPiFreshRelayAndResumeSessionDetection(t *testing.T) {
 	}
 
 	intent := &db.Node{ID: 7, Payload: json.RawMessage(`{"summary":"verify cross-app chain"}`)}
-	wp := Workpad{Stage: "probing", NextActions: []string{"test second vector"}}
 
-	// Fresh relay starts on a clean new session with WORKPAD + relay guidance.
-	freshIn := buildPiLaunchInput("OVERVIEW_BODY", intent, wp, true, false, "", "")
-	if !strings.Contains(freshIn, "OVERVIEW_BODY") || !strings.Contains(freshIn, "清爽换班续跑提示") || !strings.Contains(freshIn, "probing") {
-		t.Fatalf("unexpected freshRelay input: %s", freshIn)
+	// Fresh session launch starts with full overview body (and optional human message).
+	freshIn := buildPiLaunchInput("OVERVIEW_BODY", intent, false, "", "")
+	if freshIn != "OVERVIEW_BODY" {
+		t.Fatalf("unexpected fresh launch input: %s", freshIn)
+	}
+	freshChat := buildPiLaunchInput("OVERVIEW_BODY", intent, false, "req-0", "check header bypass")
+	if !strings.Contains(freshChat, "OVERVIEW_BODY") || !strings.Contains(freshChat, "check header bypass") || !strings.Contains(freshChat, "req-0") {
+		t.Fatalf("unexpected fresh chat launch input: %s", freshChat)
 	}
 
-	// Resuming an existing pi session without freshRelay uses concise resume prompt instead of re-sending full overview.
-	resIn := buildPiLaunchInput("OVERVIEW_BODY", intent, Workpad{}, false, true, "", "")
+	// Resuming an existing pi session uses concise resume prompt instead of re-sending full overview.
+	resIn := buildPiLaunchInput("OVERVIEW_BODY", intent, true, "", "")
 	if strings.Contains(resIn, "OVERVIEW_BODY") || !strings.Contains(resIn, "任务续跑") {
 		t.Fatalf("unexpected resume input: %s", resIn)
 	}
 
 	// Human message on an existing pi session sends only the targeted chat instruction.
-	chatIn := buildPiLaunchInput("OVERVIEW_BODY", intent, Workpad{}, false, true, "req-1", "try endpoint B")
+	chatIn := buildPiLaunchInput("OVERVIEW_BODY", intent, true, "req-1", "try endpoint B")
 	if strings.Contains(chatIn, "OVERVIEW_BODY") || !strings.Contains(chatIn, "try endpoint B") || !strings.Contains(chatIn, "req-1") {
 		t.Fatalf("unexpected chat resume input: %s", chatIn)
 	}

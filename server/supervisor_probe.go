@@ -69,11 +69,7 @@ type intentTelemetry struct {
 	taskID                 string
 	intentID               int64
 	worker                 string
-	lane                   string
-	hostLock               bool
-	resourceKey            string
 	targetHost             string
-	lockedHosts            []string
 	pinnedProfileID        int64
 	startedAt              time.Time
 	lastActAt              time.Time
@@ -129,47 +125,24 @@ type IntentTelemetrySnapshot struct {
 	EscalationStage          string   `json:"escalation_stage,omitempty"`
 }
 
-// intentSchedulingMeta extracts lane, host_lock, target_host, and optional
-// Planner-defined check_in_minutes from an intent's JSON payload.
-func intentSchedulingMeta(intent *db.Node) (lane string, hostLock bool, targetHost string, checkInMin int) {
+// intentSchedulingMeta extracts target_host and optional Planner-defined
+// check_in_minutes from an intent's JSON payload.
+func intentSchedulingMeta(intent *db.Node) (targetHost string, checkInMin int) {
 	if intent == nil || len(intent.Payload) == 0 {
-		return "", false, "", 0
+		return "", 0
 	}
 	var p struct {
-		Lane           string          `json:"lane"`
-		HostLock       *bool           `json:"host_lock"`
 		TargetHost     string          `json:"target_host"`
-		BudgetTier     string          `json:"budget_tier"`
 		CheckInMinutes json.RawMessage `json:"check_in_minutes"`
 	}
 	if json.Unmarshal(intent.Payload, &p) != nil {
-		return "", false, "", 0
-	}
-	normLane, lock, err := agent.NormalizeIntentLane(p.Lane, p.BudgetTier, p.HostLock)
-	if err == nil {
-		lane = normLane
-		hostLock = lock
+		return "", 0
 	}
 	targetHost = normalizeHostString(p.TargetHost)
 	if mins := int(parseProfileID(p.CheckInMinutes)); mins >= agent.MinCheckInMinutes && mins <= agent.MaxCheckInMinutes {
 		checkInMin = mins
 	}
-	return lane, hostLock, targetHost, checkInMin
-}
-
-// intentResourceKey extracts the optional opt-in fine-grained mutual-exclusion
-// lock key (`resource_key`) from an intent's JSON payload. Empty means unlocked.
-func intentResourceKey(intent *db.Node) string {
-	if intent == nil || len(intent.Payload) == 0 {
-		return ""
-	}
-	var p struct {
-		ResourceKey string `json:"resource_key"`
-	}
-	if json.Unmarshal(intent.Payload, &p) != nil {
-		return ""
-	}
-	return agent.NormalizeResourceKey(p.ResourceKey)
+	return targetHost, checkInMin
 }
 
 func normalizeHostString(raw string) string {
@@ -234,17 +207,15 @@ func intentPinnedProfileID(intent *db.Node) int64 {
 }
 
 func (e *Engine) beginIntentTelemetry(taskID string, intentID int64, worker string, pinnedProfileID int64) *intentTelemetry {
-	return e.beginIntentTelemetryWithMeta(taskID, intentID, worker, pinnedProfileID, "", false, "", 0, 0)
+	return e.beginIntentTelemetryWithMeta(taskID, intentID, worker, pinnedProfileID, "", 0, 0)
 }
 
-func (e *Engine) beginIntentTelemetryWithMeta(taskID string, intentID int64, worker string, pinnedProfileID int64, lane string, hostLock bool, targetHost string, checkInMin, priorCheckIns int) *intentTelemetry {
+func (e *Engine) beginIntentTelemetryWithMeta(taskID string, intentID int64, worker string, pinnedProfileID int64, targetHost string, checkInMin, priorCheckIns int) *intentTelemetry {
 	now := time.Now()
 	tm := &intentTelemetry{
 		taskID:          taskID,
 		intentID:        intentID,
 		worker:          worker,
-		lane:            lane,
-		hostLock:        hostLock,
 		targetHost:      normalizeHostString(targetHost),
 		pinnedProfileID: pinnedProfileID,
 		startedAt:       now,
@@ -266,40 +237,8 @@ func (tm *intentTelemetry) setToolBudget(calls int) {
 	tm.mu.Unlock()
 }
 
-func (tm *intentTelemetry) setLockedHosts(hosts []string) {
-	if tm == nil {
-		return
-	}
-	seen := map[string]bool{}
-	norm := make([]string, 0, len(hosts))
-	for _, raw := range hosts {
-		h := normalizeHostString(raw)
-		if h == "" || seen[h] {
-			continue
-		}
-		seen[h] = true
-		norm = append(norm, h)
-	}
-	tm.mu.Lock()
-	tm.lockedHosts = norm
-	if tm.targetHost == "" && len(norm) > 0 {
-		tm.targetHost = norm[0]
-	}
-	tm.mu.Unlock()
-}
-
-func (tm *intentTelemetry) setResourceKey(key string) {
-	if tm == nil {
-		return
-	}
-	tm.mu.Lock()
-	tm.resourceKey = agent.NormalizeResourceKey(key)
-	tm.mu.Unlock()
-}
-
 func (e *Engine) endIntentTelemetry(intentID int64) {
 	e.telemetry.Delete(intentID)
-	e.releaseClaimedLock(intentID)
 }
 
 // toolCallFingerprint hashes the full tool name, summary, and detail so long
@@ -381,7 +320,7 @@ func (tm *intentTelemetry) observeWithSignals(r db.Activity) (alerts []string, d
 	switch r.Kind {
 	case "text":
 		s := strings.TrimSpace(r.Summary)
-		if s != "" && !strings.HasPrefix(s, "[Escalation]") && !strings.HasPrefix(s, "[Workpad]") && !strings.HasPrefix(s, "[Watchdog]") {
+		if s != "" && !strings.HasPrefix(s, "[Escalation]") && !strings.HasPrefix(s, "[Watchdog]") {
 			tm.lastProgressNote = preview(s, 140)
 		}
 	case "tool_use":
@@ -488,7 +427,6 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 		TaskID:                   tm.taskID,
 		IntentID:                 tm.intentID,
 		Worker:                   tm.worker,
-		Lane:                     tm.lane,
 		TargetHost:               tm.targetHost,
 		PinnedProfileID:          tm.pinnedProfileID,
 		RunningSeconds:           int64(runDur.Seconds()),

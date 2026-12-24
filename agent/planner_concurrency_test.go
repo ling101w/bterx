@@ -148,7 +148,7 @@ func TestObserverFirstAndAntiFalseNegativeDiscipline(t *testing.T) {
 		}
 	}
 	spec := workerArtifactSpec("/tmp/run")
-	for _, want := range []string{"中间产物输出规约", "隔离红线", ".tool-results/", "delegate_subtask"} {
+	for _, want := range []string{"中间产物输出规约", "隔离红线", ".tool-results/"} {
 		if !strings.Contains(spec, want) {
 			t.Fatalf("workerArtifactSpec missing %q", want)
 		}

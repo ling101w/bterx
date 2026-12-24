@@ -82,9 +82,6 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
-	// subtaskProvFn resolves an optional fast/cheap provider for delegate_subtask
-	// 1-level sub-workers so heavy side-jobs do not burn flagship model quota.
-	subtaskProvFn func() (llm.Provider, string)
 	// cfgResolver & usageRecorder wire external Coding-Agent runtimes (e.g. pi --mode rpc)
 	// directly into bterx's multi-profile LLM selection and llm_usage metering.
 	cfgResolver   WorkerConfigResolver
@@ -114,12 +111,36 @@ func WorkerSessionID(explorationID, intentID int64) string {
 
 // WorkerRelaySessionID returns the transcript key for relay segment r of an
 // intent (r<=0 returns the base WorkerSessionID; r>0 creates a fresh segment
-// for WORKPAD-backed context relays so long runs avoid chat-history rot).
+// for strong-model escalation relays).
 func WorkerRelaySessionID(explorationID, intentID int64, relay int) string {
 	if relay <= 0 {
 		return WorkerSessionID(explorationID, intentID)
 	}
 	return fmt.Sprintf("exp%d-worker-i%d-r%d", explorationID, intentID, relay)
+}
+
+func readIntentRelaySeq(runDir string) int {
+	if strings.TrimSpace(runDir) == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(filepath.Join(runDir, ".relay-seq"))
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func bumpIntentRelaySeq(runDir string) int {
+	next := readIntentRelaySeq(runDir) + 1
+	if strings.TrimSpace(runDir) != "" {
+		_ = os.MkdirAll(runDir, 0o755)
+		_ = os.WriteFile(filepath.Join(runDir, ".relay-seq"), []byte(strconv.Itoa(next)), 0o644)
+	}
+	return next
 }
 
 func workerSessionHasTranscript(tx *transcript.Store, sessionID string) bool {
@@ -153,30 +174,15 @@ func workerHasPriorSession(tx *transcript.Store, workDir string, usePi bool, ses
 	return workerSessionHasTranscript(tx, sessionID)
 }
 
-func buildPiLaunchInput(baseInput string, intent *db.Node, workpad Workpad, freshRelay, resumingExisting bool, requestID, message string) string {
-	if freshRelay {
-		out := baseInput + RenderWorkpadBlock(workpad) +
-			"\n\n【清爽换班续跑提示】你已在全新会话接手上一轮租约保存的 WORKPAD.json 战术黑板。请先核对 WORKPAD 的 next_actions 与已落库 facts：若目标尚未达成且仍有可执行下一步，直接继续纵深推进；仅当本意图确已收口或受新约束停止时才总结结束。"
-		if message != "" {
-			out += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
-		}
-		return out
-	}
+func buildPiLaunchInput(baseInput string, intent *db.Node, resumingExisting bool, requestID, message string) string {
 	if resumingExisting {
 		if message != "" {
 			return workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message +
 				"\n\n请立即按这条人工输入执行，完成后再根据上下文决定原任务是否需要继续。"
 		}
-		out := workerResumePrompt(intent)
-		if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
-			out += RenderWorkpadBlock(workpad)
-		}
-		return out
+		return workerResumePrompt(intent)
 	}
 	out := baseInput
-	if WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0 {
-		out += RenderWorkpadBlock(workpad)
-	}
 	if message != "" {
 		out += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message + "\n\n请优先执行这条人工输入。"
 	}
@@ -556,7 +562,6 @@ func workerArtifactSpec(runDir string) string {
 	return "\n\n## 运行环境与专项工具规约" +
 		"\n- **工作目录与隔离红线（中间产物输出规约）**：脚本、payload、响应体等一切中间产物一律用相对路径写到专属目录 `" + runDir + "`（已自动建好，禁止写 `/tmp` 或其他绝对路径）；严禁扫描/读取父目录（`../`、其他 `tasks/<id>`、`/tmp` 历史残留）或混用历史凭据（只读白名单：`kb_query` 返回的知识库与 `wordlists/`）。" +
 		"\n- **大输出落盘与防 OOM**：超大工具输出会自动落盘到 `.tool-results/`（或 `cmd-output/`）并仅返回预览，禁整文件读入，用定位 + `read(offset, limit)` 分段读；严禁对大压缩单行 JS/JSON 或全目录跑回溯正则 `grep -E '.{50,}'` 或无范围 `grep -r`，大文件一律用 `python3` 按块提取或加 `--exclude-dir=_blobs --max-count=50`。" +
-		"\n- **专项副手（`delegate_subtask`）**：大体积目录/端口扫描、>500KB 压缩 JS/反编译源码检索、跨目录批量抽接口等脏活，优先委派 1 层快模型副手（同目录、≤5m、每租约限 6 次、支持 `tasks` 并行最多 3 个），取回精炼证据再复核，避免撑爆主上下文。" +
 		"\n- **任务物料/凭据库（可选：`list_materials` / `get_material` / `save_material`）**：仅多账号越权或跨子域复用凭据时按需使用；先 `list_materials` 再 `get_material(id)`，新拿到可复用账号/Token/Cookie 可调 `save_material`（`title` 禁写明文，原文放 `content`）。" +
 		"\n- **按需查证（当前实测优先）**：遇到具体框架/协议疑点时再调 `kb_query` 或 `list_asset_notes(asset_ids)` 查阅，历史备注与知识库仅作查证提示，实测响应永远优先。"
 }
@@ -710,15 +715,11 @@ func intentTerminalOnlyHandoff(intent *db.Node) (bool, string) {
 	return p.Handoff.TerminalOnly, strings.TrimSpace(p.Handoff.Reason)
 }
 
-// renderObjectiveTerminalHandoff builds a two-tier Nonce-fenced handoff block
-// for an escalated strong-model worker:
-//  1. High-trust objective evidence: workspace disk files + raw tool_result
-//     terminal outputs from the prior run (terminal_evidence).
-//  2. Explicitly tagged low-trust prior weak-model WORKPAD.json (if substantive),
-//     wrapped in its own Nonce fence (prior_weak_model_workpad_untrusted) so the
-//     strong model keeps path/script awareness without trusting weak-model
-//     subjective conclusions or premature negative verdicts.
-func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, runDir, reason string, wp Workpad, env dataEnvelope) string {
+// renderObjectiveTerminalHandoff builds a Nonce-fenced objective handoff block
+// for an escalated strong-model worker using workspace disk files and raw
+// tool_result terminal outputs from the prior run (zero subjective weak-model
+// prose).
+func renderObjectiveTerminalHandoff(ts *db.ExplorationStore, intentID int64, runDir, reason string, env dataEnvelope) string {
 	var body strings.Builder
 	if reason != "" {
 		body.WriteString("升档理由: " + reason + "\n")
@@ -826,27 +827,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
 	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
-	tsx.SetWorkpadRunDir(runDir)
 	artReg := NewArtifactRegistry(runDir)
 	tsx.SetArtifactRegistry(artReg)
-	workpad, _ := LoadWorkpad(runDir)
 	usePi := piWorkerEnabled() && w.cfgResolver != nil
 	terminalOnlyHandoff, escalateReason := intentTerminalOnlyHandoff(intent)
-	relaySeg := workpad.RelayCount
-	freshRelay := false
+	relaySeg := readIntentRelaySeq(runDir)
 	if terminalOnlyHandoff && message == "" {
-		// Strong-model escalation relay: always start a brand-new clean session
-		// segment and NEVER inject the prior weaker model's subjective WORKPAD.json.
-		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
-			relaySeg = nextRelay
-			workpad.RelayCount = nextRelay
-		}
-	} else if message == "" && WorkpadIsSubstantive(workpad) && workerHasPriorSession(w.tx, w.workDir, usePi, WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)) {
-		if nextRelay, err := BumpWorkpadRelay(runDir); err == nil {
-			relaySeg = nextRelay
-			workpad.RelayCount = nextRelay
-			freshRelay = true
-		}
+		// Strong-model escalation relay: start a clean session segment with objective terminal evidence only.
+		relaySeg = bumpIntentRelaySeq(runDir)
 	}
 	sessionID := WorkerRelaySessionID(ts.ID(), intent.ID, relaySeg)
 	egressAddr, recordAddr, recordCA := w.resolveWorkerProxies()
@@ -855,7 +843,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.wantConstraints() {
 		constraintText = constraintBlock(ts)
 	}
-	tsx.SetSubtaskRunner(w.newSubtaskRunner(name, intent.ID, runDir, egressAddr, recordAddr, recordCA, captureBinDir, constraintText, hooks, emit))
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -1073,7 +1060,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input += "\n\n【同资产历史轮次实时投影（由 PG 黑板实时生成，已剔除 retracted/superseded 节点；仅作导航提示，勿照抄过期凭据，优先切入新面）】\n" + workerEnv.wrap("asset_briefs", briefExcerpt)
 	}
 	if terminalOnlyHandoff {
-		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workpad, workerEnv); hb != "" {
+		if hb := renderObjectiveTerminalHandoff(ts, intent.ID, runDir, escalateReason, workerEnv); hb != "" {
 			input += hb
 		}
 		emitWrap(db.Activity{
@@ -1084,18 +1071,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	if usePi {
-		resumingPi := !freshRelay && !terminalOnlyHandoff && workerPiSessionHasTranscript(w.workDir, sessionID)
-		piInput := buildPiLaunchInput(input, intent, workpad, freshRelay, resumingPi, requestID, message)
-		if freshRelay {
-			emitWrap(db.Activity{
-				Kind:    "text",
-				Summary: fmt.Sprintf("[Workpad] 清爽换班接力 (r%d)：已加载局部战术黑板（%s）", relaySeg, WorkpadDigest(workpad)),
-				Detail:  WorkpadDigest(workpad),
-			})
-		}
+		resumingPi := !terminalOnlyHandoff && workerPiSessionHasTranscript(w.workDir, sessionID)
+		piInput := buildPiLaunchInput(input, intent, resumingPi, requestID, message)
 		reason, writes, finalText, err := w.executeWithPiSummary(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
 		if message == "" {
-			RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err, finalText)
+			SaveIntentExitSummary(ts, intent, runDir, finalText)
 		}
 		return reason, writes, err
 	}
@@ -1107,24 +1087,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
-	// Fresh-context relay vs legacy resume:
-	// - On strong-model escalation (terminalOnlyHandoff), start a clean session
-	//   with objective terminal outputs only (zero weak-model WORKPAD/chat).
-	// - When a substantive WORKPAD.json exists from a prior lease/segment and
-	//   this is an automated continuation (message == ""), start cleanly on the
-	//   new relay segment with WORKPAD.json injected — zero chat-history rot.
-	// - Otherwise fall back to resuming the active segment transcript.
 	alreadyRecorded := false
-	if terminalOnlyHandoff {
-		// Clean fresh session; objective terminal handoff already appended to input.
-	} else if freshRelay {
-		input += RenderWorkpadBlock(workpad)
-		emitWrap(db.Activity{
-			Kind:    "text",
-			Summary: fmt.Sprintf("[Workpad] 清爽换班接力 (r%d)：已加载局部战术黑板（%s）", relaySeg, WorkpadDigest(workpad)),
-			Detail:  WorkpadDigest(workpad),
-		})
-	} else {
+	if !terminalOnlyHandoff {
 		if w.tx != nil {
 			_ = s.Resume(opts.SessionID)
 			alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
@@ -1134,9 +1098,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			} else if len(s.Messages()) > 0 {
 				seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
 			}
-		}
-		if len(s.Messages()) == 0 && (WorkpadIsSubstantive(workpad) || len(workpad.PlannerSteers) > 0) {
-			input += RenderWorkpadBlock(workpad)
 		}
 	}
 	if message != "" {
@@ -1151,15 +1112,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 
-	// Budgets + settlement are owned by the SDK (MaxTurns/MaxDuration + Settlement):
-	// on hit it runs a wrap-up turn and finishes with ReasonMaxTurns/ReasonTimeout.
-	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
-	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
-	// still settles (no external hard-timeout backstop needed). ctx itself carries only
-	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	finalText, reason, err := captureRunSession(ctx, s, input, emitWrap)
 	if message == "" {
-		RecordIntentAssetBriefs(taskDir, ts, intent, briefAssetIDs, assetRound, runDir, reason, err, finalText)
+		SaveIntentExitSummary(ts, intent, runDir, finalText)
 	}
 	return reason, tsx.Writes(), err
 }

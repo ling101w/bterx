@@ -79,7 +79,8 @@ type ToolSet struct {
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
 	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	taskID          int64  // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	taskDir         string // <workDir>/tasks/<taskID>, for host-side primary evidence inspection (peek_intent_evidence)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -113,13 +114,6 @@ type ToolSet struct {
 	workerCapacity   func() int
 	extendDeadline   func(addSeconds int, reason string) (DeadlineExtensionResult, error)
 	verifier         *evidence.Verifier
-	dreamerProposals func() []DreamerProposal
-	// L0 Playbook storage roots (wired by Planner for update_playbook).
-	playbookWorkDir string
-	playbookTaskDir string
-	workpadRunDir   string
-	// Per-intent bounded 1-level sub-worker delegation (wired by Worker).
-	subtaskRunner SubtaskRunner
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
 	enrich EnrichTrigger
@@ -216,20 +210,13 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 
-// SetPlaybookDirs wires the workDir and per-task directory used by
-// update_playbook to persist PLAYBOOK.json and scan L1 shared_index.
-func (t *ToolSet) SetPlaybookDirs(workDir, taskDir string) {
-	t.playbookWorkDir = workDir
-	t.playbookTaskDir = taskDir
-}
+// SetTaskDir wires <workDir>/tasks/<taskID> so peek_intent_evidence can inspect
+// host-persisted .tool-results/ and pi session logs safely inside the task dir.
+func (t *ToolSet) SetTaskDir(dir string) { t.taskDir = strings.TrimSpace(dir) }
 
 // SetVerifier wires the pure-Go Proof-Carrying verifier for verify_poc and
 // deterministic report_finding validation.
 func (t *ToolSet) SetVerifier(v *evidence.Verifier) { t.verifier = v }
-
-// SetDreamerProposals wires read-only background Dreamer synthesis leads for
-// graph_overview.
-func (t *ToolSet) SetDreamerProposals(fn func() []DreamerProposal) { t.dreamerProposals = fn }
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block
@@ -855,11 +842,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	if idMatrix := extractIdentityMatrix(factNodes, nodeAnchors, assetMeta); idMatrix != nil {
 		out["identity_matrix"] = idMatrix
-	}
-	if t.dreamerProposals != nil {
-		if props := t.dreamerProposals(); len(props) > 0 {
-			out["dreamer_leads"] = props
-		}
 	}
 	if t.listProfiles != nil {
 		if profs := t.listProfiles(); len(profs) > 1 {
@@ -1487,9 +1469,6 @@ type intentItem struct {
 	ModelReason        string            `json:"model_reason"`
 	BudgetTier         string            `json:"budget_tier"`
 	RunSeconds         json.RawMessage   `json:"run_seconds"`
-	Lane               string            `json:"lane"`
-	HostLock           *bool             `json:"host_lock"`
-	ResourceKey        string            `json:"resource_key"`
 	TargetHost         string            `json:"target_host"`
 	ToolBudget         json.RawMessage   `json:"tool_budget"`
 	CheckInMinutes     json.RawMessage   `json:"check_in_minutes"`
@@ -1640,10 +1619,6 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if err != nil {
 		return 0, err
 	}
-	lane, hostLock, err := NormalizeIntentLane(it.Lane, budgetTier, it.HostLock)
-	if err != nil {
-		return 0, err
-	}
 	checkInMin, err := NormalizeCheckInMinutes(int(pid(it.CheckInMinutes)))
 	if err != nil {
 		return 0, err
@@ -1750,15 +1725,6 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	if runSeconds > 0 {
 		payload["run_seconds"] = runSeconds
 	}
-	if lane != "" {
-		payload["lane"] = lane
-	}
-	if hostLock || it.HostLock != nil {
-		payload["host_lock"] = hostLock
-	}
-	if rk := NormalizeResourceKey(it.ResourceKey); rk != "" {
-		payload["resource_key"] = rk
-	}
 	if h := strings.TrimSpace(it.TargetHost); h != "" {
 		payload["target_host"] = h
 	}
@@ -1787,9 +1753,6 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"tool_budget":         intp("工具调用预算(30~600)"),
 			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
 			"run_seconds":         intp("墙钟秒数上限(180~3600)"),
-			"lane":                map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "可选标签(recon/deep，默认不锁)"},
-			"host_lock":           map[string]any{"type": "boolean", "description": "默认 false 并发；仅需整机独占时传 true"},
-			"resource_key":        str("细粒度互斥锁键(默认不锁，如 session:admin)"),
 			"target_host":         str("主目标主机/域名"),
 			"check_in_minutes":    intp("复查间隔(5~60m)"),
 			"idempotency_key":     str("幂等键"),
@@ -2688,12 +2651,6 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 			if err := t.steerWork(id, msg); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			workpadSuffix := ""
-			if wp, wpErr := RecordWorkpadSteer(t.playbookTaskDir, id, msg); wpErr == nil {
-				if dig := WorkpadDigest(wp); dig != "" {
-					workpadSuffix = " | 当前局部黑板：" + dig
-				}
-			}
 			if a.AlsoAssetNote {
 				aids := dedupInt64(pidList(a.AssetIDs))
 				if len(aids) == 0 {
@@ -2707,11 +2664,11 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 						"confidence": "observed",
 					}, 6, db.StateFactConfirmed, "planner", aids); noteErr == nil {
 						t.writes.Facts++
-						return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效并已写入 WORKPAD 防换班丢失），并同步登记资产共享备注 #%d%s", id, noteID, workpadSuffix)), nil
+						return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效），并同步登记资产共享备注 #%d", id, noteID)), nil
 					}
 				}
 			}
-			return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效并已写入 WORKPAD 防换班丢失）%s", id, workpadSuffix)), nil
+			return actool.Text(fmt.Sprintf("已向意图 %d 的 work 注入纠偏指令（下一步生效）", id)), nil
 		})
 }
 

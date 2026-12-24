@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -371,7 +372,7 @@ func (s *Server) runSemanticFindingVerifier(ctx context.Context, taskID int64, f
 }
 
 func (s *Server) verifierProviderForTask(taskID int64) (llm.Provider, string) {
-	if prov, model := s.subtaskFastProvider(); prov != nil {
+	if prov, model := s.fastModelProvider(); prov != nil {
 		return prov, model
 	}
 	if taskID > 0 {
@@ -717,4 +718,15 @@ func isHighValuePrimitivePair(a, b string) bool {
 	default:
 		return false
 	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

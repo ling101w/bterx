@@ -582,9 +582,6 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingCaseTools()
 	s.retireLegacyChainReviewer()
 	s.seedPlannerCommanderTools()
-	s.seedPlannerEvolutionTools()
-	s.seedWorkerSubtaskTool()
-	s.seedWorkpadAndSubtaskV2Tools()
 	s.seedPlannerDeadlineTool()
 	s.seedSRCPlannerTools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
@@ -688,62 +685,8 @@ func (s *Server) seedPlannerCommanderTools() {
 	})
 }
 
-// seedPlannerEvolutionTools grants update_playbook to planner on existing
-// databases and refreshes add_intent / update_playbook schemas & descriptions
-// so dynamic timeout budgets (budget_tier/run_seconds) and L0 PLAYBOOK.json
-// work immediately after upgrade.
-func (s *Server) seedPlannerEvolutionTools() {
-	const flag = "planner_evolution_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("planner", []string{"update_playbook"}); err != nil {
-			return err
-		}
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			"add_intent":      true,
-			"update_playbook": true,
-		}, false)
-	})
-}
-
-// seedWorkerSubtaskTool grants delegate_subtask to worker on existing databases
-// once so workers can delegate bounded 1-level sub-tasks immediately after upgrade.
-func (s *Server) seedWorkerSubtaskTool() {
-	const flag = "worker_subtask_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("worker", []string{agent.SubtaskToolName}); err != nil {
-			return err
-		}
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			agent.SubtaskToolName: true,
-		}, false)
-	})
-}
-
-// seedWorkpadAndSubtaskV2Tools binds update_workpad (worker) and
-// get_worker_workpad (planner, mainagent) on existing databases and refreshes
-// delegate_subtask schema/description with parallel batch support.
-func (s *Server) seedWorkpadAndSubtaskV2Tools() {
-	const flag = "worker_workpad_subtask_v2"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("worker", []string{agent.WorkpadUpdateToolName, agent.SubtaskToolName}); err != nil {
-			return err
-		}
-		if err := tx.AddAgentToToolBinding("planner", []string{agent.WorkpadGetToolName}); err != nil {
-			return err
-		}
-		if err := tx.AddAgentToToolBinding("mainagent", []string{agent.WorkpadGetToolName}); err != nil {
-			return err
-		}
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			agent.WorkpadUpdateToolName: true,
-			agent.WorkpadGetToolName:    true,
-			agent.SubtaskToolName:       true,
-		}, false)
-	})
-}
-
 // seedPlannerDeadlineTool binds extend_task_deadline to planner on existing
-// databases and refreshes update_playbook description for soft normalization.
+// databases.
 func (s *Server) seedPlannerDeadlineTool() {
 	const flag = "planner_deadline_extension_v1"
 	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
@@ -752,16 +695,15 @@ func (s *Server) seedPlannerDeadlineTool() {
 		}
 		return refreshBuiltinSeedsTx(tx, map[string]bool{
 			agent.ExtendTaskDeadlineToolName: true,
-			"update_playbook":                true,
 		}, false)
 	})
 }
 
 // seedSRCPlannerTools binds active SRC tools (escalate_work, materials vault,
-// downstream reporter/retester verification tools) and unbinds retired
-// triage_assets on existing databases.
+// downstream reporter/retester verification tools) and unbinds retired tools on
+// existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v20"
+	const flag = "src_planner_funnel_v21"
 	var disabledReviewers, deletedTools int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		if err := tx.AddAgentToToolBinding("planner", []string{
@@ -774,7 +716,7 @@ func (s *Server) seedSRCPlannerTools() {
 		// Unbind retired, overlapping, or policy-blocked DB bindings from planner.
 		for _, k := range []string{
 			agent.TriageAssetsToolName,
-			agent.WorkpadGetToolName,
+			"get_worker_workpad",
 			"request_goal_review",
 			"get_worker_output",
 			"list_companies",
@@ -803,7 +745,8 @@ func (s *Server) seedSRCPlannerTools() {
 		}
 		for _, k := range []string{
 			"get_finding_traffic",
-			agent.WorkpadUpdateToolName,
+			"update_workpad",
+			"delegate_subtask",
 			"record_intelligence",
 			"search_all_worker_traces",
 		} {
@@ -818,7 +761,7 @@ func (s *Server) seedSRCPlannerTools() {
 		}); err != nil {
 			return err
 		}
-		if err := tx.RemoveAgentFromTool("mainagent", agent.WorkpadGetToolName); err != nil {
+		if err := tx.RemoveAgentFromTool("mainagent", "get_worker_workpad"); err != nil {
 			return err
 		}
 		if err := tx.RemoveAgentFromTool("mainagent", "record_intelligence"); err != nil {
@@ -900,7 +843,7 @@ func (s *Server) seedSRCPlannerTools() {
 		}
 		// Remove retired/redundant built-in tool rows from /system/tools/ (no longer seeded on startup).
 		retiredSystemTools := []string{
-			"update_workpad", "get_worker_workpad",
+			"update_workpad", "get_worker_workpad", "delegate_subtask",
 			"request_goal_review", "reject_goal_review",
 			"triage_assets", "update_playbook", "goal_met",
 			"chain_review_snapshot", "chain_review_publish",
@@ -1100,16 +1043,11 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPrompt("planner_prompt_src_commander_v12", "planner", "取消双车道默认整机锁，改为默认并发与按需显式 host_lock/resource_key,一次性")
+	s.reseedBuiltinPrompt("planner_prompt_src_commander_v13", "planner", "彻底删除意图互斥锁、Dreamer 与 Playbook，全并发放开,一次性")
 }
 
-// reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
-// 写观察+试探性读法」整句、并把 confidence(observed/inferred)与「是否穷尽本意图手段」解耦(这些易误导规划者),
-// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外。bump flag 让存量旧库再刷一次。
-// SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
-// settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	s.reseedBuiltinPrompt("worker_prompt_compact_v8", "worker", "查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性")
+	s.reseedBuiltinPrompt("worker_prompt_compact_v9", "worker", "退役 delegate_subtask 嵌套副手与磁盘 briefs 追加文件,一次性")
 }
 
 // reseedReporterPrompt upgrades existing databases' reporter agent prompt once

@@ -19,7 +19,7 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	if plannerToolAllowed(TriageAssetsToolName, false) || plannerToolAllowed(TriageAssetsToolName, true) {
 		t.Fatal("triage_assets must not be exposed to planner")
 	}
-	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook", WorkpadGetToolName, "request_goal_review", "reject_goal_review"} {
+	for _, pruned := range []string{"get_worker_output", "list_worker_traces", "list_companies", "diff_identity", "update_playbook", "get_worker_workpad", "request_goal_review", "reject_goal_review"} {
 		if plannerToolNames[pruned] || plannerToolAllowed(pruned, false) || plannerToolAllowed(pruned, true) {
 			t.Fatalf("pruned redundant planner tool %q must not be allowed", pruned)
 		}
@@ -28,7 +28,7 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 		t.Fatal("planner must directly own prove_goal after retiring experimental Reviewer")
 	}
 	for _, tool := range NewToolSet(nil, "planner").PlannerTools() {
-		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == WorkpadGetToolName || tool.Name() == "goal_met" {
+		if tool.Name() == "get_worker_output" || tool.Name() == "list_companies" || tool.Name() == "update_playbook" || tool.Name() == "get_worker_workpad" || tool.Name() == "goal_met" {
 			t.Fatalf("pruned redundant tool %q still in PlannerTools()", tool.Name())
 		}
 		if tool.Name() == EscalateWorkToolName && strings.Contains(tool.Description(), "WORKPAD") {
@@ -36,7 +36,7 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 		}
 	}
 	for _, tool := range NewToolSet(nil, "worker").WorkerTools() {
-		if tool.Name() == WorkpadUpdateToolName || tool.Name() == "record_intelligence" || tool.Name() == "search_all_worker_traces" {
+		if tool.Name() == "update_workpad" || tool.Name() == "delegate_subtask" || tool.Name() == "record_intelligence" || tool.Name() == "search_all_worker_traces" {
 			t.Fatalf("retired/pruned tool %q still in WorkerTools()", tool.Name())
 		}
 	}
@@ -60,39 +60,7 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 	}
 }
 
-func TestNormalizeIntentLaneAndCheckInMinutes(t *testing.T) {
-	// Deep tier/lane is unlocked by default (concurrency open unless host_lock=true is explicitly passed).
-	lane, lock, err := NormalizeIntentLane("", BudgetTierDeep, nil)
-	if err != nil || lane != LaneDeep || lock {
-		t.Fatalf("deep tier default = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
-	}
-	lane, lock, err = NormalizeIntentLane(LaneDeep, "", nil)
-	if err != nil || lane != LaneDeep || lock {
-		t.Fatalf("deep lane default = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
-	}
-	lane, lock, err = NormalizeIntentLane("", BudgetTierQuick, nil)
-	if err != nil || lane != LaneRecon || lock {
-		t.Fatalf("quick tier default = (%q,%v,%v), want (recon,false,nil)", lane, lock, err)
-	}
-	tr := true
-	lane, lock, err = NormalizeIntentLane(LaneDeep, "", &tr)
-	if err != nil || lane != LaneDeep || !lock {
-		t.Fatalf("explicit host_lock=true = (%q,%v,%v), want (deep,true,nil)", lane, lock, err)
-	}
-	f := false
-	lane, lock, err = NormalizeIntentLane(LaneDeep, "", &f)
-	if err != nil || lane != LaneDeep || lock {
-		t.Fatalf("explicit host_lock=false = (%q,%v,%v), want (deep,false,nil)", lane, lock, err)
-	}
-	if _, _, err := NormalizeIntentLane("invalid", "", nil); err == nil {
-		t.Fatal("expected invalid lane to error")
-	}
-	if rk := NormalizeResourceKey("  Session:Admin-1  "); rk != "session:admin-1" {
-		t.Fatalf("NormalizeResourceKey = %q, want session:admin-1", rk)
-	}
-	if rk := NormalizeResourceKey(strings.Repeat("a", 200)); len([]rune(rk)) != MaxResourceKeyRunes {
-		t.Fatalf("NormalizeResourceKey cap len = %d, want %d", len([]rune(rk)), MaxResourceKeyRunes)
-	}
+func TestNormalizeCheckInMinutes(t *testing.T) {
 	if m, err := NormalizeCheckInMinutes(20); err != nil || m != 20 {
 		t.Fatalf("valid check_in_minutes=20 failed: %d %v", m, err)
 	}
@@ -179,48 +147,6 @@ func TestBuildLayeredChainViewSemanticTriageAndCrossAssetClues(t *testing.T) {
 	}
 }
 
-func TestPlaybookParkedRevisitConditionValidationAndMatching(t *testing.T) {
-	// Parked without revisit_condition must be rejected.
-	bad := Playbook{
-		Hypotheses: []PlaybookHypothesis{
-			{TargetID: "admin.corp.test", Path: "role escalation", Status: HypothesisParked},
-		},
-	}
-	if err := ValidatePlaybook(&bad); err == nil {
-		t.Fatal("expected parked hypothesis without revisit_condition to fail validation")
-	}
-
-	pb := Playbook{
-		Hypotheses: []PlaybookHypothesis{
-			{
-				TargetID:         "admin.corp.test",
-				Path:             "cross-tenant export BOLA",
-				Status:           HypothesisParked,
-				Checkpoint:       "endpoint /api/export confirmed, returns 401 anon",
-				RevisitCondition: "valid_session / second_account",
-			},
-			{
-				TargetID:         "internal.corp.test",
-				Path:             "metadata token read",
-				Status:           HypothesisParked,
-				RevisitCondition: "internal_ssrf",
-			},
-		},
-	}
-	if err := ValidatePlaybook(&pb); err != nil {
-		t.Fatalf("valid parked playbook rejected: %v", err)
-	}
-
-	hits := MatchParkedRevisitConditions(pb, "在测试环境拿到有效登录态 Cookie 和账号B凭据")
-	if len(hits) != 1 || hits[0].TargetID != "admin.corp.test" {
-		t.Fatalf("expected admin.corp.test matched by valid_session/second_account, got %+v", hits)
-	}
-	hits2 := MatchParkedRevisitConditions(pb, "图片代理接口存在 SSRF 可访问 127.0.0.1")
-	if len(hits2) != 1 || hits2[0].TargetID != "internal.corp.test" {
-		t.Fatalf("expected internal.corp.test matched by internal_ssrf, got %+v", hits2)
-	}
-}
-
 func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
@@ -277,9 +203,9 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 		t.Fatalf("ProveGoal must reject asset_triage node #%d, got err=%v res=%+v", id2, err, proofRes)
 	}
 
-	// 4. add_intent with lane=deep defaults host_lock off, and persists optional resource_key + check_in_minutes cleanly.
+	// 4. add_intent persists budget_tier + check_in_minutes and ignores retired lock/lane fields cleanly.
 	addRes, err := ts.addIntent().Call(t.Context(), json.RawMessage(fmt.Sprintf(
-		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","budget_tier":"deep","resource_key":"Session:PayAdmin","check_in_minutes":20}`,
+		`{"summary":"深度测试支付接口越权","asset_ids":[%d],"lane":"deep","host_lock":true,"resource_key":"Session:PayAdmin","budget_tier":"deep","check_in_minutes":20}`,
 		aHigh,
 	)), nil)
 	if err != nil || addRes.IsError {
@@ -297,8 +223,13 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 	if err := json.Unmarshal(node.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["lane"] != LaneDeep || payload["host_lock"] == true || payload["resource_key"] != "session:payadmin" || int(payload["check_in_minutes"].(float64)) != 20 {
+	if payload["budget_tier"] != BudgetTierDeep || int(payload["check_in_minutes"].(float64)) != 20 {
 		t.Fatalf("unexpected persisted SRC intent payload: %+v", payload)
+	}
+	for _, retired := range []string{"host_lock", "resource_key", "lane"} {
+		if _, exists := payload[retired]; exists {
+			t.Fatalf("retired scheduling field %q should not be persisted: %+v", retired, payload)
+		}
 	}
 
 	// 5. unexploredBacklogHints ignores aNoise (tier=ignore).

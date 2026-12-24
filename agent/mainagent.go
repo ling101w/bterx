@@ -134,9 +134,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals 新增目标 → 给 planner 记一条「人新增了目标：…」触发
 	tsx.SetNotifyHint(notifyHint) // add_hint 新增提示 → 给 planner 记一条「人新增了 N 条战略提示：…」触发
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好并挂给 ToolSet（供 get_worker_workpad / steer_work 同步）。
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好并挂给 ToolSet（供 peek_intent_evidence 读取原始产物）。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
-	tsx.SetPlaybookDirs(m.workDir, mainDir)
+	tsx.SetTaskDir(mainDir)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), m.srcTools...)

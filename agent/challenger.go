@@ -27,7 +27,7 @@ const (
 
 const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Blindspot Challenger）】，只做原始证据审查与破局规划，不直接对目标发包执行。
 
-当前任务已连续多个已结案意图（barren_streak）没有产出新漏洞或有效正向原语，这通常意味着图中至少存在一条把“未读源码的黑盒脑补”或“超范围局部阴性结论”写成既定事实的毒 Fact/死路，锁死了后续攻击面。
+当前任务已连续多个已结案意图（barren_streak）没有产出新漏洞或有效正向原语，这通常意味着图中至少存在一条把“未读源码的黑盒脑补”或“超范围局部阴性结论”写成既定事实的毒 Fact/死路，或遗漏了跨资产/跨子域的组合利用链条。
 
 强制工作纪律：
 1. 先看输入里的 high_impact_root_facts 和 recent_barren_intent_ids；
@@ -82,7 +82,7 @@ func (c Challenger) Run(
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.SetPlaybookDirs(c.WorkDir, taskDir)
+	tsx.SetTaskDir(taskDir)
 
 	res := &ChallengerResult{}
 	var mu sync.Mutex

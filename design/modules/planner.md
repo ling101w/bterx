@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-作为单任务内唯一的战略调度大脑，统一负责全局态势研判、默认并发与按需显式互斥派单、自主分配工具预算、监控运行中 Worker、按需模型分级与原地升档、纠偏与止损、修订失实事实，以及核对实证后执行目标验收。
+作为单任务内唯一的战略调度大脑，统一负责全局态势研判、全并发无锁派单、自主分配工具预算、监控运行中 Worker、按需模型分级与原地升档、纠偏与止损、修订失实事实，以及核对实证后执行目标验收。
 
 ## 2. 输入与三层按需取数模型
 
@@ -10,7 +10,7 @@
 
 1. **第一层 · 全局态势摘要（引擎每轮自动预取，Nonce 围栏包裹）**：
    - `running_intents`：所有在跑 Worker 的实时状态快照（由 Go 内存探针提供，含已用步数 `tool_calls`、预算 `tool_budget`、最近工具 `last_tool`、最新一句进展 `last_progress_note`、距上次进展秒数 `since_last_progress_seconds`）；
-   - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`、`graph_seq` 增量游标，以及当工作台已配置内容时的只读 SRC 态势块（`BuildPlannerSRCWorkbenchSummary`：密封身份角色、加签器、细粒度覆盖率/阻塞项、未清理脏对象与待处理人工建议，空配置 0 字符损耗）。
+   - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`worker_slots`、`graph_seq` 增量游标，以及当工作台已配置内容时的只读 SRC 态势块（`BuildPlannerSRCWorkbenchSummary`：密封身份角色、加签器、细粒度覆盖率/阻塞项、未清理脏对象与待处理人工建议，空配置 0 字符损耗）。
 2. **第二层 · 分类列表检索（按需调用）**：`list_facts`、`list_findings`、`list_assets`、`list_untested_assets`、`list_goals`、`list_materials`、`get_worker_trace(intent_id [, q])`、`search_all_worker_traces`。
 3. **第三层 · 原始详情钻取（定点拉取）**：`node_detail(id)`（单节点完整内容）、`get_worker_trace(intent_id, step_ids=[...])`（拉取运行中或已完成 Worker 指定步骤的完整原始输出，单次最多 5 步）。
 
@@ -24,22 +24,22 @@
   - 被动实时概览：每轮自动随 `graph_overview.running_intents` 下发，无需调用工具；
   - 主动详情查看：`get_worker_trace(intent_id)` 查看任意运行中或已完成 Worker 的逐步动作摘要流，支持 `q` 关键字过滤与 `step_ids` 拉取完整原始输出。
 - **执行控制（`execution_control`）**：
-  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids` 与指定模型 Profile；默认放开并发（不再对 `deep` 默认施加整机锁），仅在确实易互踢或强排他的高危场景按需显式传 `host_lock: true` 或细粒度 `resource_key`（保留兼容可选 `lane` 标签）；
+  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids`、`coverage_key` 与指定模型 Profile；全并发放开（无 `host_lock` / `resource_key` / `lane` 意图互斥锁，避免跨站或同站多模块假死锁）；
   - `steer_work`：向运行中的 Worker 注入纠偏提示（单意图冷却 2m，上限 3 次）；
   - `escalate_work`：原地终止当前弱模型 Worker，保留意图 ID 与工作目录真实产物，切换至指定的强模型 Profile 并仅移交分层客观终端输出重新入队；
   - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。
 - **证据修订（`evidence_revision`）**：`retract_fact`（将失实事实标记为 `disputed` / `retracted` 并追加不可覆盖的 `retraction_history` 审计记录）、`record_asset_note`。
 - **目标验收（`goal_verification`）**：逐字核对目标硬指标（严重级别、数量、指定范围），结合 `list_findings` 核实本任务 `confirmed` 实证后，调用 `prove_goal` 完成验收。
-- **盲点破局审计官协同（`agent/challenger.go` + `server/challenger.go`）**：当任务连续 ≥3 条已结案意图无新漏洞或正向原语（`barren_streak >= 3`）时，引擎异步拉起单飞盲点破局官（冷却 ≥3 意图 & 90s，限 8 步/90s）：**硬门禁必须先调 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）**才能执行 `supersede_fact` 淘汰黑盒臆断毒 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核并可新开 1~2 条正交破局意图。与 Verifier 触发互斥、与 Dreamer 互补。
+- **盲点破局与跨资产拼图官协同（`agent/challenger.go` + `server/challenger.go`）**：当任务连续 ≥3 条已结案意图无新漏洞或正向原语（`barren_streak >= 3`）时，引擎异步拉起单飞盲点破局官（冷却 ≥3 意图 & 90s，限 8 步/90s）：**硬门禁必须先调 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）**才能执行 `supersede_fact` 淘汰黑盒臆断毒 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核，并兼顾跨资产/跨子域组合链与手法迁移（替代原定时后台 Dreamer），新开 1~2 条正交破局意图。与 Verifier 触发互斥。
 
 ## 4. 唤醒条件与 Quiet Gate
 
 - **Quiet Gate 静默过滤**：当在跑意图健康且无状态跃迁、异常或复查闹钟时，Go 引擎直接跳过本轮规划（0 Token）。
-- **硬唤醒源**：首轮空队列、意图完成或耗尽、新漏洞入库（`report_finding`）、高置信探针异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）、无进展复查闹钟 `progress_checkin`（快模型默认 15m / 强模型默认 25m / 或自定义 `check_in_minutes`）、后台 `dreamer_advice`、新事实命中 `PARKED:` 唤醒词、人工消息与心跳兜底。
+- **硬唤醒源**：首轮空队列、意图完成或耗尽、新漏洞入库（`report_finding`）、高置信探针异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）、无进展复查闹钟 `progress_checkin`（快模型默认 15m / 强模型默认 25m / 或自定义 `check_in_minutes`）、新事实命中 `PARKED:` 唤醒词、人工消息与心跳兜底。
 
 ## 5. 上下游依赖关系
 
-- **上游**：`server/engine.go` (`plannerLoop`, `shouldSkipPlannerRound`)、`server/supervisor_probe.go`、`server/dreamer.go`、`agent/commander.go`、`agent/planner_memo.go`
+- **上游**：`server/engine.go` (`plannerLoop`, `shouldSkipPlannerRound`)、`server/supervisor_probe.go`、`server/challenger.go`、`agent/commander.go`、`agent/planner_memo.go`
 - **下游**：`db.ExplorationStore`、`server/engine.go`（控制动作执行）、`agent/compaction.go`（冷图后台压缩）、`agent/worker.go`
 
 ## 6. 核心实现映射

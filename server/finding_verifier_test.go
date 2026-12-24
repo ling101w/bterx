@@ -84,41 +84,6 @@ func TestShouldSkipPlannerRoundWakesOnVerifierTriggers(t *testing.T) {
 	}
 }
 
-func TestDreamerShouldSkipShortSingleTargetWhenVerifierActive(t *testing.T) {
-	t.Setenv("ARTEX_DREAMER_ENABLED", "")
-	t.Setenv("ARTEX_DREAMER_MODE", "auto")
-
-	shortSingle := &Task{
-		Description:    "测试 https://app.example.test 登录越权",
-		Goal:           "验证越权",
-		TimeoutSeconds: 1800,
-	}
-	if !dreamerShouldSkipForTask(shortSingle, true) {
-		t.Fatal("short single-target task should skip Dreamer when auto_verify_findings is active")
-	}
-	if dreamerShouldSkipForTask(shortSingle, false) {
-		t.Fatal("short single-target task should keep Dreamer when auto_verify_findings is off")
-	}
-
-	multiHost := &Task{
-		Description:    "测试 https://a.example.test 和 https://b.example.test",
-		Goal:           "跨资产排查",
-		TimeoutSeconds: 1800,
-	}
-	if dreamerShouldSkipForTask(multiHost, true) {
-		t.Fatal("multi-host task must keep Dreamer active even when verifier is enabled")
-	}
-
-	longSingle := &Task{
-		Description:    "长跑 https://app.example.test",
-		Goal:           "深度审计",
-		TimeoutSeconds: 7200,
-	}
-	if dreamerShouldSkipForTask(longSingle, true) {
-		t.Fatal("long-running task (>45m) must keep Dreamer active")
-	}
-}
-
 func TestFindingVerifierDeterministicPipelinePG(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

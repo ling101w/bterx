@@ -3,10 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -48,7 +46,7 @@ func TestZeroPolicyProgressCheckInAlarmCoversPinnedAndMultiFinding(t *testing.T)
 
 	// Pinned strong-model worker that ALREADY found 1 finding 30m ago, then made
 	// zero progress for 26m -> MUST still ring progress_checkin (no blindspot!).
-	tm := e.beginIntentTelemetryWithMeta(task.ID, 901, "work#1", 7, agent.LaneDeep, true, "api.corp.test", 0, 0)
+	tm := e.beginIntentTelemetryWithMeta(task.ID, 901, "work#1", 7, "api.corp.test", 0, 0)
 	defer e.endIntentTelemetry(901)
 	tm.mu.Lock()
 	tm.startedAt = now.Add(-40 * time.Minute)
@@ -65,7 +63,7 @@ func TestZeroPolicyProgressCheckInAlarmCoversPinnedAndMultiFinding(t *testing.T)
 	}
 
 	// Custom check_in_minutes=8 on a fast worker fires after 9m without progress.
-	tm2 := e.beginIntentTelemetryWithMeta(task.ID, 902, "work#2", 0, agent.LaneRecon, false, "dev.corp.test", 8, 0)
+	tm2 := e.beginIntentTelemetryWithMeta(task.ID, 902, "work#2", 0, "dev.corp.test", 8, 0)
 	defer e.endIntentTelemetry(902)
 	tm2.mu.Lock()
 	tm2.startedAt = now.Add(-9 * time.Minute)
@@ -90,7 +88,7 @@ func TestZeroPolicyProgressCheckInAlarmCoversPinnedAndMultiFinding(t *testing.T)
 
 func TestProbeWAFCooldownSignalDetection(t *testing.T) {
 	e := NewEngine(nil)
-	tm := e.beginIntentTelemetryWithMeta("401", 801, "work#1", 0, agent.LaneDeep, true, "waf.corp.test", 0, 0)
+	tm := e.beginIntentTelemetryWithMeta("401", 801, "work#1", 0, "waf.corp.test", 0, 0)
 	defer e.endIntentTelemetry(801)
 
 	for i := 0; i < wafSignalHitThreshold-1; i++ {
@@ -113,14 +111,14 @@ func TestProbeWAFCooldownSignalDetection(t *testing.T) {
 	}
 }
 
-func TestDualLaneClaimNextHostLockAndWAFCooldownPG(t *testing.T) {
+func TestClaimNextFullConcurrencyAndWAFCooldownPG(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer m.Close()
 
-	task, err := m.CreateTask("dual-lane-test", "测试同 Host 深度互斥与 WAF 冷却", nil, 0, 0)
+	task, err := m.CreateTask("full-conc-waf-test", "无意图锁全并发与 WAF 冷却测试", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,65 +135,53 @@ func TestDualLaneClaimNextHostLockAndWAFCooldownPG(t *testing.T) {
 	}
 
 	e := NewEngine(m)
-	// Seed 3 open intents by descending priority:
-	// #1 (prio 9): deep + host_lock on api.corp.test
-	// #2 (prio 8): deep + host_lock on admin.corp.test
-	// #3 (prio 7): recon (host_lock=false) on api.corp.test
-	idDeepAPI, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "深挖 api 越权", "asset_ids": []int64{aAPI}, "lane": agent.LaneDeep, "host_lock": true,
+	// Seed 3 open intents: two on api.corp.test (even carrying legacy host_lock/resource_key fields),
+	// one on admin.corp.test.
+	idAPI1, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "深挖 api 越权", "asset_ids": []int64{aAPI}, "host_lock": true, "resource_key": "session:admin",
 	}, 9, []int64{aAPI}, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idDeepAdmin, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "深挖 admin 认证", "asset_ids": []int64{aAdmin}, "lane": agent.LaneDeep, "host_lock": true,
+	idAdmin, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "深挖 admin 认证", "asset_ids": []int64{aAdmin},
 	}, 8, []int64{aAdmin}, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idReconAPI, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "广度 JS 抽取", "asset_ids": []int64{aAPI}, "lane": agent.LaneRecon, "host_lock": false,
+	idAPI2, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary": "深挖 api 报表导出", "asset_ids": []int64{aAPI}, "host_lock": true, "resource_key": "session:admin",
 	}, 7, []int64{aAPI}, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate an already-running deep locked intent on api.corp.test.
-	e.beginIntentTelemetryWithMeta(task.ID, 9999, "work#0", 0, agent.LaneDeep, true, "api.corp.test", 0, 0)
-	defer e.endIntentTelemetry(9999)
-
-	// 1. Put admin.corp.test in WAF cooldown -> claimNext must skip BOTH idDeepAPI (host locked)
-	// and idDeepAdmin (WAF cooled), and claim idReconAPI (host_lock=false)!
+	// Put admin.corp.test in WAF cooldown -> claimNext skips admin and claims BOTH api intents concurrently!
 	e.setHostWAFCooldown(task.ID, "admin.corp.test", 5*time.Minute, "429")
-	claimed := e.claimNext(task, "work#1")
-	if claimed == nil || claimed.ID != idReconAPI {
-		t.Fatalf("expected recon intent #%d claimed while api locked & admin cooled, got %+v", idReconAPI, claimed)
+	c1 := e.claimNext(task, "work#1")
+	if c1 == nil || c1.ID != idAPI1 {
+		t.Fatalf("expected api intent #%d claimed first, got %+v", idAPI1, c1)
+	}
+	c2 := e.claimNext(task, "work#2")
+	if c2 == nil || c2.ID != idAPI2 {
+		t.Fatalf("expected second api intent #%d claimed concurrently (no intent lock), got %+v", idAPI2, c2)
+	}
+	if cCooled := e.claimNext(task, "work#3"); cCooled != nil {
+		t.Fatalf("expected WAF-cooled admin intent #%d skipped, got %+v", idAdmin, cCooled)
 	}
 
-	// 2. Expire admin.corp.test cooldown -> claimNext claims idDeepAdmin (still skipping locked api.corp.test).
+	// Expire admin.corp.test WAF cooldown -> claimNext immediately claims idAdmin.
 	e.hostCooldowns.Delete(hostCooldownKey(task.ID, "admin.corp.test"))
-	claimed2 := e.claimNext(task, "work#2")
-	if claimed2 == nil || claimed2.ID != idDeepAdmin {
-		t.Fatalf("expected deep admin intent #%d claimed after cooldown cleared, got %+v", idDeepAdmin, claimed2)
+	c3 := e.claimNext(task, "work#3")
+	if c3 == nil || c3.ID != idAdmin {
+		t.Fatalf("expected admin intent #%d claimed after cooldown cleared, got %+v", idAdmin, c3)
 	}
 
-	// 3. While api.corp.test is still locked, idDeepAPI must NOT be claimed.
-	if claimed3 := e.claimNext(task, "work#3"); claimed3 != nil {
-		t.Fatalf("expected locked api deep intent #%d skipped, got %+v", idDeepAPI, claimed3)
-	}
-
-	// 4. Release api lock -> idDeepAPI becomes claimable immediately.
-	e.endIntentTelemetry(9999)
-	claimed4 := e.claimNext(task, "work#3")
-	if claimed4 == nil || claimed4.ID != idDeepAPI {
-		t.Fatalf("expected deep api intent #%d claimed after lock release, got %+v", idDeepAPI, claimed4)
-	}
-
-	// 5. Verify durable runtime counter persistence in PG JSONB.
-	if err := task.Store.MergeIntentRuntimeMeta(idDeepAPI, map[string]any{"watchdog_restarts": 1, "lease_renewals": 2, "check_in_count": 3}); err != nil {
+	// Verify durable runtime counter persistence in PG JSONB.
+	if err := task.Store.MergeIntentRuntimeMeta(idAPI1, map[string]any{"watchdog_restarts": 1, "lease_renewals": 2, "check_in_count": 3}); err != nil {
 		t.Fatalf("MergeIntentRuntimeMeta: %v", err)
 	}
-	reloaded, err := task.Store.GetNode(idDeepAPI)
+	reloaded, err := task.Store.GetNode(idAPI1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,18 +190,14 @@ func TestDualLaneClaimNextHostLockAndWAFCooldownPG(t *testing.T) {
 		db.IntentRuntimeInt(reloaded, "check_in_count") != 3 {
 		t.Fatalf("persisted runtime counters mismatch: payload=%s", string(reloaded.Payload))
 	}
-
-	// Verify payload marshaling doesn't strip original fields.
-	var p map[string]any
-	_ = json.Unmarshal(reloaded.Payload, &p)
-	if p["summary"] != "深挖 api 越权" || p["lane"] != agent.LaneDeep {
-		t.Fatalf("original intent payload corrupted after MergeIntentRuntimeMeta: %+v", p)
-	}
 }
 
 func TestResolveSeedFirstIntentForTaskAutoMultiAsset(t *testing.T) {
 	if !resolveSeedFirstIntentForTask(nil, "测试 https://app.example.com/login 鉴权漏洞", "拿到后台权限") {
 		t.Fatal("single-host task with nil seed_first_intent should default to true")
+	}
+	if !resolveSeedFirstIntentForTask(nil, "测试 https://app.example.com（注意 *.eid-service.de 一律 OOS 禁测）", "拿到后台权限") {
+		t.Fatal("single-host task mentioning OOS domain must still stay single-host seed=true")
 	}
 	if resolveSeedFirstIntentForTask(nil, "挖掘以下资产：\naccounts.tokopedia.com\ngql.tokopedia.com\npay.tokopedia.com", "挖高危") {
 		t.Fatal("multi-asset task (>=2 hosts) with nil seed_first_intent must auto-disable seed intent")
@@ -229,190 +211,14 @@ func TestResolveSeedFirstIntentForTaskAutoMultiAsset(t *testing.T) {
 	}
 }
 
-func TestMultiHostLockFromSummaryAndOriginIP(t *testing.T) {
+func TestResolveIntentHostsIgnoresOOSAndSupportsOriginIPCooldownPG(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer m.Close()
 
-	task, err := m.CreateTask("host-lock-summary", "多主机 host_lock 兜底测试", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-
-	e := NewEngine(m)
-
-	// Running deep intent omitted target_host & asset_ids, mentioning accounts.tokopedia.com only in summary.
-	runningNode := &db.Node{
-		ID:      8888,
-		Payload: json.RawMessage(`{"summary":"深挖 accounts.tokopedia.com 生产鉴权核心","lane":"deep","host_lock":true}`),
-	}
-	runHosts := e.resolveIntentHosts(task, runningNode)
-	tm := e.beginIntentTelemetryWithMeta(task.ID, runningNode.ID, "work#0", 0, agent.LaneDeep, true, "", 0, 0)
-	tm.setLockedHosts(runHosts)
-	defer e.endIntentTelemetry(runningNode.ID)
-
-	// Open intent #1 (prio 9): deep + target_host=origin IP, summary also references Host: accounts.tokopedia.com.
-	idOriginOverlap, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary":     "经源站 101.45.248.7 + Host: accounts.tokopedia.com 深挖 intools",
-		"lane":        agent.LaneDeep,
-		"host_lock":   true,
-		"target_host": "101.45.248.7",
-	}, 9, nil, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Open intent #2 (prio 7): unrelated host pay.tokopedia.com.
-	idOtherHost, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary":   "深挖 pay.tokopedia.com 退款接口",
-		"lane":      agent.LaneDeep,
-		"host_lock": true,
-	}, 7, nil, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// claimNext must skip idOriginOverlap (shares accounts.tokopedia.com in summary!) and claim idOtherHost.
-	claimed := e.claimNext(task, "work#1")
-	if claimed == nil || claimed.ID != idOtherHost {
-		t.Fatalf("expected unrelated host intent #%d claimed while origin+Host overlap #%d skipped, got %+v", idOtherHost, idOriginOverlap, claimed)
-	}
-
-	// After releasing the running lock on accounts.tokopedia.com, idOriginOverlap becomes claimable.
-	e.endIntentTelemetry(runningNode.ID)
-	claimed2 := e.claimNext(task, "work#2")
-	if claimed2 == nil || claimed2.ID != idOriginOverlap {
-		t.Fatalf("expected #%d claimed once accounts.tokopedia.com lock released, got %+v", idOriginOverlap, claimed2)
-	}
-}
-
-func TestOptInHostLockResourceKeyAndDeepConcurrencyPG(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-
-	task, err := m.CreateTask("opt-in-lock-test", "默认并发深挖与按需显式 resource_key 互斥测试", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-
-	taskIDInt, _ := strconv.ParseInt(task.ID, 10, 64)
-	aBig, err := m.assets.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://portal.corp.test/app", TaskID: taskIDInt})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := NewEngine(m)
-
-	// 1. Two deep intents on the SAME big host WITHOUT explicit host_lock must run concurrently.
-	idDeepModA, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "深挖模块A订单越权", "asset_ids": []int64{aBig}, "lane": agent.LaneDeep, "budget_tier": agent.BudgetTierDeep,
-	}, 9, []int64{aBig}, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	idDeepModB, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "深挖模块B报表导出", "asset_ids": []int64{aBig}, "lane": agent.LaneDeep, "budget_tier": agent.BudgetTierDeep,
-	}, 8, []int64{aBig}, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	c1 := e.claimNext(task, "work#1")
-	if c1 == nil || c1.ID != idDeepModA {
-		t.Fatalf("expected first deep intent #%d claimed, got %+v", idDeepModA, c1)
-	}
-	// Register active telemetry for c1 using actual intentSchedulingMeta (hostLock must be false).
-	lane1, hostLock1, host1, checkIn1 := intentSchedulingMeta(c1)
-	if hostLock1 {
-		t.Fatalf("expected deep intent without explicit host_lock to default hostLock=false")
-	}
-	tm1 := e.beginIntentTelemetryWithMeta(task.ID, c1.ID, "work#1", 0, lane1, hostLock1, host1, checkIn1, 0)
-	tm1.setLockedHosts(e.resolveIntentHosts(task, c1))
-	defer e.endIntentTelemetry(c1.ID)
-
-	c2 := e.claimNext(task, "work#2")
-	if c2 == nil || c2.ID != idDeepModB {
-		t.Fatalf("expected second deep intent #%d on same host claimed concurrently, got %+v", idDeepModB, c2)
-	}
-
-	// 2. Explicit resource_key mutual exclusion: two intents sharing session:admin serialize,
-	// while an unlocked or differently keyed intent on the same host still runs concurrently.
-	idResSame, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "修改管理员 MFA 策略", "asset_ids": []int64{aBig}, "resource_key": "Session:Admin",
-	}, 9, []int64{aBig}, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	idResOther, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary": "测普通用户退款流", "asset_ids": []int64{aBig}, "resource_key": "session:user_b",
-	}, 7, []int64{aBig}, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tmHolder := e.beginIntentTelemetryWithMeta(task.ID, 7777, "work#0", 0, "", false, "portal.corp.test", 0, 0)
-	tmHolder.setResourceKey("session:admin")
-	defer e.endIntentTelemetry(7777)
-
-	c3 := e.claimNext(task, "work#3")
-	if c3 == nil || c3.ID != idResOther {
-		t.Fatalf("expected different resource_key intent #%d claimed while session:admin #%d held, got %+v", idResOther, idResSame, c3)
-	}
-	if cBlocked := e.claimNext(task, "work#4"); cBlocked != nil {
-		t.Fatalf("expected same resource_key intent #%d blocked while holder active, got %+v", idResSame, cBlocked)
-	}
-	e.endIntentTelemetry(7777)
-	c4 := e.claimNext(task, "work#4")
-	if c4 == nil || c4.ID != idResSame {
-		t.Fatalf("expected #%d claimed after session:admin lock released, got %+v", idResSame, c4)
-	}
-	e.releaseClaimedLock(c4.ID)
-
-	// 3. Concurrent claimNext race test: 8 goroutines racing on 4 intents with the
-	// same resource_key must allow AT MOST 1 concurrent claim (zero race window).
-	for i := 0; i < 4; i++ {
-		if _, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-			"summary":      fmt.Sprintf("并发互斥测试 #%d", i),
-			"asset_ids":    []int64{aBig},
-			"resource_key": "mutex:billing",
-		}, 9, []int64{aBig}, nil, "planner"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var wg sync.WaitGroup
-	var claimedIDs []int64
-	var mu sync.Mutex
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			if in := e.claimNext(task, fmt.Sprintf("racer#%d", idx)); in != nil {
-				mu.Lock()
-				claimedIDs = append(claimedIDs, in.ID)
-				mu.Unlock()
-			}
-		}(g)
-	}
-	wg.Wait()
-	if len(claimedIDs) != 1 {
-		t.Fatalf("concurrent claimNext on same resource_key claimed %d intents (%v), want exactly 1", len(claimedIDs), claimedIDs)
-	}
-	e.releaseClaimedLock(claimedIDs[0])
-}
-
-func TestResolveIntentHostsIgnoresOOSAndConcreteHostSummaryPG(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-
-	task, err := m.CreateTask("oos-lock-regression", "OOS 禁测域名不得导致跨站 host_lock 假死锁", nil, 0, 0)
+	task, err := m.CreateTask("oos-waf-regression", "OOS 禁测域名不误伤 WAF 冷却且支持源站 IP 关联测试", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,49 +229,46 @@ func TestResolveIntentHostsIgnoresOOSAndConcreteHostSummaryPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	aAcc, err := m.assets.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://account.eudi-hub.gov.de/login", TaskID: taskIDInt})
-	if err != nil {
-		t.Fatal(err)
-	}
 	e := NewEngine(m)
 
-	// Reproduces 18929 Task #165: both intents explicitly lock their own host AND
-	// repeat "[*.]eid-service.de 一律 OOS 禁测" in summary. They must NOT share
-	// eid-service.de as a lock key or deadlock each other!
-	idA, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+	idPID, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
 		"summary":   "深挖 pid-provider.bundesdruckerei.de 生产鉴权；注意 [*.]eid-service.de 一律 OOS 禁测",
 		"asset_ids": []int64{aPID},
-		"host_lock": true,
 	}, 9, []int64{aPID}, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idB, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
-		"summary":   "深挖 account.eudi-hub.gov.de 组织接口（[*.]eid-service.de 一律 OOS 禁测）",
-		"asset_ids": []int64{aAcc},
-		"host_lock": true,
-	}, 8, []int64{aAcc}, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	c1 := e.claimNext(task, "work#1")
-	if c1 == nil || c1.ID != idA {
-		t.Fatalf("expected intent A #%d claimed first, got %+v", idA, c1)
-	}
-	defer e.releaseClaimedLock(c1.ID)
-
-	for _, h := range e.resolveIntentHosts(task, c1) {
+	nodePID, _ := task.Store.GetNode(idPID)
+	for _, h := range e.resolveIntentHosts(task, nodePID) {
 		if strings.Contains(h, "eid-service.de") {
-			t.Fatalf("OOS domain leaked into resolveIntentHosts: %v", e.resolveIntentHosts(task, c1))
+			t.Fatalf("OOS domain leaked into resolveIntentHosts: %v", e.resolveIntentHosts(task, nodePID))
 		}
 	}
-
-	c2 := e.claimNext(task, "work#2")
-	if c2 == nil || c2.ID != idB {
-		t.Fatalf("expected unrelated host intent B #%d claimed concurrently without OOS deadlock, got %+v", idB, c2)
+	// Cooling eid-service.de must NOT block pid-provider.bundesdruckerei.de!
+	e.setHostWAFCooldown(task.ID, "eid-service.de", 5*time.Minute, "test")
+	c1 := e.claimNext(task, "work#1")
+	if c1 == nil || c1.ID != idPID {
+		t.Fatalf("expected #%d claimed despite unrelated OOS host cooldown, got %+v", idPID, c1)
 	}
-	e.releaseClaimedLock(c2.ID)
+
+	// Origin IP + Host header in summary still extracts both hosts for WAF cooldown protection.
+	originNode := &db.Node{
+		ID:      8888,
+		Payload: json.RawMessage(`{"summary":"经源站 101.45.248.7 + Host: accounts.tokopedia.com 深挖 intools","target_host":"101.45.248.7"}`),
+	}
+	hosts := e.resolveIntentHosts(task, originNode)
+	foundIP, foundDomain := false, false
+	for _, h := range hosts {
+		if h == "101.45.248.7" {
+			foundIP = true
+		}
+		if h == "accounts.tokopedia.com" {
+			foundDomain = true
+		}
+	}
+	if !foundIP || !foundDomain {
+		t.Fatalf("expected both origin IP and Host domain extracted for WAF cooldown, got %v", hosts)
+	}
 }
 
 func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {
@@ -476,7 +279,7 @@ func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {
 	e.registerWork(iid, cancel)
 	defer e.detachWork(iid)
 
-	tm := e.beginIntentTelemetryWithMeta("1", iid, "work#1", 0, agent.LaneDeep, true, "api.corp.test", 0, 0)
+	tm := e.beginIntentTelemetryWithMeta("1", iid, "work#1", 0, "api.corp.test", 0, 0)
 	defer e.endIntentTelemetry(iid)
 
 	// 1st planner steer succeeds.

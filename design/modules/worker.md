@@ -14,7 +14,7 @@
 - **实时进展摘要**：每次工具调用前输出 1 句话进展，由 `supervisor_probe` 实时捕获为 `last_progress_note` 透出给 Planner 与前端。
 - **黑板结构化写回**：`insert_assets`、`record_fact`、`report_finding`，跨账号/跨子域复测场景按需使用 `save_material` / `get_material`。
 - **工作目录产物**：本意图脚本与结果文件、大输出溢出文件（Pi 落 `.tool-results/`，Norma 落 `cmd-output/`）。
-- **轮末快照物化**：意图结束时将最新 PG 实时投影覆盖写入 `<taskDir>/briefs/asset_<id>.md` 作为派生只读快照（不再追加旧文，零写回意图仅留小体积 `.exit-summary.txt` 兜底；超过 8 个锚定资产的广度扫描意图自动跳过）。
+- **零写回退场兜底**：不再落盘静态 `briefs/asset_<id>.md` 文件（PG 实时投影是唯一交接真相）；当意图未向图谱写回任何节点但产生了末轮分析结论时，仅在意图自身目录下留一份 ≤1.2KB 的 `.exit-summary.txt` 供同资产下一轮实时投影按需引用。
 
 ## 4. 双运行时后端
 
@@ -31,7 +31,7 @@
 ## 5. 上下游依赖关系
 
 - **上游**：`server/engine.go` (`runIntent`)、`agent/budget.go`、`agent/asset_brief.go`
-- **下游**：`server/pi_llm_proxy.go`（LLM 上游代理）、`guard/` & `intercept/`（安全护栏）、`agent/tools.go` & `tools_insert.go`（黑板写回）、`agent/subtask.go`（快模型副手 `delegate_subtask`）
+- **下游**：`server/pi_llm_proxy.go`（LLM 上游代理）、`guard/` & `intercept/`（安全护栏）、`agent/tools.go` & `tools_insert.go`（黑板写回）
 
 ## 6. 核心实现映射
 
@@ -43,7 +43,7 @@
 | 宿主机共享离线 CVE 检索与信息收集工具 | `agent/advisory_lookup.go`, `agent/recon_tools.go` | `NewCVELookupTool`, `BuildAdvisoryIndex`, `VersionMatchesRange`, `NewReconProbeTool`, `NewJSExtractTool` |
 | 同源多别名非阻塞去重软提醒 | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
 | 工具调用预算与墙钟安全上限 | `agent/budget.go` | `MinToolBudget`(30), `MaxToolBudget`(600), `NormalizeToolBudget`, `IntentToolCallBudget`, `graceForToolBudget` |
-| 同资产 PG 实时投影交接、防静默截断与换面提醒 | `agent/asset_brief.go` | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `WriteAssetBriefSnapshot`, `listRunDirArtifacts`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
+| 同资产纯 PG 实时投影交接、防静默截断与换面提醒 | `agent/asset_brief.go` | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `SaveIntentExitSummary`, `listRunDirArtifacts`, `RenderAssetPivotDirective` |
 
 ## 7. 轻量容器化运行模式与内置工具箱
 

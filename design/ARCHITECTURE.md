@@ -18,7 +18,7 @@ flowchart TD
     Planner -->|核对 confirmed 证据 -> prove_goal| Engine
     Planner -. "后台冷图分批压缩(快模型)" .-> Compactor["冷图压缩 Compactor<br/>agent/compaction.go"]
 
-    Engine -->|"claimNext (默认并发 + 按需host_lock/resource_key + WAF冷却)"| Worker["Worker 执行池<br/>agent/worker.go"]
+    Engine -->|"claimNext (全并发无锁 + WAF冷却 + OOS过滤)"| Worker["Worker 执行池<br/>agent/worker.go"]
     Worker -->|默认原生模式| Pi["Pi RPC 子进程 + bterx-bridge.mjs<br/>agent/worker_pi.go"]
     Worker -. 回退模式 .-> Norma["内置 Norma 会话<br/>agent/worker.go"]
 
@@ -30,17 +30,14 @@ flowchart TD
     Pi -->|PreToolUse / PostToolUse + 渐进式工具披露网关| Guard["Guard + Intercept/Judge + ToolDisclosureGateway<br/>guard/ · intercept/ · agent/tool_disclosure.go"]
     Guard --> Tools["核心黑板/JS-SourceMap/资产工具 + 6子域懒加载 SRC 工具<br/>agent/src_tools.go · http_send.go · openapi_ingest.go · graphql_grpc.go"]
     Tools --> PG
-    Tools --> LocalFiles[("<taskDir>/briefs/asset_<id>.md<br/><taskDir>/i<id>/ (脚本产物 + .tool-results/)")]
+    Tools --> LocalFiles[("<taskDir>/i<id>/ (脚本产物 + .tool-results/ + .exit-summary.txt)")]
     Tools -. "宿主机共享只读知识库 / CVE" .-> KB[("宿主机共享离线知识库<br/>cmd/kb-sync · KNOWLEDGE_INDEX.txt<br/>/system/knowledge · knowledge/learned/")]
     Tools -. "透明身份/加签注入 + 归档前脱敏" .-> MITM["MITM 流量录制 · 身份加签 Hook · WS/SSE 探测<br/>traffic/ · vault/"]
     Tools -. "原生 HTTP/DNS 外带回调" .-> OAST["原生 OAST 管理器<br/>oast/oast.go"]
     API -. "14 源离线/在线资产摄取" .-> Conn["统一连接器层<br/>connectors/"]
     Engine -. "6 类运维告警 + 漏洞推送" .-> Notify["统一通知出站<br/>notify/ · server/notifier.go"]
 
-    PG -. "≥6新confirmed事实 & 10m冷却" .-> Dreamer["后台 Dreamer 只读拼图<br/>server/dreamer.go · agent/dreamer.go"]
-    Dreamer -. "原文引用校验 -> dreamer_advice" .-> Engine
-
-    PG -. "连续≥3条意图停滞 barren_streak" .-> Challenger["盲点破局官 Challenger<br/>peek_intent_evidence -> supersede_fact / 正交破局<br/>server/challenger.go · agent/challenger.go"]
+    PG -. "连续≥3条意图停滞 barren_streak" .-> Challenger["盲点破局与跨资产拼图官 Challenger<br/>peek_intent_evidence -> supersede_fact / 跨资产正交破局<br/>server/challenger.go · agent/challenger.go"]
     Challenger -. "淘汰毒Fact + 新开正交意图" .-> PG
 
     PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 8模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
@@ -61,7 +58,7 @@ sequenceDiagram
     U->>G: 创建任务（描述 + 目标 + 约束）
     G->>DB: 解析范围并导入资产、约束与验收目标
     E->>P: 预取全局态势摘要 graph_overview + 末尾附 PLANNER_MEMO.md（Nonce 围栏包裹）
-    P->>DB: add_intent(自定 tool_budget 30~600, 按需 host_lock / resource_key, asset_ids)
+    P->>DB: add_intent(自定 tool_budget 30~600, asset_ids, coverage_key)
     P-->>DB: 回复末尾 <planner_memo> 更新三段滚动备忘
 
     E->>W: 派发 Worker（工具预算主控 + PG 实时投影交接(剔除 retracted/superseded) + 同资产换面提醒）
@@ -70,7 +67,7 @@ sequenceDiagram
         W->>W: PreToolUse 护栏 -> 执行 -> PostToolUse 审计与时间戳
         W->>DB: 实时写回 insert_assets / record_fact / report_finding
     end
-    W->>DB: 轮末由 PG 实时投影覆盖写入 briefs/asset_<id>.md 派生快照
+    W->>DB: 轮末零写回时留 .exit-summary.txt 兜底（PG 为唯一交接真相，不写静态 briefs/）
 
     P->>DB: 逐字核对目标硬指标与 confirmed 证据 -> prove_goal
     alt 全部目标达成
@@ -107,11 +104,11 @@ stateDiagram-v2
 | `cmd/artex/` | 程序入口与版本注入（编译须携带 `-tags embedui`） | `main` |
 | `server/server.go` | HTTP 路由、启动恢复、重启孤儿智能对账、停机优雅排空 | `New`, `Close`, `restoreTaskRuntimes` |
 | `server/logsink.go`, `server/broadcast.go` | 实时日志与事件订阅广播（锁内同步关闭 + `StopDB` 2s 排空与可重绑） | `logSinkT.SetDB`, `logSinkT.StopDB`, `broadcaster` |
-| `server/engine.go`, `server/engine_timeout.go` | 任务主循环、默认并发领取与按需 `host_lock`/`resource_key` 互斥 + WAF 冷却、纠偏/升档/止损、僵尸回收、动态续时原子硬顶 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `activeLockedResources`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
+| `server/engine.go`, `server/engine_timeout.go` | 任务主循环、全并发无锁领取（仅保留 WAF 冷却与 OOS 域名过滤）、纠偏/升档/止损、僵尸回收、动态续时原子硬顶 | `Run`, `StopAll`, `plannerLoop`, `workerLoop`, `claimNext`, `resolveIntentHosts`, `SteerWorkByPlanner`, `EscalateWork`, `ReconcileZombieIntents` |
 | `server/supervisor_probe.go` | 零成本内存探针（实时追踪步数/预算/进展/异常）、WAF 冷却、无进展复查闹钟 | `intentTelemetry.observeWithSignals`, `RunningIntentTelemetryForPlanner` |
 | `agent/request_limiter.go`, `server/pi_llm_proxy.go` | 跨 Go Agent 与 Pi Worker 统一 Profile 级 `max_concurrency` 信号量 + RPS/RPM 限流、429 冷却退避与故障转移 | `RequestLimiter.Configure`, `RequestLimiter.Acquire`, `piLLMProxy.acquireSlot` |
 | `agent/compaction.go`, `server/task_llm.go` | 冷图后台快模型分批压缩（单轮 ≤6 块、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
-| `server/dreamer.go`, `agent/dreamer.go`, `server/challenger.go`, `agent/challenger.go` | 低频无工具后台拼图（6 类提案、逐条原文引用校验）与盲点破局官（`barren_streak >= 3` 触发，强制先 `peek_intent_evidence` 查一手证据再 `supersede_fact` / `challenge_fact` / 开 1~2 条正交破局意图） | `maybeTriggerDreamer`, `Dreamer.Reflect`, `maybeTriggerChallenger`, `Challenger.Run` |
+| `server/challenger.go`, `agent/challenger.go` | 盲点破局与跨资产拼图官（`barren_streak >= 3` 按需触发，强制先 `peek_intent_evidence` 查一手证据再 `supersede_fact` / `challenge_fact`，兼顾跨资产/跨子域组合链并新开 1~2 条正交破局意图） | `maybeTriggerChallenger`, `Challenger.Run` |
 | `db/migrations.go`, `server/orchestration.go` | 事务型启动一次性迁移框架（`pg_advisory_xact_lock` 原子提交/回滚）与 Agent/Tool 种子管理 | `DB.RunOnceMigration`, `Server.runOnceMigration`, `seedSRCPlannerTools` |
 | `agent/goals.go` | 目标拆解与范围导入小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go`, `agent/planner_policy.go`, `agent/planner_memo.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook、三段滚动备忘与 `PARKED:` 唤醒 | `plannerDefaultTmpl`, `plannerToolNames`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
@@ -123,7 +120,7 @@ stateDiagram-v2
 | `oast/` | 原生 Go OAST 外带回调管理器（内嵌 HTTP/1.x + UDP DNS 监听器、HMAC-SHA256 关联令牌、迟到回调标记） | `Manager`, `Allocate`, `Poll`, `IngestExternalCallback` |
 | `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |
 | `server/finding_verifier.go`, `server/src_workbench_api.go`, `server/monitors.go` | 异步两段式漏洞筛查、30+ Co-Pilot SRC 工作台 API（含双向 SSE 焦点同步与脱敏诊断日志 `.tar.gz` 打包）、去噪差分持续 ASM 监控引擎 | `EnqueueFindingVerification`, `registerV28SRCWorkbenchRoutes`, `RunAssetMonitorOnce`, `ComputeDenoisedMonitorDiff` |
-| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产 PG 实时投影交接（立即剔除 `retracted`/`superseded`、超预算显式返回 `body_delivered: false` 与未展开节点 ID 列表）与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `WriteAssetBriefSnapshot`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
+| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产纯 PG 实时只读投影交接（不再落盘静态 `briefs/asset_<id>.md`，立即剔除 `retracted`/`superseded`，超预算显式返回 `body_delivered: false` 与未展开节点 ID，零写回仅留 `.exit-summary.txt`）与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `SaveIntentExitSummary`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
 | `evidence/verifier.go`, `evidence/verifier_oob.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 8 模式纯 Go 确定性验真器（含 `oob_callback`）、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |

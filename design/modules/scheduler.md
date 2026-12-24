@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-驱动单个任务的完整生命周期：协调 Planner 唤醒节流、多 Worker 默认并发领取与按需显式互斥（`host_lock` / `resource_key`）、WAF 冷却避让、零成本运行期遥测、协调者容错暂停、孤儿意图自愈、后台冷图分批压缩、跨 Go Agent 与 Pi Worker 的统一并发限流与故障转移。
+驱动单个任务的完整生命周期：协调 Planner 唤醒节流、多 Worker 全并发无锁领取、WAF 冷却避让与 OOS 域名过滤、零成本运行期遥测、协调者容错暂停、孤儿意图自愈、后台冷图分批压缩、跨 Go Agent 与 Pi Worker 的统一并发限流与故障转移。
 
 ## 2. 输入与事件源
 
@@ -12,10 +12,9 @@
 
 ## 3. 核心调度机制
 
-1. **默认并发领取、按需显式锁与 WAF 冷却（`Engine.claimNext`）**：
-   - **取消双车道默认整机锁**：`lane="deep"` 不再默认设置 `host_lock=true`，单一大站的多模块深挖默认放开并发，避免多 Worker 退化为单线程空转（旧 `lane` 字段保持向后兼容解析）；
-   - **按需显式互斥（Opt-In Lock）**：仅当意图显式声明 `host_lock: true`（整机独占，自动解析并锁定关联主机及源站 IP）或显式声明细粒度 `resource_key`（如 `session:admin`、`object:order-1`，经 `activeLockedResources` 互斥）时才加硬锁；
-   - **三层分工协同**：防 WAF/限流炸站交给内存探针 + 5 分钟 Host 级 WAF 冷却（单主机连续命中 ≥3 次 429/WAF 信号触发）+ 穿透 Quiet Gate 唤醒 Planner；防重复测试与测试数据污染交给 `coverage_key`、`coverage_items` 与 `object_experiments`。
+1. **全并发无锁领取、WAF 冷却与 OOS 域名隔离（`Engine.claimNext`）**：
+   - **彻底取消意图级互斥锁**：已删除 `host_lock`、`resource_key` 与 `lane` 调度锁及预占表，多资产与单大站多模块深挖 100% 全并发放开，根除因锁键冲突或误提导致的 Worker 串行空转；
+   - **WAF 冷却 + OOS 域名过滤**：`claimNext` 仅校验 `resolveIntentHosts`（已通过 `stripOOSHostClauses` 与具体非 IP 主机保护过滤掉提示词中的 OOS 禁测域名）是否处于 5 分钟 Host 级 WAF 冷却（单主机连续命中 ≥3 次 429/WAF 信号触发，并穿透 Quiet Gate 唤醒 Planner）；防重复测试与测试数据污染交给 `coverage_key`、`coverage_items` 与 `object_experiments`。
 2. **单目标开路种子意图与短天花板（`seed_first_intent`）**：
    - **工作方式**：默认建任务时，若目标是单个站点/单道题（描述+目标中不足 2 个独立域名/IP），系统自动直接创建 1 条“开路种子意图（`seed=true`）”，让 Worker 跳过首轮 Planner 等待立即开始摸底；若检测到 ≥2 个独立主机/IP 的多资产清单，则自动关闭该开关，交由 Planner 首轮直接并行拆分多条任务线（调用方显式传 `true`/`false` 时严格按传参生效）；
    - **短天花板保护**：开路种子意图强制绑定 `tool_budget=100`、`run_seconds=900`（15 分钟硬墙钟上限）且禁止自动续租（`0` 次），确保摸底后按时交棒给 Planner 统筹后续多路攻坚，不会单路死磕。
@@ -32,13 +31,13 @@
    - `escalate_work` 原地终止弱模型、保留意图 ID 与工作目录文件，切换目标 `pinned_profile_id` 强模型并标记 `_handoff.terminal_only=true` 重新入队；
    - `kill_work` 中止运行并记录墓碑，防止原地重派死路。
 5. **冷图后台快模型分批压缩（`agent/compaction.go` + `server/task_llm.go`）**：
-   - 优先走 `fastFallbackProvider`（复用 `subtaskFastProvider`，不可用时回退 `plannerRuntime`）；
+   - 优先走 `fastFallbackProvider`（复用 `fastModelProvider`，不可用时回退 `plannerRuntime`）；
    - 单轮上限 `maxBlocksPerRun = 6`、单块超时 `90s`、总超时 `8m`，且仅作废本轮覆盖到的旧摘要，避免长任务压缩阻塞与超时。
 6. **重启与运行期孤儿意图智能对账**：
    - 运行期定期调用 `ReconcileZombieIntents` 回收失去活跃句柄的僵尸意图；
    - 服务重启恢复任务时优先调用 `ReconcileZombieIntents(t, 0)`：已产出结论/事实的孤儿直接收口为 `done`（避免重复重跑），未产出的回退为 `open` 并写审计记录，再由 `ResetRunningIntents()` 做时钟偏移兜底。
 7. **统一 Profile 并发信号量与 Pi Go 本地 LLM 代理（`agent/request_limiter.go` + `server/pi_llm_proxy.go`）**：
-   - `llm_profiles` 支持 Profile 级 `max_concurrency`（`>= 0`，`0` 表示不限制），由共享的 `agent.RequestLimiter` 以 in-flight 并发信号量 + 滚动 RPS/RPM 窗口统一管控；Go 侧 Agent（Planner/Dreamer/Compactor/Norma/Chat）经 `releaseOnCloseBody` 持有槽位直至流式 `resp.Body.Close()`，Pi Worker 经 `pi_llm_proxy.acquireSlot` 复用同一 Profile 的 `RequestLimiter`；
+   - `llm_profiles` 支持 Profile 级 `max_concurrency`（`>= 0`，`0` 表示不限制），由共享的 `agent.RequestLimiter` 以 in-flight 并发信号量 + 滚动 RPS/RPM 窗口统一管控；Go 侧 Agent（Planner/Challenger/Compactor/Norma/Chat）经 `releaseOnCloseBody` 持有槽位直至流式 `resp.Body.Close()`，Pi Worker 经 `pi_llm_proxy.acquireSlot` 复用同一 Profile 的 `RequestLimiter`；
    - Profile 配置 `max_concurrency > 0` 时，Go 侧与 Pi 侧共享同一并发上限，并保留按 `baseURL + apiKey hash` 维护的 429 自适应冷却（`WaitPacing`）；未配置 `max_concurrency` 时沿用默认 3 并发闸门（`ARTEX_LLM_MAX_CONCURRENCY` 可调）；
    - 通过 `POST /api/llm/profiles` 更新限流或并发参数后即刻调用 `RequestLimiter.Configure` 热生效并唤醒等待协程；
    - 流开始前遇 429/4055 自动抖动退避重试（最多 4 次）并给同源兄弟 Worker 打 1.5s 自适应冷却；配额耗尽时按 `llmpool` 切换备用 Profile 并重写上游请求 `model`。
@@ -56,7 +55,7 @@
 | 冷图后台快模型分批压缩 | `agent/compaction.go`, `server/task_llm.go` | `Compactor`, `fastFallbackProvider`, `maxBlocksPerRun`(6), `blockTimeout`(90s) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | 统一 Profile 并发限流与 Pi 本地代理 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `db/config.go` | `RequestLimiter.Configure`, `Acquire`, `releaseOnCloseBody`, `llmConcurrencyGate.WaitPacing`, `piLLMProxy.acquireSlot` |
-| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v20`, `planner_prompt_src_commander_v12`, `reporter_prompt_inline_poc_v4`, `reporter_trigger_cvss_v2` |
+| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v21`, `planner_prompt_src_commander_v13`, `worker_prompt_compact_v9`, `reporter_prompt_inline_poc_v4`, `reporter_trigger_cvss_v2` |
 | 通用重试、看门狗与原子续时硬顶 | `server/llmretry.go`, `server/watchdog.go`, `server/engine_timeout.go`, `db/tasks.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent`, `MaxDeadlineExtensionCap`, `reserveDeadlineExtension`, `clearDeadlineExtensions` |
 
 ## 6. 关联约束

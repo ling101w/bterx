@@ -307,9 +307,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return s.workerForTaskSlot(t, slot)
 	})
 	s.engine.SetSameFamilyProfileResolver(s.sameFamilyHealthyProfile)
-	s.engine.SetDreamerProvider(s.subtaskFastProvider)
-	s.engine.SetChallengerProvider(s.subtaskFastProvider)
-	s.engine.SetAutoVerifyFindingsResolver(s.autoVerifyFindingsEnabled)
+	s.engine.SetChallengerProvider(s.fastModelProvider)
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {

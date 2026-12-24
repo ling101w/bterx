@@ -38,9 +38,6 @@ func (e *Engine) maybeTriggerChallenger(ctx context.Context, t *Task) {
 	}
 	provFn := e.challengerProvider
 	if provFn == nil {
-		provFn = e.dreamerProvider
-	}
-	if provFn == nil {
 		return
 	}
 	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {

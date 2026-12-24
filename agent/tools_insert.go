@@ -660,9 +660,6 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// search_all_worker_traces 与 record_intelligence 已从 worker 精简（由 briefs/ 与 save_material 承载）。
 		t.getWorkerTrace(),
 		t.nodeDetail(),
-		// delegate_subtask：1 层短命副手（独立上下文、便宜快模型、同安全拦截，支持并行派发最多 3 个）。
-		t.delegateSubtask(),
-		// WORKPAD.json 已退役（由 last_progress_note + briefs/asset_<id>.md + record_fact 替代）。
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}

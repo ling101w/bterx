@@ -61,7 +61,7 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Key == agent.ChainReviewerKey {
-		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，跨链路合成已由内置后台 Dreamer 接管")
+		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，停滞破局与跨资产组合已由内置盲点破局官（Challenger）按需接管")
 		return
 	}
 	var req triggerReq
@@ -108,7 +108,7 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	var ownerKey string
 	_ = pg.QueryRow(`SELECT agent_key FROM agent_triggers WHERE id=$1`, id).Scan(&ownerKey)
 	if ownerKey == agent.ChainReviewerKey && req.Enabled {
-		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，跨链路合成已由内置后台 Dreamer 接管")
+		writeErr(w, 400, "旧版 chain_reviewer 周期复盘已停用，停滞破局与跨资产组合已由内置盲点破局官（Challenger）按需接管")
 		return
 	}
 	if req.IntervalSec < 0 {

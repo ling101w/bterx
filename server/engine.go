@@ -189,9 +189,7 @@ type Engine struct {
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
 	// in inflight and every later writer is rejected.
-	deleteMu     sync.RWMutex
-	claimMu      sync.Mutex
-	claimedLocks sync.Map // intentID -> claimedLockReservation (bridges claimNext -> runIntent)
+	deleteMu sync.RWMutex
 
 	// Every long-lived task goroutine (planner, workers and deadline coordinator)
 	// runs under one task-scoped context. Successful deletion cancels that context,
@@ -247,8 +245,6 @@ type Engine struct {
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
-	dreamerStates      sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
-	dreamerInFlight    sync.Map // taskID -> bool, single-flight guard for background Dreamer
 	challengerStates   sync.Map // taskID -> challengerTaskState, barren-streak Blindspot Challenger cooldown
 	challengerInFlight sync.Map // taskID -> bool, single-flight guard for Blindspot Challenger
 	watchdogInterval     time.Duration
@@ -260,9 +256,7 @@ type Engine struct {
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
-	dreamerProvider    func() (llm.Provider, string)
-	challengerProvider func() (llm.Provider, string)
-	autoVerifyEnabled  func() bool
+	challengerProvider   func() (llm.Provider, string)
 }
 
 type hostCooldownEntry struct {
@@ -313,7 +307,7 @@ func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActive
 		switch ev.Kind {
 		case "done", "finding", "probe_alert", "progress_checkin", "escalation_ladder",
 			"goal", "hint", "goal_deleted", "goal_edited", "cancelled",
-			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout", "dreamer_advice",
+			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout",
 			"verifier_chain_hint", "verifier_disproved":
 			return false
 		}
@@ -496,8 +490,6 @@ func (e *Engine) StopTask(taskID string) {
 	e.slotPlans.Delete(taskID)
 	e.lastZombieCheck.Delete(taskID)
 	e.lastQuotaReopen.Delete(taskID)
-	e.dreamerStates.Delete(taskID)
-	e.dreamerInFlight.Delete(taskID)
 	e.challengerStates.Delete(taskID)
 	e.challengerInFlight.Delete(taskID)
 	e.slotState.Range(func(key, _ any) bool {
@@ -1670,7 +1662,6 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	if intent == nil {
 		return false
 	}
-	defer e.releaseClaimedLock(intent.ID)
 	chosenWorker, pinnedID := e.resolveWorkerForIntent(t, name, intent, worker)
 	if pinnedID > 0 {
 		log.Printf("[worker %s] task %s 领取意图 #%d (pinned profile #%d)", name, t.ID, intent.ID, pinnedID)
@@ -1689,19 +1680,16 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
-	lane, hostLock, targetHost, checkInMin := intentSchedulingMeta(intent)
+	targetHost, checkInMin := intentSchedulingMeta(intent)
 	intentHosts := e.resolveIntentHosts(t, intent)
 	if targetHost == "" && len(intentHosts) > 0 {
 		targetHost = intentHosts[0]
 	}
 	priorCheckIns := db.IntentRuntimeInt(intent, "check_in_count")
-	tm := e.beginIntentTelemetryWithMeta(t.ID, intent.ID, name, intentPinnedProfileID(intent), lane, hostLock, targetHost, checkInMin, priorCheckIns)
+	tm := e.beginIntentTelemetryWithMeta(t.ID, intent.ID, name, intentPinnedProfileID(intent), targetHost, checkInMin, priorCheckIns)
 	if calls, _, _ := agent.IntentToolCallBudget(intent); calls > 0 {
 		tm.setToolBudget(calls)
 	}
-	tm.setLockedHosts(intentHosts)
-	tm.setResourceKey(intentResourceKey(intent))
-	e.releaseClaimedLock(intent.ID) // telemetry now holds the active lock until defer endIntentTelemetry
 	defer e.endIntentTelemetry(intent.ID)
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
@@ -1734,7 +1722,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				}
 			}
 		}
-		// Match newly persisted facts against parked branches in PLANNER_MEMO.md (and legacy PLAYBOOK.json).
+		// Match newly persisted facts against parked branches in PLANNER_MEMO.md.
 		if r.Kind == "tool_result" && !r.IsError && (r.Tool == "record_fact" || r.Tool == "report_finding") && e.m != nil && strings.TrimSpace(e.m.dir) != "" {
 			taskDir := filepath.Join(e.m.dir, "tasks", t.ID)
 			if hits := agent.MatchTaskParkedConditions(taskDir, r.Summary+" "+r.Detail); len(hits) > 0 {
@@ -1751,7 +1739,6 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 					t.NotifyRevisitTriggered("新事实命中挂起分支重开条件：" + strings.Join(notices, "；"))
 				}
 			}
-			e.maybeTriggerDreamer(ctx, t)
 		}
 		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
@@ -2185,84 +2172,9 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 	}
 }
 
-type claimedLockReservation struct {
-	taskID      string
-	hostLock    bool
-	hosts       []string
-	resourceKey string
-}
-
-func (e *Engine) releaseClaimedLock(intentID int64) {
-	if intentID > 0 {
-		e.claimedLocks.Delete(intentID)
-	}
-}
-
-func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
-	locked := map[string]bool{}
-	e.telemetry.Range(func(_, v any) bool {
-		tm, ok := v.(*intentTelemetry)
-		if !ok || tm == nil || tm.taskID != taskID {
-			return true
-		}
-		tm.mu.Lock()
-		if tm.hostLock {
-			if tm.targetHost != "" {
-				locked[tm.targetHost] = true
-			}
-			for _, h := range tm.lockedHosts {
-				if h != "" {
-					locked[h] = true
-				}
-			}
-		}
-		tm.mu.Unlock()
-		return true
-	})
-	e.claimedLocks.Range(func(_, v any) bool {
-		res, ok := v.(claimedLockReservation)
-		if !ok || res.taskID != taskID || !res.hostLock {
-			return true
-		}
-		for _, h := range res.hosts {
-			if h != "" {
-				locked[h] = true
-			}
-		}
-		return true
-	})
-	return locked
-}
-
-func (e *Engine) activeLockedResources(taskID string) map[string]bool {
-	locked := map[string]bool{}
-	e.telemetry.Range(func(_, v any) bool {
-		tm, ok := v.(*intentTelemetry)
-		if !ok || tm == nil || tm.taskID != taskID {
-			return true
-		}
-		tm.mu.Lock()
-		if tm.resourceKey != "" {
-			locked[tm.resourceKey] = true
-		}
-		tm.mu.Unlock()
-		return true
-	})
-	e.claimedLocks.Range(func(_, v any) bool {
-		res, ok := v.(claimedLockReservation)
-		if !ok || res.taskID != taskID || res.resourceKey == "" {
-			return true
-		}
-		locked[res.resourceKey] = true
-		return true
-	})
-	return locked
-}
-
-// resolveIntentHosts collects all normalized hosts that an intent targets so
-// host_lock and WAF cooldown protect against both omitted target_host fields
-// and origin-IP + Host-header overlaps (e.g. one deep intent targeting
-// accounts.tokopedia.com while another hits 101.45.248.7 + Host: accounts.tokopedia.com).
+// resolveIntentHosts collects normalized target hosts for WAF cooldown checks
+// while skipping OOS/forbidden clauses and free-text summary chatter when
+// structured non-IP hosts are already present.
 func (e *Engine) resolveIntentHosts(t *Task, intent *db.Node) []string {
 	if intent == nil {
 		return nil
@@ -2277,7 +2189,7 @@ func (e *Engine) resolveIntentHosts(t *Task, intent *db.Node) []string {
 		seen[h] = true
 		hosts = append(hosts, h)
 	}
-	_, _, explicitHost, _ := intentSchedulingMeta(intent)
+	explicitHost, _ := intentSchedulingMeta(intent)
 	addHost(explicitHost)
 
 	var p struct {
@@ -2376,46 +2288,24 @@ func (e *Engine) distinctInsertedHost(t *Task, detail, summary, currentHost stri
 }
 
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
-	e.claimMu.Lock()
-	defer e.claimMu.Unlock()
-
 	fr, _ := t.Store.Frontier(20)
 	if len(fr) == 0 {
 		return nil
 	}
 	now := time.Now()
-	lockedHosts := e.activeLockedHosts(t.ID)
-	lockedResources := e.activeLockedResources(t.ID)
 	for _, in := range fr {
-		_, hostLock, _, _ := intentSchedulingMeta(in)
-		resKey := intentResourceKey(in)
-		if resKey != "" && lockedResources[resKey] {
-			continue
-		}
 		hosts := e.resolveIntentHosts(t, in)
-		blocked := false
+		cooled := false
 		for _, h := range hosts {
-			if cooled, _ := e.isHostInWAFCooldown(t.ID, h, now); cooled {
-				blocked = true
-				break
-			}
-			if hostLock && lockedHosts[h] {
-				blocked = true
+			if c, _ := e.isHostInWAFCooldown(t.ID, h, now); c {
+				cooled = true
 				break
 			}
 		}
-		if blocked {
+		if cooled {
 			continue
 		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
-			if hostLock || resKey != "" {
-				e.claimedLocks.Store(in.ID, claimedLockReservation{
-					taskID:      t.ID,
-					hostLock:    hostLock,
-					hosts:       hosts,
-					resourceKey: resKey,
-				})
-			}
 			return in
 		}
 	}

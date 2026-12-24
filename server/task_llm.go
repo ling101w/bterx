@@ -648,7 +648,6 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	})
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
-	wk.SetSubtaskProvider(s.subtaskFastProvider)     // delegate_subtask 默认走快模型，减轻旗舰上下文与费用
 	wk.SetConfigResolver(workerRuntime.activeProfileConfig)
 	wk.SetLLMProxy(workerRuntime.piLLMProxyHandler())
 	wk.SetUsageRecorder(s.recordExternalLLMUsage)
@@ -689,9 +688,6 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetExtendDeadline(func(addSeconds int, reason string) (agent.DeadlineExtensionResult, error) {
 		return s.engine.ExtendTaskDeadline(taskID, addSeconds, reason)
 	})
-	pl.SetDreamerProposals(func() []agent.DreamerProposal {
-		return s.engine.DreamerProposalsForTask(taskID)
-	})
 	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
 		pl.SetSRCSummaryProvider(func(ctx context.Context) string {
 			return agent.BuildPlannerSRCWorkbenchSummary(ctx, s.m.pg, tid)
@@ -704,7 +700,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// cold-digest §7: 冷节点后台压缩优先走快模型，减少慢速思考模型阻塞与超时；
 	// 无独立快模型时自动回退 plannerRuntime。
 	pl.SetCompactor(agent.NewCompactor(&fastFallbackProvider{
-		fast:     s.subtaskFastProvider,
+		fast:     s.fastModelProvider,
 		fallback: plannerRuntime,
 	}, "compactor-fast"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
@@ -801,7 +797,6 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	})
 	worker.SetWebSearch(s.webSearchFor("worker"))
 	worker.SetConstraintInject(s.constraintInjectWorker)
-	worker.SetSubtaskProvider(s.subtaskFastProvider)
 	worker.SetConfigResolver(runtime.activeProfileConfig)
 	worker.SetLLMProxy(runtime.piLLMProxyHandler())
 	worker.SetUsageRecorder(s.recordExternalLLMUsage)
@@ -835,10 +830,9 @@ func (s *Server) workerSRCToolDeps(taskID int64) *agent.SRCToolDeps {
 	}
 }
 
-// subtaskFastProvider returns the active/default fast provider for 1-level
-// delegate_subtask sub-workers so even a flagship pinned Worker offloads
-// noisy JS/log parsing onto a fast Flash model.
-func (s *Server) subtaskFastProvider() (llm.Provider, string) {
+// fastModelProvider returns the active/default fast provider shared by
+// background Challenger, Compactor, and Finding Verifier helpers.
+func (s *Server) fastModelProvider() (llm.Provider, string) {
 	prov, cfg, ok := s.globalProvider()
 	if !ok || prov == nil {
 		return nil, ""

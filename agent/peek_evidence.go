@@ -269,13 +269,19 @@ func PeekIntentEvidence(taskDir string, ts *db.ExplorationStore, targetRef strin
 		}
 	}
 
-	// 4. Optional asset brief excerpt if the intent/fact is anchored to an asset.
-	if absTaskDir != "" && budget > 256 {
+	// 4. Optional live PG asset projection excerpt if the intent/fact is anchored to an asset.
+	if budget > 256 {
 		if anchors, aerr := ts.NodeAnchors([]int64{node.ID}); aerr == nil {
 			for _, aid := range anchors[node.ID] {
-				briefPath := filepath.Join(absTaskDir, "briefs", fmt.Sprintf("asset_%d.md", aid))
-				if raw, rerr := os.ReadFile(briefPath); rerr == nil && len(raw) > 0 {
-					excerpt := truncateRunes(strings.TrimSpace(string(raw)), 600)
+				rawText := RenderProjectedAssetBriefs(ts, absTaskDir, []int64{aid}, 0, 600)
+				if strings.TrimSpace(rawText) == "" && absTaskDir != "" {
+					briefPath := filepath.Join(absTaskDir, "briefs", fmt.Sprintf("asset_%d.md", aid))
+					if raw, rerr := os.ReadFile(briefPath); rerr == nil && len(raw) > 0 {
+						rawText = string(raw)
+					}
+				}
+				if strings.TrimSpace(rawText) != "" {
+					excerpt := truncateRunes(strings.TrimSpace(rawText), 600)
 					if consume(len(excerpt) + 32) {
 						res.BriefExcerpt = excerpt
 					}
@@ -355,7 +361,7 @@ func (t *ToolSet) peekIntentEvidenceTool() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("参数解析失败: " + err.Error()), nil
 			}
-			res, err := PeekIntentEvidence(t.playbookTaskDir, t.ts, a.TargetID, a.MaxBytes)
+			res, err := PeekIntentEvidence(t.taskDir, t.ts, a.TargetID, a.MaxBytes)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

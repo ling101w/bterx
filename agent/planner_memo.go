@@ -5,14 +5,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
-	plannerMemoFileName = "PLANNER_MEMO.md"
-	plannerMemoMaxRunes = 600
-	plannerMemoMaxBytes = 2400
+	plannerMemoFileName      = "PLANNER_MEMO.md"
+	plannerMemoMaxRunes      = 600
+	plannerMemoMaxBytes      = 2400
+	plannerSharedIndexMaxBty = 320
 )
 
 var (
@@ -200,9 +203,8 @@ func MatchMemoParkedConditions(memo, factText string) []MemoParkedEntry {
 	return hits
 }
 
-// MatchTaskParkedConditions checks newly persisted fact text against both the
-// rolling PLANNER_MEMO.md and (for backward compatibility with legacy tasks)
-// PLAYBOOK.json, returning deduplicated wakeup hits.
+// MatchTaskParkedConditions checks newly persisted fact text against the
+// rolling PLANNER_MEMO.md, returning deduplicated wakeup hits.
 func MatchTaskParkedConditions(taskDir, factText string) []MemoParkedEntry {
 	if strings.TrimSpace(taskDir) == "" || strings.TrimSpace(factText) == "" {
 		return nil
@@ -222,16 +224,115 @@ func MatchTaskParkedConditions(taskDir, factText string) []MemoParkedEntry {
 			add(h)
 		}
 	}
-	if pb, err := LoadPlaybook(taskDir); err == nil {
-		for _, h := range MatchParkedRevisitConditions(pb, factText) {
-			add(MemoParkedEntry{
-				TargetID:         h.TargetID,
-				Path:             h.Path,
-				RevisitCondition: h.RevisitCondition,
-			})
+	return hits
+}
+
+func matchRevisitConditionText(cond, factLow string) bool {
+	parts := strings.FieldsFunc(cond, func(r rune) bool {
+		switch r {
+		case '/', '|', ',', ';', '，', '；', '、', ' ', '\t', '\n':
+			return true
+		}
+		return false
+	})
+	aliases := map[string][]string{
+		"valid_session":  {"cookie", "session", "bearer", "jwt", "token", "登录成功", "有效会话", "凭据"},
+		"second_account": {"账号b", "user_b", "second account", "双账号", "测试账号", "多账号"},
+		"internal_ssrf":  {"ssrf", "内网", "127.0.0.1", "169.254", "metadata", "url fetch"},
+		"source_leak":    {"源码", ".git", "source map", ".map", "反编译", "leak", "js bundle"},
+		"waf_bypass":     {"waf", "绕过", "bypass"},
+	}
+	for _, tok := range parts {
+		tok = strings.TrimSpace(tok)
+		if len([]rune(tok)) < 2 {
+			continue
+		}
+		if strings.Contains(factLow, tok) {
+			return true
+		}
+		if alts, ok := aliases[tok]; ok {
+			for _, a := range alts {
+				if strings.Contains(factLow, a) {
+					return true
+				}
+			}
 		}
 	}
-	return hits
+	return false
+}
+
+// BuildSharedIndex scans shared_tools/ and skills/ under taskDir and workDir
+// and returns a concise single-line directory index (empty when absent).
+func BuildSharedIndex(workDir, taskDir string) string {
+	listNames := func(dirs ...string) []string {
+		seen := map[string]bool{}
+		var names []string
+		for _, dir := range dirs {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, ".") || seen[name] {
+					continue
+				}
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		return names
+	}
+	var toolDirs, skillDirs []string
+	if taskDir != "" {
+		toolDirs = append(toolDirs, filepath.Join(taskDir, "shared_tools"))
+		skillDirs = append(skillDirs, filepath.Join(taskDir, "skills"))
+	}
+	if workDir != "" && filepath.Clean(workDir) != filepath.Clean(taskDir) {
+		toolDirs = append(toolDirs, filepath.Join(workDir, "shared_tools"))
+		skillDirs = append(skillDirs, filepath.Join(workDir, "skills"))
+	}
+	tools := listNames(toolDirs...)
+	if taskDir != "" {
+		if info, err := os.Stat(filepath.Join(taskDir, "asset_inventory.md")); err == nil && !info.IsDir() {
+			tools = append(tools, "asset_inventory.md")
+			sort.Strings(tools)
+		}
+	}
+	skills := listNames(skillDirs...)
+	var parts []string
+	if len(tools) > 0 {
+		parts = append(parts, "shared_tools:["+strings.Join(tools, ",")+"]")
+	}
+	if len(skills) > 0 {
+		parts = append(parts, "skills:["+strings.Join(skills, ",")+"]")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	idx := strings.Join(parts, " ")
+	if len(idx) > plannerSharedIndexMaxBty {
+		idx = truncateBytesUTF8(idx, plannerSharedIndexMaxBty-3) + "..."
+	}
+	return idx
+}
+
+func truncateBytesUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := maxBytes
+	for b > 0 && !utf8.RuneStart(s[b]) {
+		b--
+	}
+	return s[:b]
 }
 
 // renderPlannerMemoTail formats the rolling Planner handoff memo (plus optional

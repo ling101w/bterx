@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,22 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/norma/llm"
 )
-
-type stubDreamerProvider struct {
-	reply llm.Message
-	stop  string
-	err   error
-}
-
-func (s stubDreamerProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return s.reply, s.stop, llm.Usage{InputTokens: 100, OutputTokens: 50}, s.err
-}
-
-func (s stubDreamerProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(func(llm.StreamEvent, error) bool) {}
-}
 
 func TestDataEnvelopeNonceNeutralisesSpoofedClosers(t *testing.T) {
 	env := newDataEnvelope()
@@ -63,53 +47,6 @@ func TestIdentityMatrixRedactsSecretsAndFlagsMultiIdentity(t *testing.T) {
 		if strings.Contains(entry.Summary, "signature123456") || strings.Contains(entry.Summary, "SECRET99887766") {
 			t.Fatalf("raw secret leaked into identity_matrix summary: %+v", entry)
 		}
-	}
-}
-
-func TestDreamerReflectStrictCitationAndNoToolCalls(t *testing.T) {
-	snap := DreamerSnapshot{
-		TaskID: 42,
-		Status: "running",
-		Sources: []DreamerSource{
-			{TaskID: 42, Kind: "fact", ID: 10, Origin: "work#1", Text: "在 m.corp.test JS 发现内部接口 /internal/v2/export 与测试账号B Token"},
-			{TaskID: 42, Kind: "fact", ID: 11, Origin: "work#2", Text: "admin.corp.test 存在 /api/proxy 参数可访问内网 127.0.0.1"},
-		},
-	}
-
-	// 1. Valid verbatim-cited cross-asset synthesis passes.
-	validJSON := `{"proposals":[
-		{"kind":"cross_asset_relation","relation":"chains_with","from_fact_id":10,"to_fact_id":11,"text":"可将 /internal/v2/export 通过 admin.corp.test /api/proxy 内网 SSRF 串联利用","evidence":[{"kind":"fact","id":10,"quote":"/internal/v2/export"},{"kind":"fact","id":11,"quote":"/api/proxy 参数可访问内网"}]},
-		{"kind":"chain_upgrade_advice","text":"优先结合双身份 Token 验证 /internal/v2/export 越权导出","evidence":[{"kind":"fact","id":10,"quote":"测试账号B Token"}]}
-	]}`
-	d := Dreamer{
-		Enabled: true,
-		Provider: stubDreamerProvider{
-			reply: llm.Message{Content: []llm.ContentBlock{{Type: llm.BlockText, Text: validJSON}}},
-			stop:  "end_turn",
-		},
-	}
-	rev, _, err := d.Reflect(context.Background(), snap)
-	if err != nil || rev == nil || len(rev.Proposals) != 2 {
-		t.Fatalf("expected 2 valid dreamer proposals, got rev=%+v err=%v", rev, err)
-	}
-
-	// 2. Fabricated quote not verbatim in source MUST be rejected.
-	badQuoteJSON := `{"proposals":[{"kind":"chain_upgrade_advice","text":"建议测试 RCE","evidence":[{"kind":"fact","id":10,"quote":"confirmed remote code execution"}]}]}`
-	dBad := Dreamer{
-		Enabled:  true,
-		Provider: stubDreamerProvider{reply: llm.Message{Content: []llm.ContentBlock{{Type: llm.BlockText, Text: badQuoteJSON}}}, stop: "end_turn"},
-	}
-	if _, _, err := dBad.Reflect(context.Background(), snap); err == nil {
-		t.Fatal("expected fabricated citation quote to be rejected")
-	}
-
-	// 3. Tool calls inside Dreamer MUST be forbidden.
-	dTool := Dreamer{
-		Enabled:  true,
-		Provider: stubDreamerProvider{reply: llm.Message{Content: []llm.ContentBlock{{Type: llm.BlockToolUse, Name: "Bash"}}}, stop: "end_turn"},
-	}
-	if _, _, err := dTool.Reflect(context.Background(), snap); err == nil {
-		t.Fatal("expected tool call inside Dreamer to be rejected")
 	}
 }
 
@@ -210,16 +147,12 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 	if !termOnly || !strings.Contains(reason, "强模型接力") {
 		t.Fatalf("expected terminal_only handoff metadata, got (%v, %q)", termOnly, reason)
 	}
-	priorWP := Workpad{
-		Stage:    "recon_done",
-		DeadEnds: []string{"WEAK_MODEL_GUESS: WAF unbypassable"},
-	}
-	handoff := renderObjectiveTerminalHandoff(es, intentID, runDir, reason, priorWP, newDataEnvelope())
+	handoff := renderObjectiveTerminalHandoff(es, intentID, runDir, reason, newDataEnvelope())
 	if !strings.Contains(handoff, "field=terminal_evidence]]") || !strings.Contains(handoff, "probe.py") || !strings.Contains(handoff, `{"order":1001}`) {
 		t.Fatalf("objective terminal_evidence block missing disk file or raw Bash output:\n%s", handoff)
 	}
 	// Subjective update_workpad activity prose and retired WORKPAD.json must NOT leak into handoff.
-	if strings.Contains(handoff, "WEAK_MODEL_WRONG_CONCLUSION") || strings.Contains(handoff, "WEAK_MODEL_GUESS") || strings.Contains(handoff, "prior_weak_model_workpad_untrusted") {
+	if strings.Contains(handoff, "WEAK_MODEL_WRONG_CONCLUSION") || strings.Contains(handoff, "prior_weak_model_workpad_untrusted") {
 		t.Fatalf("retired weak-model WORKPAD leaked into objective handoff:\n%s", handoff)
 	}
 	// Worker prompt explicitly documents materials vault tools and full-MITM traffic mode.
@@ -280,8 +213,6 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 	}
 
 	// 7. recent_done_intents attaches worker_summary without retired WORKPAD digest (ADR-005).
-	doneTaskDir := t.TempDir()
-	ts.SetPlaybookDirs(doneTaskDir, doneTaskDir)
 	doneIntentID, err := es.AddIntentWithParentsContext(t.Context(), map[string]any{"summary": "测绘 admin 接口"}, 7, nil, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
