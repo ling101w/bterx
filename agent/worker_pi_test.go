@@ -1539,12 +1539,12 @@ func TestInstallCaptureWrapperCreatesDirectHelperAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected bterx-capture-direct wrapper: %v", err)
 	}
-	if !strings.Contains(string(directScript), "http://direct@127.0.0.1:8788") {
+	if !strings.Contains(string(directScript), "http://direct:direct@127.0.0.1:8788") {
 		t.Fatalf("unexpected bterx-capture-direct content: %s", string(directScript))
 	}
 	env := workerBashEnv("", "http://127.0.0.1:8788", "/ca/mitm.pem", binDir)
 	joined := strings.Join(env, "\n")
-	if !strings.Contains(joined, "ARTEX_DIRECT_RECORD_PROXY=http://direct@127.0.0.1:8788") {
+	if !strings.Contains(joined, "ARTEX_DIRECT_RECORD_PROXY=http://direct:direct@127.0.0.1:8788") {
 		t.Fatalf("workerBashEnv missing ARTEX_DIRECT_RECORD_PROXY: %s", joined)
 	}
 }

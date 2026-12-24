@@ -320,7 +320,9 @@ func (t *Traffic) ProxyAddr() string {
 }
 
 // DirectProxyAddr returns the same local MITM recording proxy URL with the
-// `direct@` routing userinfo attached (e.g. `http://direct@127.0.0.1:8788`).
+// `direct:direct@` routing userinfo attached (e.g.
+// `http://direct:direct@127.0.0.1:8788`). A non-empty password is used because
+// Python urllib omits Proxy-Authorization when the proxy URL password is empty.
 // Requests sent through this URL are still MITM-captured into index.sqlite but
 // dial the target directly instead of chaining through the global upstream
 // proxy — preventing Workers from having to pass `--noproxy '*'` (which drops
@@ -334,7 +336,7 @@ func DirectProxyAddr(recordAddr string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	u.User = url.User("direct")
+	u.User = url.UserPassword("direct", "direct")
 	return u.String()
 }
 

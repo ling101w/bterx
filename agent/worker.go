@@ -364,11 +364,13 @@ func (w *Worker) resolveWorkerProxies() (egressAddr, recordAddr, recordCA string
 	return egressAddr, recordAddr, recordCA
 }
 
-// directRecordProxyAddr attaches the `direct@` routing userinfo to the local
-// MITM recording proxy URL (e.g. http://127.0.0.1:8788 ->
-// http://direct@127.0.0.1:8788), instructing ARTEX's MITM proxy to dial the
-// target directly instead of chaining through a slow/blocked upstream proxy
+// directRecordProxyAddr attaches the `direct:direct@` routing userinfo to the
+// local MITM recording proxy URL (e.g. http://127.0.0.1:8788 ->
+// http://direct:direct@127.0.0.1:8788), instructing ARTEX's MITM proxy to dial
+// the target directly instead of chaining through a slow/blocked upstream proxy
 // while still recording every request/response for finding evidence binding.
+// Non-empty password ensures Python urllib sends Proxy-Authorization alongside
+// curl, requests, and Go net/http.
 func directRecordProxyAddr(recordAddr string) string {
 	recordAddr = strings.TrimSpace(recordAddr)
 	if recordAddr == "" {
@@ -378,7 +380,7 @@ func directRecordProxyAddr(recordAddr string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	u.User = url.User("direct")
+	u.User = url.UserPassword("direct", "direct")
 	return u.String()
 }
 

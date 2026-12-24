@@ -1843,7 +1843,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 		} else if len(refs) == 0 && t.artifactReg != nil && t.artifactReg.HasSuccessful() {
-			return actool.Errorf(fmt.Sprintf("report_finding 必须引用至少一条本轮宿主机真实落盘的 artifact_ids 或 traffic_refs（防编造证据）。本轮最近可用 artifact_ids：[%s]；请核对后带 artifact_ids 或 traffic_refs 重新提交。", t.artifactReg.RecentSummary(5))), nil
+			if findingTrafficBindingEnabled() {
+				return actool.Errorf(fmt.Sprintf("report_finding 必须引用至少一条本轮宿主机真实落盘的 artifact_ids 或 traffic_refs（防编造证据）。本轮最近可用 artifact_ids：[%s]；请核对后带 artifact_ids 或 traffic_refs 重新提交。", t.artifactReg.RecentSummary(5))), nil
+			}
+			return actool.Errorf(fmt.Sprintf("report_finding 必须引用至少一条本轮宿主机真实落盘的 artifact_ids（防编造证据）。本轮最近可用 artifact_ids：[%s]；请核对后带 artifact_ids 重新提交。", t.artifactReg.RecentSummary(5))), nil
 		}
 		evidenceText := a.Evidence
 		if note := formatVerifiedArtifactsNote(verifiedArtifacts); note != "" {

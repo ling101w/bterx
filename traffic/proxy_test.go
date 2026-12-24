@@ -89,8 +89,8 @@ func TestProxyAddr(t *testing.T) {
 }
 
 func TestDirectProxyAddrAndBypassUpstreamWithRecording(t *testing.T) {
-	if got := DirectProxyAddr("http://127.0.0.1:8788"); got != "http://direct@127.0.0.1:8788" {
-		t.Fatalf("DirectProxyAddr = %q, want http://direct@127.0.0.1:8788", got)
+	if got := DirectProxyAddr("http://127.0.0.1:8788"); got != "http://direct:direct@127.0.0.1:8788" {
+		t.Fatalf("DirectProxyAddr = %q, want http://direct:direct@127.0.0.1:8788", got)
 	}
 
 	var receivedProxyAuth string
