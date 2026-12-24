@@ -1,6 +1,6 @@
 # BTERX 产品需求文档（PRD）
 
-> **技术栈**：Go 1.26 (`github.com/Autumn-27/artex`) + PostgreSQL (`pgx/v5`) + Next.js 静态嵌入 WebUI（`-tags embedui`）+ 原生 `pi --mode rpc`（默认）与内置 `norma` 双 Worker 运行时
+> **技术栈**：Go 1.27 (`github.com/Autumn-27/artex`) + PostgreSQL (`pgx/v5`) + Next.js 静态嵌入 WebUI（`-tags embedui`）+ 原生 `pi --mode rpc`（默认）与内置 `norma` 双 Worker 运行时
 
 ## 1. 项目定位
 
@@ -26,7 +26,9 @@ BTERX 是一个面向**企业 SRC 实战挖掘**与授权安全评估的多 Agen
 | **Planner（统一指挥官）** | 单任务唯一调度大脑：读取全局态势、双车道（`recon` 广度并发 / `deep` 同 Host 互斥）派单并指定 `tool_budget`、查看在跑 Worker 状态与轨迹、按需纠偏/升档/止损、修订失实事实、核对 `confirmed` 证据后执行 `prove_goal` 验收 | 严禁直接执行命令、读写目标文件或发起目标网络请求 |
 | **Worker（自治执行者）** | 在隔离目录内执行端到端探测与验证，按需写脚本，边推进边输出单行进展并写回 `insert_assets` / `record_fact` / `report_finding`（同源多别名合并登记为 1 条），跨账号复测时按需使用任务物料库 | 严禁越出本任务目录或混用其他任务凭据；严禁以推断冒充实锤漏洞 |
 | **Dreamer（后台拼图）** | 低频、无工具、严格原文引用校验的后台只读分析器：输出跨资产组合链、事实冲突、覆盖盲区、跨子域手法迁移、攻击链缺口与卡点换面建议 | 只产出建议，不直接写图、不派单、不调工具 |
-| **Reporter / Retester（下游验真与成文）** | 漏洞落库后接手流量关联核验、纯 Go 确定性验真（`verify_poc` / `diff_identity`）与 Markdown 报告生成 | 不反向干预一线探索调度 |
+| **Challenger（盲点破局官）** | 连续 ≥3 条意图停滞（`barren_streak >= 3`）时触发：硬门禁先 `peek_intent_evidence` 核查原始 `.tool-results/`，再淘汰毒 Fact（`supersede_fact`）、轻复核（`challenge_fact`）并新开 1~2 条正交破局意图 | 不直接对目标发包执行；与 Verifier 互斥、与 Dreamer 互补 |
+| **Reporter / Retester（下游验真与成文）** | 漏洞落库后接手流量关联核验、8 模式纯 Go 确定性验真（含 `oob_callback`）、FIRST CVSS 3.1 评分与多模板/DOCX/Fail-Closed 报告交付；`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/` | 不反向干预一线探索调度 |
+| **Co-Pilot SRC 工作台（人机协同）** | 面向人工深度介入：密封多身份保险箱、动态加签、竞态/OAST/WS-SSE 实验室、14 源连接器与 OpenAPI/GraphQL 摄取、细粒度覆盖率与脏对象账本、项目长期记忆与离线知识库浏览 | 纯增量可选，不干扰全自动主循环 |
 | **Guard / Intercept（安全护栏）** | 拦截所有工具调用的 `PreToolUse` / `PostToolUse`，执行目录隔离、目标范围/黑名单校验及高危命令规则/Judge 审查 | 只管动作合规，不评判漏洞真伪 |
 
 ## 4. 核心成效指标

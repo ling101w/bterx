@@ -19,7 +19,10 @@
 2. **单目标开路种子意图与短天花板（`seed_first_intent`）**：
    - **工作方式**：默认建任务时，若目标是单个站点/单道题（描述+目标中不足 2 个独立域名/IP），系统自动直接创建 1 条“开路种子意图（`seed=true`）”，让 Worker 跳过首轮 Planner 等待立即开始摸底；若检测到 ≥2 个独立主机/IP 的多资产清单，则自动关闭该开关，交由 Planner 首轮直接并行拆分多条任务线（调用方显式传 `true`/`false` 时严格按传参生效）；
    - **短天花板保护**：开路种子意图强制绑定 `tool_budget=100`、`run_seconds=900`（15 分钟硬墙钟上限）且禁止自动续租（`0` 次），确保摸底后按时交棒给 Planner 统筹后续多路攻坚，不会单路死磕。
-3. **零成本内存探针、复查闹钟与分级续租/续时硬顶（`server/supervisor_probe.go` + `server/watchdog.go` + `server/engine_timeout.go`）**：
+3. **零成本内存探针、审批冻结墙钟、复查闹钟与分级续租/续时硬顶（`server/supervisor_probe.go` + `server/watchdog.go` + `server/engine_timeout.go`）**：
+   - **审批冻结墙钟（`design-v2.8.0-6a2f16b`）**：`PreToolUse` 等待人工审批期间自动通过 `ObserveApprovalWait` 冻结 Worker 墙钟预算扣除（累计冻结上限 30m），不再因人工响应慢而误杀运行中意图；
+   - **盲点破局官调度（`server/challenger.go`）**：意图结案后检查 `barren_streak >= 3` 自动异步触发单飞 `Challenger`；
+   - **6 类运维告警与持续 ASM 监控（`notify/` + `server/monitors.go`）**：将审批等待、协调者异常暂停、任务完成/超时、代理重连耗尽、监控去噪变更统一接入 `notification_events` 令牌桶出站；
    - 实时跟踪每个在跑 Worker 的 `toolCalls` / `toolBudget` / `lastTool` / `lastProgressNote` / `sinceLastProgress` / `consecutiveErrors` / `repeatedToolCalls`；
    - 仅在确定性异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）或无进展闹钟到点（快模型 15m / 强模型 25m / 或自定义 `check_in_minutes`）时唤醒 Planner，并在空闲槽位可用时支持 Planner 补派机理正交线；
    - **分级租约续期**：种子意图 `0` 次、无 Finding 普通意图最多 `1` 次、已产出 Finding 意图最多 `2` 次；
@@ -53,7 +56,7 @@
 | 冷图后台快模型分批压缩 | `agent/compaction.go`, `server/task_llm.go` | `Compactor`, `fastFallbackProvider`, `maxBlocksPerRun`(6), `blockTimeout`(90s) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | 统一 Profile 并发限流与 Pi 本地代理 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `db/config.go` | `RequestLimiter.Configure`, `Acquire`, `releaseOnCloseBody`, `llmConcurrencyGate.WaitPacing`, `piLLMProxy.acquireSlot` |
-| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v16` |
+| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v18` |
 | 通用重试、看门狗与原子续时硬顶 | `server/llmretry.go`, `server/watchdog.go`, `server/engine_timeout.go`, `db/tasks.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent`, `MaxDeadlineExtensionCap`, `reserveDeadlineExtension`, `clearDeadlineExtensions` |
 
 ## 6. 关联约束

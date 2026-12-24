@@ -16,9 +16,10 @@ flowchart LR
     FR -. 人工启动 .-> RT["Retester Agent<br/>独立复测 + verify_poc / diff_identity"]
     MITM["MITM 录包代理<br/>traffic/"] --> FT["finding_traffic 绑定<br/>版本一致性校验"]
     RP --> FT
-    RP --> VP["纯 Go 确定性验真器<br/>evidence/verifier.go"]
+    RP --> VP["8 模式纯 Go 确定性验真器<br/>evidence/verifier.go · verifier_oob.go"]
     RT --> VP
-    RP --> MD["update_finding_report<br/>Markdown 报告 + evidence_version"]
+    RP --> MD["CVSS 3.1 + 6模板 / DOCX / Fail-Closed 交付<br/>evidence/cvss.go · report/"]
+    FV -. "confirmed 自动脱敏沉淀" .-> KB["knowledge/learned/<br/>通用机理卡 + KNOWLEDGE_INDEX.txt"]
 ```
 
 ## 3. 核心能力
@@ -29,12 +30,18 @@ flowchart LR
    - **第 1 层（纯 Go 0-Token 快筛）**：同任务同源 IP/端点/漏洞类自动标记 `duplicate`；读取节点 `verify_spec` 或由绑定流量自动推导规约，跑 `evidence/verifier.go` 确定性正负对照，直接裁决 `confirmed` 或 `false_positive`。
    - **第 2 层（轻量证伪型 Agent）**：独立干净上下文、硬上限 `6` 步 / `90s`，以“先假设误报、尝试推翻”审慎核验；缺失客观证伪依据时防误杀降级为 `inconclusive`（保留 `pending`）。
    - **双向回写 Planner**：`confirmed` 时提取利用原语（`primitive`）与跨洞/跨资产组合线索（`chain_opportunity`），命中即发幂等 `verifier_chain_hint` 唤醒 Planner；`false_positive` 时同步写明证伪原因并发送 `verifier_disproved` 唤醒 Planner，避免假高危误导达标判定。
-3. **纯 Go Proof-Carrying 确定性验真器（`verify_poc` · 0 LLM）**：
+3. **纯 Go Proof-Carrying 确定性验真器（`verify_poc` · 8 模式 · 0 LLM）**：
    - 专属绑定给下游 `reporter` / `retester`；
-   - 支持 7 种确定性验证模式：`idor_triplet`（账号 A 基准 + 越权攻击 + 不存在 ID 负对照，自动拦 SPA 200 壳）、`cors`、`open_redirect`、`secret_leak`（排除占位符）、`http_replay`（动态 Canary 正负对照）、`boolean_blind`（交错多轮）、`time_blind`（交错多轮中位数延迟差）；不含 OOB 外带模式。
-3. **跨身份响应差异比对（`diff_identity`）**：纯只读对比不同账号/角色已录流量的响应结构与字段差异，辅助越权判定（绑定给 Worker、Reporter、Retester）。
-4. **可切换 MITM 全量录包**：默认开启全量 MITM 录包，管理员可在设置中通过 `worker_full_mitm_capture` 切换为按需 `bterx-capture` wrapper 录制。
-5. **报告版本一致性校验**：`update_finding_report` 强制校验 `evidence_version`，防止证据更新后报告内容静默过期。
+   - 支持 **8 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`，以及 v2.8 新增的 **`oob_callback`**（对接原生 `oast.Manager` HTTP/DNS HMAC 回调）；
+   - 配套 **真并发竞态探测（`evidence/race_probe.go`）**：支持 `http1_last_byte_barrier` 与 `http2_single_conn_barrier` 同步屏障及 Body-only SHA-256 去噪聚类。
+4. **FIRST CVSS 3.1 评分与企业级 SRC 交付体系（`evidence/cvss.go` + `report/`）**：
+   - 精确整型 5 位小数 Roundup、强制 8 项基础指标理由、跨任务强签名重复预警，按验证状态自动封顶有效严重度（`confirmed` 10.0 / `pending` 6.9 / `possible` 3.9）；
+   - 冻结前领域证据契约 Lint（国内/海外双档：IDOR ≥2 身份、JSON-only XSS 运行时证明、未清理脏对象阻断）；
+   - 6 套国内外 SRC/赏金模板、版本历史（Draft → Freeze）、平台提交与复审反馈台账、Fail-Closed 认证与自定义规则脱敏（0 命中阻断）、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP，以及抗解压炸弹/软链穿越/密钥剥离的 `.tar.zst` 团队交接包。
+5. **确认漏洞动态脱敏经验沉淀（`agent/kb_distill.go`）**：漏洞状态变为 `confirmed` 后，自动回溯探索图因果链并脱敏域名/IP/JWT/Cookie/Token，提炼 `scope: generic` 通用机理卡写入 `knowledge/learned/` 并刷新 `KNOWLEDGE_INDEX.txt`。
+6. **跨身份响应差异比对（`diff_identity` / `identity_diff`）**：既支持离线已录流量比对，也支持 v2.8 主动多密封身份重放与去噪 JSON 结构差分（`traffic/structural_diff.go`）。
+7. **可切换 MITM 全量录包与透明身份/加签脱敏 Hook**：默认开启全量 MITM 录包；`traffic/proxy_hooks.go` 支持 `X-Bterx-Identity` / `X-Bterx-Mutator` 透明注入并在归档与 FTS5 写入前完成敏感值脱敏。
+8. **报告版本一致性校验**：`update_finding_report` 强制校验 `evidence_version`，防止证据更新后报告内容静默过期。
 
 ## 4. 上下游依赖关系
 

@@ -10,7 +10,7 @@
 
 1. **第一层 · 全局态势摘要（引擎每轮自动预取，Nonce 围栏包裹）**：
    - `running_intents`：所有在跑 Worker 的实时状态快照（由 Go 内存探针提供，含已用步数 `tool_calls`、预算 `tool_budget`、最近工具 `last_tool`、最新一句进展 `last_progress_note`、距上次进展秒数 `since_last_progress_seconds`）；
-   - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`。
+   - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`、`graph_seq` 增量游标，以及当工作台已配置内容时的只读 SRC 态势块（`BuildPlannerSRCWorkbenchSummary`：密封身份角色、加签器、细粒度覆盖率/阻塞项、未清理脏对象与待处理人工建议，空配置 0 字符损耗）。
 2. **第二层 · 分类列表检索（按需调用）**：`list_facts`、`list_findings`、`list_assets`、`list_untested_assets`、`list_goals`、`list_materials`、`get_worker_trace(intent_id [, q])`、`search_all_worker_traces`。
 3. **第三层 · 原始详情钻取（定点拉取）**：`node_detail(id)`（单节点完整内容）、`get_worker_trace(intent_id, step_ids=[...])`（拉取运行中或已完成 Worker 指定步骤的完整原始输出，单次最多 5 步）。
 
@@ -30,7 +30,7 @@
   - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。
 - **证据修订（`evidence_revision`）**：`retract_fact`（将失实事实标记为 `disputed` / `retracted` 并追加不可覆盖的 `retraction_history` 审计记录）、`record_asset_note`。
 - **目标验收（`goal_verification`）**：逐字核对目标硬指标（严重级别、数量、指定范围），结合 `list_findings` 核实本任务 `confirmed` 实证后，调用 `prove_goal` 完成验收。
-- **其他控制**：`planner_decision`（缺前置条件挂起说明）、`extend_task_deadline`（临近超时有限续时）。
+- **盲点破局审计官协同（`agent/challenger.go` + `server/challenger.go`）**：当任务连续 ≥3 条已结案意图无新漏洞或正向原语（`barren_streak >= 3`）时，引擎异步拉起单飞盲点破局官（冷却 ≥3 意图 & 90s，限 8 步/90s）：**硬门禁必须先调 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）**才能执行 `supersede_fact` 淘汰黑盒臆断毒 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核并可新开 1~2 条正交破局意图。与 Verifier 触发互斥、与 Dreamer 互补。
 
 ## 4. 唤醒条件与 Quiet Gate
 

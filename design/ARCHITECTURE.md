@@ -31,6 +31,7 @@ flowchart TD
     Guard --> Tools["核心黑板/JS-SourceMap/资产工具 + 6子域懒加载 SRC 工具<br/>agent/src_tools.go · http_send.go · openapi_ingest.go · graphql_grpc.go"]
     Tools --> PG
     Tools --> LocalFiles[("<taskDir>/briefs/asset_<id>.md<br/><taskDir>/i<id>/ (脚本产物 + .tool-results/)")]
+    Tools -. "宿主机共享只读知识库 / CVE" .-> KB[("宿主机共享离线知识库<br/>cmd/kb-sync · KNOWLEDGE_INDEX.txt<br/>/system/knowledge · knowledge/learned/")]
     Tools -. "透明身份/加签注入 + 归档前脱敏" .-> MITM["MITM 流量录制 · 身份加签 Hook · WS/SSE 探测<br/>traffic/ · vault/"]
     Tools -. "原生 HTTP/DNS 外带回调" .-> OAST["原生 OAST 管理器<br/>oast/oast.go"]
     API -. "14 源离线/在线资产摄取" .-> Conn["统一连接器层<br/>connectors/"]
@@ -39,7 +40,11 @@ flowchart TD
     PG -. "≥6新confirmed事实 & 10m冷却" .-> Dreamer["后台 Dreamer 只读拼图<br/>server/dreamer.go · agent/dreamer.go"]
     Dreamer -. "原文引用校验 -> dreamer_advice" .-> Engine
 
+    PG -. "连续≥3条意图停滞 barren_streak" .-> Challenger["盲点破局官 Challenger<br/>peek_intent_evidence -> supersede_fact / 正交破局<br/>server/challenger.go · agent/challenger.go"]
+    Challenger -. "淘汰毒Fact + 新开正交意图" .-> PG
+
     PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 8模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
+    Downstream -. "confirmed 动态脱敏沉淀" .-> KB
 ```
 
 ## 2. 主循环时序图
@@ -106,19 +111,19 @@ stateDiagram-v2
 | `server/supervisor_probe.go` | 零成本内存探针（实时追踪步数/预算/进展/异常）、WAF 冷却、无进展复查闹钟 | `intentTelemetry.observeWithSignals`, `RunningIntentTelemetryForPlanner` |
 | `agent/request_limiter.go`, `server/pi_llm_proxy.go` | 跨 Go Agent 与 Pi Worker 统一 Profile 级 `max_concurrency` 信号量 + RPS/RPM 限流、429 冷却退避与故障转移 | `RequestLimiter.Configure`, `RequestLimiter.Acquire`, `piLLMProxy.acquireSlot` |
 | `agent/compaction.go`, `server/task_llm.go` | 冷图后台快模型分批压缩（单轮 ≤6 块、单块 90s 超时） | `Compactor`, `fastFallbackProvider` |
-| `server/dreamer.go`, `agent/dreamer.go` | 低频无工具后台拼图（6 类提案、UTF-8 安全截断、逐条原文引用校验） | `maybeTriggerDreamer`, `Dreamer.Reflect`, `validateDreamerProposal` |
+| `server/dreamer.go`, `agent/dreamer.go`, `server/challenger.go`, `agent/challenger.go` | 低频无工具后台拼图（6 类提案、逐条原文引用校验）与盲点破局官（`barren_streak >= 3` 触发，强制先 `peek_intent_evidence` 查一手证据再 `supersede_fact` / `challenge_fact` / 开 1~2 条正交破局意图） | `maybeTriggerDreamer`, `Dreamer.Reflect`, `maybeTriggerChallenger`, `Challenger.Run` |
 | `db/migrations.go`, `server/orchestration.go` | 事务型启动一次性迁移框架（`pg_advisory_xact_lock` 原子提交/回滚）与 Agent/Tool 种子管理 | `DB.RunOnceMigration`, `Server.runOnceMigration`, `seedSRCPlannerTools` |
 | `agent/goals.go` | 目标拆解与范围导入小工具（`parse_scope_targets` / `batch_import_scope`） | `DecomposeGoalsWithProvider`, `parseScopeTargetsTool`, `batchImportScopeTool` |
 | `agent/planner.go`, `agent/planner_policy.go`, `agent/planner_memo.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook、三段滚动备忘与 `PARKED:` 唤醒 | `plannerDefaultTmpl`, `plannerToolNames`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | `agent/commander.go` | 全局态势分层视图、跨资产线索抽取、墓碑汇总、防幻觉写门禁 | `buildLayeredChainView`, `extractCrossAssetClues`, `classifyFactInitialState` |
 | `agent/worker.go`, `agent/worker_pi.go`, `agent/worker_container.go`, `agent/budget.go` | Worker 双运行时、可选每任务轻量容器与 UDS 桥接、路径映射、工具次数预算主控与压缩检查点 | `Worker.execute`, `executeWithPi`, `TaskContainerManager`, `startPiBridgeServerWithSocket`, `IntentToolCallBudget` |
-| `agent/advisory_lookup.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go` | 宿主机共享只读 CVE 版本区间检索、批量 HTTP 指纹探活入库、前端构建清单探测、SourceMap 还原与依赖包离线 CVE 联动 | `NewCVELookupTool`, `BuildAdvisoryIndex`, `NewReconProbeTool`, `NewJSExtractToolWithWorkDir` |
+| `agent/advisory_lookup.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go`, `cmd/kb-sync/`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go` | 宿主机共享离线 CVE 与离线知识库（`cmd/kb-sync` 稀疏同步 16,628 篇、`KNOWLEDGE_INDEX.txt` mtime 毫秒缓存、`/system/knowledge` 只读浏览页、`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/`）、批量指纹探活与 JS 构建清单/SourceMap 还原 | `NewCVELookupTool`, `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard`, `NewJSExtractToolWithWorkDir` |
 | `agent/tool_disclosure.go`, `agent/src_tools.go`, `agent/http_send.go`, `agent/openapi_ingest.go`, `agent/graphql_grpc.go`, `agent/refusal_guard.go` | 混合渐进式工具披露网关（`bterx_tools_discover`/`bterx_tools_call`，6 个 SRC 子域，含全套 `INV-006` 护栏）、托管单步发包、OpenAPI 影子 API 差分、GraphQL/gRPC BFLA 矩阵与 LLM 拒答单次澄清状态机 | `NewToolDisclosureGateway`, `PartitionToolsForDisclosure`, `NewWorkerSRCTools`, `ExecuteManagedHTTPSend`, `CompareOpenAPIWithTraffic`, `BuildGraphQLGRPCBFLAMatrix`, `RefusalAuditGuard` |
 | `vault/` | AES-256-GCM 密封多身份保险箱（Cookie 域/路径/过期匹配 + RFC 6238 TOTP）、声明式 + 纯 Go `goja` 沙箱动态加签器、401/403 单飞重登配方 | `LoadOrCreateKeyring`, `SessionJar`, `RequestMutator`, `ExecuteLoginRecipe`, `ReauthTracker` |
 | `oast/` | 原生 Go OAST 外带回调管理器（内嵌 HTTP/1.x + UDP DNS 监听器、HMAC-SHA256 关联令牌、迟到回调标记） | `Manager`, `Allocate`, `Poll`, `IngestExternalCallback` |
 | `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |
 | `server/finding_verifier.go`, `server/src_workbench_api.go`, `server/monitors.go` | 异步两段式漏洞筛查、30+ Co-Pilot SRC 工作台 API（含双向 SSE 焦点同步与脱敏诊断日志 `.tar.gz` 打包）、去噪差分持续 ASM 监控引擎 | `EnqueueFindingVerification`, `registerV28SRCWorkbenchRoutes`, `RunAssetMonitorOnce`, `ComputeDenoisedMonitorDiff` |
-| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产跨轮 Markdown 简报与换面提醒、0 字节/自报产物拒绝拦截 | `LoadAssetBrief`, `RenderAssetPivotDirective`, `ArtifactRegistry.VerifyIDs` |
+| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产跨轮 Markdown 简报与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `LoadAssetBrief`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
 | `evidence/verifier.go`, `evidence/verifier_oob.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 8 模式纯 Go 确定性验真器（含 `oob_callback`）、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |
@@ -127,4 +132,4 @@ stateDiagram-v2
 | `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |
 | `guard/`, `intercept/` | 目录与目标范围守卫、TOCTOU-safe (`O_NOFOLLOW` + `(dev,ino)`) 脚本读取、静态命令分析、模型 Judge 审查与待审批通知回调 | `Guard`, `Interceptor`, `SetOnPending` |
 | `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 13 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、报告版本、提交反馈、建议/待办、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
-| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）与漏洞详情页 SRC 交付与评分面板 | `SrcWorkbenchTab`, `FindingSrcDeliveryPanel`, `srcWorkbenchApi` |
+| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）、漏洞详情页 SRC 交付与评分面板、离线知识库浏览页 `/system/knowledge` | `SrcWorkbenchTab`, `FindingSrcDeliveryPanel`, `KnowledgeBasePage`, `srcWorkbenchApi` |

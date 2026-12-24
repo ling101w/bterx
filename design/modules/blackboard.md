@@ -8,16 +8,18 @@
 
 | 实体 | 数据表 | 用途与关键字段 |
 |---|---|---|
-| **探索节点** | `exploration_nodes` | 承载探索图中的各类节点：`kind`（`begin` / `goal` / `intent` / `fact` / `finding` / `hint` / `digest`）、强约束状态 `state`（`ck_node_state`）、JSONB `payload`、`origin`、`priority` |
-| **血缘边** | `exploration_edges` | 记录节点间因果来源：`RelYields`（意图产出事实/发现）、`RelDerivedFrom`、`RelSpawns` |
+| **探索节点** | `exploration_nodes` | 承载探索图中的各类节点：`kind`（`begin` / `goal` / `intent` / `fact` / `finding` / `hint` / `digest` / `dead_end`）、强约束状态 `state`（`ck_node_state`，含 `superseded`）、全生命周期 `coverage_key`、`expected_observable` / `stop_condition`、单调递增 `graph_seq`、JSONB `payload`、`origin`、`priority` |
+| **血缘边** | `exploration_edges` | 记录节点间因果来源：`RelYields`（意图产出事实/发现）、`RelDerivedFrom`、`RelSpawns`、`RelSupersedes`（盲点破局淘汰旧 Fact 的因果替换边） |
+| **SRC 协同台账（v2.8 新增 13 表）** | `task_identities` / `task_mutators` / `coverage_items` / `target_blockers` / `object_experiments` / `project_memories` / `finding_report_versions` / `finding_submissions` / `finding_platform_feedback` / `workbench_suggestions` / `workbench_todos` / `asset_monitors` / `asset_monitor_runs` | 承载密封多身份保险箱、动态加签器、细粒度覆盖率（导入流量强制降级 `claimed`、禁止冒充 `verified`）与环境阻塞项、活体测试对象 `fencing_token` 互斥租约与恢复账本、`INV-008 reference_only` 项目长期记忆、报告版本冻结与平台反馈台账、人机建议/待办及持续 ASM 监控 |
 | **资产台账与授权范围** | `assets` + `task_scope` | **资产台账 + 测试边界管理**：`assets` 按层级（`root_domain` / `ip` / `subdomain` / `app` / `service` / `endpoint`）记录探测到的资产，新发现的指纹（`technologies`）、鉴权信息（`auth`）和参数（`params`）自动追加合并而不覆盖旧记录；多任务共享资产总表，通过 `task_scope` 标记“哪些资产属于当前任务的授权范围”（支持 `list_untested_assets` 查漏补缺）；写入与执行前统一经过**资产拦截闸门（`block` 优先于 `allow`）**，只要命中全局或任务级禁测黑名单即硬拦截，防止越界扫测 |
 | **可选物料/凭据库** | `task_intelligence` | 面向多账号越权、跨子域复测等需要共享凭据的场景按需使用：`list_materials` 提供脱敏目录（Planner/Worker 可见），`get_material` / `save_material` 供 Worker 读写明文 Token/Cookie/账号 |
 | **执行活动轨迹** | `exploration_activities` | 记录每个 Agent 的逐步执行日志：`kind`（`text` / `tool_use` / `tool_result`）、`tool`、`summary`（≤200 字信号感知摘要）、`detail`（完整原始输出） |
 
 ## 3. 核心防污染与低噪检索机制
 
-1. **写入口防幻觉门禁（`classifyFactInitialState`）**：对声明 `observed` 或高影响安全结论、但既缺少 `evidence` 又无有效非错误 `evidence_activity_id` 的事实，自动降级为 `unverified`，防止模型把推测当实锤。
-2. **追加式撤回审计（`retract_fact`）**：不物理删除错误事实节点，而是将其置为 `disputed` / `retracted` 并在 `payload.retraction_history` 追加不可覆盖审计记录；后续 `add_intent` 拒绝以已撤回事实作为 `parent_ids`。
+1. **不可伪造证据溯源（`agent/artifact_registry.go`）与写入口防幻觉门禁（`classifyFactInitialState`）**：宿主机为每次真实工具输出签发带随机 Nonce 的 `artifact_id` 并强校验 `traffic_id`（拦截 0 字节及自报类产物）；`report_finding` / `record_fact` 必须实引真实输出，缺有效证据的高影响结论自动降级为 `unverified`。
+2. **探索图 6 项治理（`design-v2.8.0-6a2f16b`）**：全生命周期 `coverage_key` 去重（支持带 `reopen_reason` + 新上游证据重开）、`expected_observable`/`stop_condition` 语义契约、`dead_end` 独立节点隔离、`supersedes` 因果替换边、`graph_seq` 增量投喂与 24 KB 有界分页查询。
+3. **追加式撤回与淘汰审计（`retract_fact` / `supersede_fact`）**：不物理删除错误事实节点，而是将其置为 `disputed` / `retracted` / `superseded` 并追加审计历史；后续 `add_intent` 拒绝以已撤回事实作为 `parent_ids`。
 3. **Goals 轻量范围导入小工具（`agent/goals.go`）**：由 Goals Agent 按需调用两个小工具完成大清单解析与约束过滤：
    - `parse_scope_targets`：只读预览批量域名/IP/CIDR 及文本中的排除语句；
    - `batch_import_scope(exclude_hosts)`：理解禁测范围等语义约束后一次批量入库并自动排除禁测主机。

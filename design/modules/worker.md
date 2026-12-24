@@ -6,7 +6,7 @@
 
 ## 2. 输入上下文
 
-- **System Prompt（静态不可压缩）**：角色纪律 + 流量留证说明 + 运行环境规约 + 当前意图任务书（含工具次数主预算 `tool_budget`、宽限步数与墙钟安全上限）+ 同资产第 ≥2 轮换面提醒（`RenderAssetPivotDirective`）+ 可选物料库/知识库按需索引 + 任务操作约束。
+- **System Prompt（静态不可压缩）**：角色纪律 + 流量留证与透明身份/加签代理头说明（`X-Bterx-Identity` / `X-Bterx-Mutator`）+ 4 行 SRC 专项原语场景路由（`workerSRCPrimitivesNote`）+ 运行环境规约 + 工具箱速览（含 `bterx_tools_discover`/`bterx_tools_call`）+ 当前意图任务书（含 `tool_budget`、宽限步数与墙钟安全上限，审批等待期间自动冻结扣时上限 30m）+ 同资产第 ≥2 轮换面提醒 + 按需资源与动态 SRC 工作台索引（`BuildWorkerSRCWorkbenchIndex`，空配置 0 字符损耗，有配置直出密封身份名/加签器/待测覆盖/脏对象/≤400 字短偏好）+ 任务操作约束。
 - **首轮 User 消息（Nonce 围栏包裹）**：精简全局态势摘要 + 意图锚定资产元数据 + 同资产跨轮简报 `briefs/asset_<id>.md` 尾部摘要（含历史轮真实产物文件清单）+（若为原地升档任务）分层客观终端输出 `terminal_evidence`。
 
 ## 3. 输出与落盘产物
@@ -51,10 +51,10 @@
   - 每个任务懒启动 1 个共享只读镜像层的轻量容器（`--memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges`，硬禁止 `--network=host`），各意图通过 `docker exec -i` 跑 `pi --mode rpc`，任务清理或 `Server.Close()` 时统一回收。
   - **Unix Domain Socket 零端口桥接**：宿主机在短路径 `/tmp/bterx-uds/<hash>` 创建 Unix Socket 并挂载到容器 `/run/bterx-bridge`，容器内 `uds-forwarder.mjs` 复用本地环回端口转发至宿主机 Bridge 与 `pi_llm_proxy`，不向容器暴露任何宿主机 TCP 端口；Bridge 层自动执行 `/work <-> <hostTaskDir>` 双向路径映射，保证宿主机 `guard` 边界校验完全一致。
   - **只读共享低内存设计**：精简词典以 `:ro` 共享挂载；离线 CVE 索引留存在宿主机 Go 进程单份共享，不打进容器镜像；通用镜像不含 Chromium/Playwright。
-- **内置顺手工具（仅绑定 `worker`，均受资产拦截闸门与 `INV-008` 约束）**：
-  - `recon_probe`：并发探测最多 20 个目标的 DNS IP、状态码、跳转、标题、Server/组件指纹与 TLS SAN，并直接合并写入 `assets` 台账；
-  - `js_extract`：静态抓取授权页面与关联 `<script src>` 包，提取 API/GraphQL/WebSocket 路由、查询参数名与前端公开配置键；
-  - `cve_lookup`：查询宿主机共享只读 SQLite FTS5 / JSONL 离线索引，按 SemVer 版本区间自动排除已修复版本，结果仅作验证参考（禁凭版本号直接报洞）。
+- **混合渐进式工具披露与内置顺手工具（仅绑定 `worker`，遵守 `INV-001` / `INV-006` / `INV-008`）**：
+  - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与依赖包离线 CVE 联动）、`cve_lookup`（宿主机共享只读 SQLite FTS5 SemVer 检索）；
+  - 扩展 SRC 工具（折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`oast_allocate`/`oast_poll`、`identity_list`/`identity_diff`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`、`cvss_evaluate`；
+  - 宿主机 `intercept` 脚本审查加固为 `O_NOFOLLOW` + `(dev,ino)` 防 TOCTOU 读取；`ArtifactRegistry` 拒绝 0 字节及自报类产物。
 
 ## 8. 关联约束
 
