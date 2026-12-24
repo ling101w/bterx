@@ -81,8 +81,8 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolGetFindingTraffic(),
 		s.toolBindFindingTraffic(),
 	}
-	base = append(base, s.supervisorTools()...)
-	return append(base, s.findingCaseTools()...)
+	base = append(base, s.findingCaseTools()...)
+	return base
 }
 
 // --- schema helpers ---
@@ -650,7 +650,12 @@ func (s *Server) retireLegacyChainReviewer() {
 		if err != nil {
 			return err
 		}
-		for _, toolKey := range supervisorToolNames() {
+		retiredSupervisorTools := []string{
+			"supervisor_board", "supervisor_inspect", "supervisor_kill_intent",
+			"supervisor_dispatch_intent", "supervisor_retract_fact",
+			"supervisor_steer_worker", "supervisor_record_asset_note",
+		}
+		for _, toolKey := range retiredSupervisorTools {
 			if err := tx.RemoveAgentFromTool(agent.ChainReviewerKey, toolKey); err != nil {
 				return err
 			}

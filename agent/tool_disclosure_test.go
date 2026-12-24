@@ -327,3 +327,31 @@ func TestCVSSEvaluateToolPersistsToFindingPG(t *testing.T) {
 		t.Fatalf("expected resolved finding_id=%d and duplicate_collisions:\n%s", f2ID, res2.Flatten())
 	}
 }
+
+func TestSubdomainForToolHasNoGhostNames(t *testing.T) {
+	ghosts := []string{
+		"mutator_save", "identity_import_session", "login_recipe_save", "login_recipe_replay",
+		"connector_list", "connector_import", "connector_query",
+		"coverage_seed", "object_lease_list",
+		"report_lint", "report_freeze", "report_diff", "retest_record",
+	}
+	for _, g := range ghosts {
+		if dom, _ := SubdomainForTool(g); dom != "" {
+			t.Fatalf("unregistered ghost tool %q still mapped to subdomain %q", g, dom)
+		}
+	}
+	// Spot-check real registered tools still resolve to their subdomains.
+	for name, wantDom := range map[string]string{
+		"http_send":           "traffic-exploit",
+		"ws_probe":            "traffic-exploit",
+		"identity_diff":       "identity",
+		"openapi_compare":     "surface-ingest",
+		"coverage_audit":      "coverage-objects",
+		"project_memory_read": "memory-intel",
+		"cvss_evaluate":       "reports-retest",
+	} {
+		if got, _ := SubdomainForTool(name); got != wantDom {
+			t.Fatalf("SubdomainForTool(%q) = %q, want %q", name, got, wantDom)
+		}
+	}
+}

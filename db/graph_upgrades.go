@@ -397,7 +397,7 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 		}
 	}
 	factByID := make(map[int64]*Node, len(facts))
-	positiveFactSet := make(map[int64]bool, len(facts))
+	breakthroughFactSet := make(map[int64]bool, len(facts))
 	for _, f := range facts {
 		if f == nil {
 			continue
@@ -405,14 +405,8 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 		factByID[f.ID] = f
 		if f.State == StateFactConfirmed {
 			var p map[string]any
-			if json.Unmarshal(f.Payload, &p) == nil {
-				if isTriage, _ := p["asset_triage"].(bool); isTriage {
-					continue
-				}
-				if conf, _ := p["confidence"].(string); strings.EqualFold(conf, "inferred") {
-					continue
-				}
-				positiveFactSet[f.ID] = true
+			if json.Unmarshal(f.Payload, &p) == nil && isBreakthroughFactPayload(p) {
+				breakthroughFactSet[f.ID] = true
 			}
 		}
 	}
@@ -446,7 +440,7 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 		}
 		productive := false
 		for _, dst := range yieldsByIntent[it.ID] {
-			if findingSet[dst] || positiveFactSet[dst] {
+			if findingSet[dst] || breakthroughFactSet[dst] {
 				productive = true
 				break
 			}
@@ -515,4 +509,58 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 	}
 	rep.HighImpactRootFacts = impacts
 	return rep, nil
+}
+
+// isBreakthroughFactPayload distinguishes genuinely high-leverage exploitation,
+// credential, or access-control breakthrough primitives from routine recon /
+// fingerprint / rejection facts (e.g. "Envoy fingerprint", "403 blocked") so
+// mundane observation facts do not silently reset barren_streak and starve the
+// Blindspot Challenger.
+func isBreakthroughFactPayload(p map[string]any) bool {
+	if len(p) == 0 {
+		return false
+	}
+	if isTriage, _ := p["asset_triage"].(bool); isTriage {
+		return false
+	}
+	if conf, _ := p["confidence"].(string); strings.EqualFold(conf, "inferred") {
+		return false
+	}
+	if bt, _ := p["breakthrough"].(bool); bt {
+		return true
+	}
+	if prim, _ := p["primitive"].(string); strings.TrimSpace(prim) != "" && !strings.EqualFold(strings.TrimSpace(prim), "none") {
+		return true
+	}
+	summary, _ := p["summary"].(string)
+	detail, _ := p["detail"].(string)
+	combined := strings.ToLower(strings.TrimSpace(summary + " " + detail))
+	if combined == "" {
+		return false
+	}
+	// Reject negative/blocked/placeholder observations first.
+	for _, neg := range []string{
+		"无漏洞", "未发现漏洞", "未复现", "不可利用", "占位符", "placeholder",
+		"not vulnerable", "false positive", "误报", "仅空列表", "全403", "全 403",
+		"被拦截", "均返回 403", "均返回403", "均返回 404", "均返回404",
+	} {
+		if strings.Contains(combined, neg) {
+			return false
+		}
+	}
+	for _, sig := range []string{
+		"越权", "绕过", "未授权访问", "任意文件读取", "任意文件下载", "命令执行", "代码执行",
+		"sql注入", "sql 注入", "注入成功", "凭据泄露", "令牌泄露", "密钥泄露", "token泄露", "token 泄露",
+		"源码泄露", "提权", "账号接管", "接管", "管理员权限", "跨租户读取", "跨租户修改",
+		"auth bypass", "authentication bypass", "authorization bypass", "idor", "bola", "bfla",
+		"ssrf", "sqli", "sql injection", "rce", "command injection", "lfi", "path traversal",
+		"xss", "xxe", "ssti", "csrf bypass", "account takeover", "privilege escalation",
+		"leaked token", "leaked secret", "leaked credential", "leaked key", "valid credential",
+		"x-auth-token", "revocation code", "private key", "aws_secret", "admin access",
+	} {
+		if strings.Contains(combined, sig) {
+			return true
+		}
+	}
+	return false
 }

@@ -139,40 +139,6 @@ func RenderFindingTemplate(templateID string, doc CanonicalFindingDoc) string {
 	return b.String()
 }
 
-// ReportVersionDiff summarizes structured changes between two frozen report
-// versions alongside unresolved external SRC platform feedback items.
-type ReportVersionDiff struct {
-	ChangedFields      []string          `json:"changed_fields,omitempty"`
-	FieldChanges       map[string][2]any `json:"field_changes,omitempty"`
-	UnresolvedFeedback []string          `json:"unresolved_feedback,omitempty"`
-}
-
-// DiffReportVersions compares two CanonicalFindingDoc snapshots and lists any
-// platform feedback entries still marked unresolved.
-func DiffReportVersions(oldDoc, newDoc CanonicalFindingDoc, unresolvedFeedback []string) ReportVersionDiff {
-	out := ReportVersionDiff{
-		FieldChanges:       map[string][2]any{},
-		UnresolvedFeedback: append([]string(nil), unresolvedFeedback...),
-	}
-	check := func(name string, a, b any) {
-		if fmt.Sprint(a) != fmt.Sprint(b) {
-			out.ChangedFields = append(out.ChangedFields, name)
-			out.FieldChanges[name] = [2]any{a, b}
-		}
-	}
-	check("title", oldDoc.Title, newDoc.Title)
-	check("severity", oldDoc.Severity, newDoc.Severity)
-	check("cvss_vector", oldDoc.CVSSVector, newDoc.CVSSVector)
-	check("affected_asset", oldDoc.AffectedAsset, newDoc.AffectedAsset)
-	check("target_url", oldDoc.TargetURL, newDoc.TargetURL)
-	check("summary", oldDoc.Summary, newDoc.Summary)
-	check("impact_summary", oldDoc.ImpactSummary, newDoc.ImpactSummary)
-	check("remediation", oldDoc.Remediation, newDoc.Remediation)
-	check("reproduction_steps", strings.Join(oldDoc.ReproductionSteps, "\n"), strings.Join(newDoc.ReproductionSteps, "\n"))
-	check("evidence_version", oldDoc.EvidenceVersion, newDoc.EvidenceVersion)
-	return out
-}
-
 func safeFence(content string) string {
 	fence := "```"
 	for strings.Contains(content, fence) {

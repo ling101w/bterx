@@ -688,6 +688,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetExtendDeadline(func(addSeconds int, reason string) (agent.DeadlineExtensionResult, error) {
 		return s.engine.ExtendTaskDeadline(taskID, addSeconds, reason)
 	})
+	pl.SetDreamerProposals(func() []agent.DreamerProposal {
+		return s.engine.DreamerProposalsForTask(taskID)
+	})
 	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
 		pl.SetSRCSummaryProvider(func(ctx context.Context) string {
 			return agent.BuildPlannerSRCWorkbenchSummary(ctx, s.m.pg, tid)
@@ -826,6 +829,10 @@ func (s *Server) workerSRCToolDeps(taskID int64) *agent.SRCToolDeps {
 		},
 		SaveJar: func(ctx context.Context, contextID string, jar *vault.SessionJar) {
 			s.saveProxyIdentityBySpec(fmt.Sprintf("%d:%s", taskID, contextID), jar)
+		},
+		ReauthTracker: s.reauthTracker,
+		ResolveLoginRecipe: func(ctx context.Context, contextID string) (*vault.LoginRecipe, error) {
+			return s.resolveTaskLoginRecipe(ctx, taskID, contextID)
 		},
 	}
 }

@@ -306,6 +306,23 @@ func TestPeekEvidenceAndBlindspotChallenger(t *testing.T) {
 		t.Fatalf("expected poisonFact #%d ranked first in HighImpactRootFacts, got %+v", poisonFact, rep.HighImpactRootFacts)
 	}
 
+	// Regression check: mundane confirmed recon facts (fingerprints / 403s / endpoint discovery)
+	// MUST NOT reset barren_streak (previously starved Blindspot Challenger on real tasks!).
+	mundaneIntent, _ := s.AddIntent(map[string]any{"summary": "Probe /api/v1/profile"}, 5, nil, "planner")
+	_ = s.SetIntentState(mundaneIntent, "done")
+	mundaneFact, _ := s.AddNode(db.KindFact, map[string]any{
+		"summary":    "确认网关指纹为 Envoy，/api/v1/profile 匿名请求返回 403 Forbidden",
+		"confidence": "observed",
+	}, 5, db.StateFactConfirmed, "work#2", nil)
+	_ = s.Link(mundaneIntent, db.RelYields, mundaneFact)
+	repAfterMundane, err := s.ComputeBarrenStreak()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repAfterMundane.BarrenStreak < 4 {
+		t.Fatalf("mundane confirmed recon fact wrongly reset barren_streak: %+v", repAfterMundane)
+	}
+
 	// Verify PeekIntentEvidence resolves fact#<id> back to rootIntent and reads .tool-results/.
 	peekRes, err := PeekIntentEvidence(taskDir, s, fmt.Sprintf("fact#%d", poisonFact), 8192)
 	if err != nil {

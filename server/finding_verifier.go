@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -139,7 +139,7 @@ func (s *Server) fastScreenFinding(ctx context.Context, taskID int64, f *db.DBFi
 	}
 	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	verdict := evidence.NewVerifier(s.m.traffic, nil).Verify(vctx, *spec)
+	verdict := s.newEvidenceVerifier().Verify(vctx, *spec)
 	switch verdict.Status {
 	case evidence.VerdictVerifiedByCode:
 		prim := inferPrimitiveFromFinding(f)
@@ -335,7 +335,7 @@ func (s *Server) runSemanticFindingVerifier(ctx context.Context, taskID int64, f
 
 	var tools []actool.CoreTool
 	if s.m.traffic != nil {
-		tools = append(tools, agent.NewVerifyPoCTool(evidence.NewVerifier(s.m.traffic, nil)))
+		tools = append(tools, agent.NewVerifyPoCTool(s.newEvidenceVerifier()))
 		tools = append(tools, s.m.traffic.Tools()...)
 	}
 	sess := agentcore.NewSession(agentcore.Options{
@@ -720,13 +720,14 @@ func isHighValuePrimitivePair(a, b string) bool {
 	}
 }
 
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
+func (s *Server) newEvidenceVerifier() *evidence.Verifier {
+	var tr *traffic.Traffic
+	if s != nil && s.m != nil {
+		tr = s.m.traffic
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	ver := evidence.NewVerifier(tr, nil)
+	if s != nil {
+		ver.OAST = s.oastMgr
 	}
-	return s[:cut] + "…"
+	return ver
 }

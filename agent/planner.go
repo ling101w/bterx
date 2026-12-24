@@ -35,7 +35,8 @@ type Planner struct {
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
 	workerCapacity    func() int                             // total worker slots provisioned for this task
 	extendDeadline    func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
-	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
+	dreamerProposals  func() []DreamerProposal                                             // latest read-only background Dreamer leads
+	proxyAddr         string                                                               // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts // web_search tool backend selection (off by default)
@@ -95,6 +96,9 @@ func (p *Planner) SetProxyProvider(fn func() string) { p.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
+
+// SetDreamerProposals wires latest read-only background Dreamer forward-synthesis leads into graph_overview.
+func (p *Planner) SetDreamerProposals(fn func() []DreamerProposal) { p.dreamerProposals = fn }
 
 // SetSRCSummaryProvider wires a read-only SRC workbench state summary (sealed
 // identity names, coverage gaps, dirty objects, pending human suggestions) into
@@ -222,6 +226,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【Host 风控/WAF 冷却】意图 #%d（%s）：%s —— 引擎已将该 Host 置入冷却期，claimNext 将自动跳过该 Host 的排队意图。请优先把算力切向其他健康高价值资产，或用 record_asset_note 沉淀触发特征与规避规范。", ev.IntentID, sm, ev.Detail))
 		case "revisit_triggered":
 			b.WriteString(fmt.Sprintf("\n- 【挂起分支重开条件命中】%s —— 此前标为 parked 的高价值假设前置条件已满足，请核对最新事实决定是否立即 add_intent 复开推进。", ev.Detail))
+		case "dreamer_advice":
+			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读正向建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证。", ev.Detail))
 		case "escalation_ladder":
 			sm := ev.Summary
 			if sm == "" {
@@ -354,7 +360,7 @@ const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘�
 
 ## 1. 态势研判与派发（价值 > 覆盖度）
 - 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
-- **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + ` 与 ` + "`identity_matrix`" + `（按需 ` + "`list_materials`" + `）。
+- **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（按需 ` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
 - **全并发推进**：结合 ` + "`worker_slots.idle`" + ` 对多资产与单一大站多模块**全并发放开**（无意图级互斥锁），单意图坚持**端到端长命攻坚**（禁拆微意图）；WAF 靠探针自动冷却，防重测与脏数据靠 ` + "`coverage_key`" + ` 与活体对象租约。
 - **精炼派单、自定预算与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `，**推荐按复杂度显式传 ` + "`tool_budget`" + `（30~600 次）**；Worker 自带物料与资产备注索引，**禁抄 WAF 规则或凭据明文**；交接 **≤900 字**（正向原语 + 窄失败边界 + 正交新角度）。首轮默认快模型，仅已证实复杂的核心链预锁 ` + "`pinned_profile_id`" + `。
 
@@ -413,6 +419,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.runningTelemetry = p.runningTelemetry
 	tsx.workerCapacity = p.workerCapacity
 	tsx.extendDeadline = p.extendDeadline
+	tsx.dreamerProposals = p.dreamerProposals
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

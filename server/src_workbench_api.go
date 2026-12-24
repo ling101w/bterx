@@ -309,17 +309,16 @@ func (s *Server) v28ReplayLoginRecipe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "identity not found")
 		return
 	}
-	var recipe vault.LoginRecipe
-	if err := json.Unmarshal(row.LoginRecipe, &recipe); err != nil || strings.TrimSpace(recipe.URL) == "" {
+	recipe, err := s.resolveTaskLoginRecipe(r.Context(), taskID, ctxID)
+	if err != nil || recipe == nil || strings.TrimSpace(recipe.URL) == "" {
 		writeErr(w, 400, "identity has no configured login_recipe")
 		return
 	}
-	recipe.ContextID = ctxID
 	jar, err := vault.UnmarshalSealed(s.vaultKeyring, row.SealedJar)
 	if err != nil {
 		jar = &vault.SessionJar{}
 	}
-	res := vault.ExecuteLoginRecipe(r.Context(), nil, recipe, jar)
+	res := vault.ExecuteLoginRecipe(r.Context(), nil, *recipe, jar)
 	if res.Success {
 		if sealed, serr := jar.MarshalSealed(s.vaultKeyring); serr == nil {
 			row.SealedJar = sealed
@@ -330,6 +329,22 @@ func (s *Server) v28ReplayLoginRecipe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, res)
+}
+
+func (s *Server) resolveTaskLoginRecipe(ctx context.Context, taskID int64, contextID string) (*vault.LoginRecipe, error) {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 || strings.TrimSpace(contextID) == "" {
+		return nil, nil
+	}
+	row, err := s.m.pg.GetTaskIdentity(ctx, taskID, contextID)
+	if err != nil || row == nil || len(row.LoginRecipe) == 0 {
+		return nil, err
+	}
+	var recipe vault.LoginRecipe
+	if uerr := json.Unmarshal(row.LoginRecipe, &recipe); uerr != nil || strings.TrimSpace(recipe.URL) == "" {
+		return nil, nil
+	}
+	recipe.ContextID = strings.TrimSpace(contextID)
+	return &recipe, nil
 }
 
 func (s *Server) v28ListMutators(w http.ResponseWriter, r *http.Request) {
@@ -533,7 +548,12 @@ func (s *Server) v28HTTPSend(w http.ResponseWriter, r *http.Request) {
 	}
 	deps := agent.HTTPSendDeps{
 		ResolveIdentity: func(cid string) (*vault.SessionJar, error) { return s.resolveTaskJar(r.Context(), taskID, cid) },
-		ResolveMutator:  func(mid string) (*vault.RequestMutator, error) { return s.resolveTaskMutator(r.Context(), taskID, mid) },
+		SaveIdentity: func(cid string, jar *vault.SessionJar) {
+			s.saveProxyIdentityBySpec(fmt.Sprintf("%d:%s", taskID, cid), jar)
+		},
+		ResolveMutator:     func(mid string) (*vault.RequestMutator, error) { return s.resolveTaskMutator(r.Context(), taskID, mid) },
+		ReauthTracker:      s.reauthTracker,
+		ResolveLoginRecipe: func(cid string) (*vault.LoginRecipe, error) { return s.resolveTaskLoginRecipe(r.Context(), taskID, cid) },
 	}
 	res, err := agent.ExecuteManagedHTTPSend(r.Context(), deps, req.Method, req.URL, req.Headers, []byte(req.Body), req.IdentityID, req.MutatorID, req.FollowRedirects, req.TimeoutMs)
 	if err != nil {

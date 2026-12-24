@@ -113,6 +113,7 @@ type ToolSet struct {
 	runningTelemetry func() []IntentTelemetryInfo
 	workerCapacity   func() int
 	extendDeadline   func(addSeconds int, reason string) (DeadlineExtensionResult, error)
+	dreamerProposals func() []DreamerProposal
 	verifier         *evidence.Verifier
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
@@ -842,6 +843,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	if idMatrix := extractIdentityMatrix(factNodes, nodeAnchors, assetMeta); idMatrix != nil {
 		out["identity_matrix"] = idMatrix
+	}
+	if t.dreamerProposals != nil {
+		if props := t.dreamerProposals(); len(props) > 0 {
+			out["dreamer_leads"] = props
+		}
 	}
 	if t.listProfiles != nil {
 		if profs := t.listProfiles(); len(profs) > 1 {

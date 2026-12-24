@@ -245,6 +245,8 @@ type Engine struct {
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
+	dreamerStates      sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
+	dreamerInFlight    sync.Map // taskID -> bool, single-flight guard for background Dreamer
 	challengerStates   sync.Map // taskID -> challengerTaskState, barren-streak Blindspot Challenger cooldown
 	challengerInFlight sync.Map // taskID -> bool, single-flight guard for Blindspot Challenger
 	watchdogInterval     time.Duration
@@ -256,7 +258,9 @@ type Engine struct {
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
+	dreamerProvider      func() (llm.Provider, string)
 	challengerProvider   func() (llm.Provider, string)
+	autoVerifyEnabled    func() bool
 }
 
 type hostCooldownEntry struct {
@@ -307,7 +311,7 @@ func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActive
 		switch ev.Kind {
 		case "done", "finding", "probe_alert", "progress_checkin", "escalation_ladder",
 			"goal", "hint", "goal_deleted", "goal_edited", "cancelled",
-			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout",
+			"pre_deadline", "waf_cooldown", "revisit_triggered", "fact_fanout", "dreamer_advice",
 			"verifier_chain_hint", "verifier_disproved":
 			return false
 		}
@@ -490,6 +494,8 @@ func (e *Engine) StopTask(taskID string) {
 	e.slotPlans.Delete(taskID)
 	e.lastZombieCheck.Delete(taskID)
 	e.lastQuotaReopen.Delete(taskID)
+	e.dreamerStates.Delete(taskID)
+	e.dreamerInFlight.Delete(taskID)
 	e.challengerStates.Delete(taskID)
 	e.challengerInFlight.Delete(taskID)
 	e.slotState.Range(func(key, _ any) bool {
@@ -1739,6 +1745,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 					t.NotifyRevisitTriggered("新事实命中挂起分支重开条件：" + strings.Join(notices, "；"))
 				}
 			}
+			e.maybeTriggerDreamer(ctx, t)
 		}
 		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))

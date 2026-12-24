@@ -2893,6 +2893,23 @@ func (t *Task) NotifyRevisitTriggered(detail string) {
 	)
 }
 
+// NotifyDreamerAdvice wakes Planner when background read-only Dreamer synthesis
+// uncovers actionable forward cross-asset chain or subdomain transfer advice.
+func (t *Task) NotifyDreamerAdvice(detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "dreamer_advice",
+			Detail: detail,
+		},
+		"dreamer_advice",
+		5*time.Minute,
+	)
+}
+
 // NotifyVerifierChainHint wakes Planner immediately when Finding Verifier confirms
 // a finding that opens a concrete cross-finding/cross-asset exploit chain opportunity.
 func (t *Task) NotifyVerifierChainHint(dedupKey, detail string) {

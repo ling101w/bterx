@@ -212,3 +212,53 @@ func TestManagedHTTPSendRedirectAuthStripAndOOBVerifier(t *testing.T) {
 	}
 	_ = time.Now()
 }
+
+func TestManagedHTTPSendAutoReauthAndRetry(t *testing.T) {
+	var loginCalls int
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			loginCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"FRESH_TOKEN_777"}`))
+		case "/secret":
+			if r.Header.Get("Authorization") == "Bearer FRESH_TOKEN_777" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"expired"}`))
+		}
+	}))
+	defer apiSrv.Close()
+
+	jar := &vault.SessionJar{
+		Headers: map[string]string{"Authorization": "Bearer STALE_TOKEN"},
+	}
+	var saved bool
+	tracker := vault.NewReauthTracker()
+	recipe := &vault.LoginRecipe{
+		ContextID:        "memberA",
+		Method:           http.MethodPost,
+		URL:              apiSrv.URL + "/login",
+		ExtractFrom:      "json_body",
+		ExtractKey:       "/token",
+		InjectAs:         "header",
+		InjectHeaderName: "Authorization",
+		InjectFormat:     "bearer",
+		FailureThreshold: 1,
+	}
+	res, err := ExecuteManagedHTTPSend(context.Background(), HTTPSendDeps{
+		ResolveIdentity:    func(string) (*vault.SessionJar, error) { return jar, nil },
+		SaveIdentity:       func(_ string, _ *vault.SessionJar) { saved = true },
+		ReauthTracker:      tracker,
+		ResolveLoginRecipe: func(string) (*vault.LoginRecipe, error) { return recipe, nil },
+	}, http.MethodGet, apiSrv.URL+"/secret", nil, nil, "memberA", "", false, 5000)
+	if err != nil {
+		t.Fatalf("ExecuteManagedHTTPSend auto-reauth: %v", err)
+	}
+	if !res.ReauthRefreshed || res.StatusCode != http.StatusOK || loginCalls != 1 || !saved {
+		t.Fatalf("expected single-flight reauth + GET retry -> 200, got res=%+v loginCalls=%d saved=%v", res, loginCalls, saved)
+	}
+}

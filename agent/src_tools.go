@@ -28,9 +28,11 @@ type SRCToolDeps struct {
 	OAST           *oast.Manager
 	TaskID         int64
 	ProxyAddrFn    func() string
-	ResolveJar     func(ctx context.Context, contextID string) (*vault.SessionJar, error)
-	ResolveMutator func(ctx context.Context, mutatorID string) (*vault.RequestMutator, error)
-	SaveJar        func(ctx context.Context, contextID string, jar *vault.SessionJar)
+	ResolveJar         func(ctx context.Context, contextID string) (*vault.SessionJar, error)
+	ResolveMutator     func(ctx context.Context, mutatorID string) (*vault.RequestMutator, error)
+	SaveJar            func(ctx context.Context, contextID string, jar *vault.SessionJar)
+	ReauthTracker      *vault.ReauthTracker
+	ResolveLoginRecipe func(ctx context.Context, contextID string) (*vault.LoginRecipe, error)
 }
 
 // NewWorkerSRCTools builds the secondary SRC tool suite for Worker agents.
@@ -56,6 +58,13 @@ func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 				return nil, fmt.Errorf("mutator vault unavailable")
 			}
 			return deps.ResolveMutator(context.Background(), mutatorID)
+		},
+		ReauthTracker: deps.ReauthTracker,
+		ResolveLoginRecipe: func(contextID string) (*vault.LoginRecipe, error) {
+			if deps.ResolveLoginRecipe == nil {
+				return nil, nil
+			}
+			return deps.ResolveLoginRecipe(context.Background(), contextID)
 		},
 	}))
 	tools = append(tools, newRaceProbeTool(deps), newWSProbeTool(deps))

@@ -2461,6 +2461,7 @@ func (w *Worker) executeWithPiSummary(
 		totIn, totOut, totCacheRead, totCacheWrite int
 		finalText                                  string
 		lastErrMsg                                 string
+		lastStopReason                             string
 		promptAccepted                             bool
 		sawAgentEnd                                bool
 		piToolCalls                                int
@@ -2468,6 +2469,7 @@ func (w *Worker) executeWithPiSummary(
 		toolBudgetHit                              bool
 		zeroWritebackPrompted                      bool
 	)
+	refusalGuard := NewRefusalAuditGuard()
 
 	for {
 		line, rerr := reader.ReadBytes('\n')
@@ -2606,6 +2608,7 @@ func (w *Worker) executeWithPiSummary(
 							latMs = 0
 						}
 						status := "ok"
+						lastStopReason = ev.Message.StopReason
 						stateMu.Lock()
 						suppressSettleAbortErr := abortedInFlightForSettle && ev.Message.StopReason == "aborted"
 						stateMu.Unlock()
@@ -2703,6 +2706,34 @@ func (w *Worker) executeWithPiSummary(
 								Summary: fmt.Sprintf("[WritebackGuard] 本轮已调用 %d 次工具但图写回为 0，已触发强制落库收尾回合", piToolCalls),
 								Detail:  zeroWritebackFollowUpPrompt(intent.ID),
 							})
+						}
+					} else if !curTimedOut && !curAborted && ctx.Err() == nil && IsRefusalStopReason(lastStopReason, lastErrMsg) {
+						dec := refusalGuard.RecordAndDecide(taskID, fmt.Sprintf("i%d", intent.ID), intentSummaryText(intent))
+						if dec.AllowClarify {
+							lastErrMsg = ""
+							lastStopReason = ""
+							if sendErr := rpc.Send(map[string]any{
+								"id":      "refusal-clarify",
+								"type":    "prompt",
+								"message": dec.ClarificationPrompt,
+							}); sendErr != nil {
+								log.Printf("[pi-worker %s] send refusal-clarify: %v", name, sendErr)
+								sawAgentEnd = true
+							} else {
+								emitWrap(db.Activity{
+									Kind:    "text",
+									Summary: "[RefusalGuard] 检测到模型安全拒答，已发送单次授权审计澄清",
+									Detail:  dec.ClarificationPrompt,
+								})
+							}
+						} else {
+							lastErrMsg = "LLM 连续安全拒答（已停止自动重试，请切换模型或人工介入）"
+							emitWrap(db.Activity{
+								Kind:    "text",
+								Summary: "[RefusalGuard] 模型二次拒答，终止重试等待换模型或人工介入",
+								Detail:  lastErrMsg,
+							})
+							sawAgentEnd = true
 						}
 					} else {
 						sawAgentEnd = true

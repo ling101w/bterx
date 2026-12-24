@@ -9,7 +9,7 @@
 | **INV-001** | Planner 零目标执行红线 | Planner 严禁直接执行 `Bash`、读写目标文件、发起目标 HTTP 请求或调用任意执行型 MCP 工具；终局验收阶段进一步收窄为只读 + 验收子集。 | 硬控制 | `agent/planner_policy.go` (`plannerToolNames`, `plannerToolAllowed`, `PreToolUse`) |
 | **INV-002** | 控制、修订与验收权限分区 | Planner 的三类写操作在 `PlannerToolAuthority` 中显式分离：执行控制（`add_intent` / `steer_work` / `escalate_work` / `kill_work`）、证据修订（`retract_fact` 仅追加审计记录，严禁物理删节点）、目标验收（核对本任务 `confirmed` 证据后调 `prove_goal`）。 | 硬控制 | `agent/planner_policy.go`, `agent/tools.go`, `server/orchestration.go` |
 | **INV-003** | 任务终态不可被迟到结果覆盖 | 任务一旦进入 `done` / `failed` / `timeout`，迟到的 Worker 返回、探针告警与规划判定不得改写终态。 | 硬控制 | `server/engine.go`, `server/manager.go` |
-| **INV-004** | 外部数据经 Nonce 围栏隔离 | 目标响应、资产元数据、同资产实时投影与终端交接等外部文本注入 Prompt 时，必须包裹单消息随机 Nonce 围栏，禁止与系统指令混写。 | 硬控制 | `agent/data_envelope.go`, `agent/worker.go`, `agent/challenger.go` |
+| **INV-004** | 外部数据经 Nonce 围栏隔离 | 目标响应、资产元数据、同资产实时投影与终端交接等外部文本注入 Prompt 时，必须包裹单消息随机 Nonce 围栏，禁止与系统指令混写。 | 硬控制 | `agent/data_envelope.go`, `agent/worker.go`, `agent/dreamer.go`, `agent/challenger.go` |
 | **INV-005** | 任务资产与目录严格隔离 | Worker 仅可读写本意图专属 `<workDir>/tasks/<taskID>/i<intentID>/`；`kb_query` 强制校验 `KBScopeAuth`。 | 部分硬控制 | `agent/worker.go`, `agent/kb_query.go`, `guard/guard.go`, `db/assets.go` |
 | **INV-006** | 全工具统一经 Pre/Post 护栏 | 无论 Worker 运行在 `pi --mode rpc` 还是内置 `norma`，所有工具调用必须经过 `PreToolUse`（范围守卫 + 规则/Judge 审查）与 `PostToolUse` 审计。 | 硬控制 | `agent/worker_pi.go`, `guard/`, `intercept/` |
 | **INV-007** | LLM 密钥与统一并发流控隔离 | Pi 子进程不接触真实上游 API Key，所有 LLM 请求经随机 Token 鉴权的本地 `pi_llm_proxy` 转发，并与 Go 侧 Agent 共享 Profile 级 `max_concurrency` 信号量与 429 冷却闸门；LLM `BaseURL` 主机必须加入 `NO_PROXY`，严禁被目标 MITM 代理劫持。 | 硬控制 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `agent/worker_pi.go` |

@@ -28,24 +28,28 @@ const (
 
 // HTTPSendDeps provides optional runtime dependencies for managed single-step HTTP probes.
 type HTTPSendDeps struct {
-	ProxyURL        func() string
-	ResolveIdentity func(contextID string) (*vault.SessionJar, error)
-	SaveIdentity    func(contextID string, jar *vault.SessionJar)
-	ResolveMutator  func(mutatorID string) (*vault.RequestMutator, error)
+	ProxyURL           func() string
+	ResolveIdentity    func(contextID string) (*vault.SessionJar, error)
+	SaveIdentity       func(contextID string, jar *vault.SessionJar)
+	ResolveMutator     func(mutatorID string) (*vault.RequestMutator, error)
+	ReauthTracker      *vault.ReauthTracker
+	ResolveLoginRecipe func(contextID string) (*vault.LoginRecipe, error)
 }
 
 // HTTPSendResult is the bounded, secret-redacted response returned to the agent.
 type HTTPSendResult struct {
-	FinalURL         string              `json:"final_url"`
-	StatusCode       int                 `json:"status_code"`
-	Redirects        []string            `json:"redirects,omitempty"`
-	Headers          map[string][]string `json:"headers"`
-	BodyBytes        int                 `json:"body_bytes"`
-	BodySHA256       string              `json:"body_sha256"`
-	BodyText         string              `json:"body_text,omitempty"`
-	BodyOmitted      bool                `json:"body_preview_omitted,omitempty"`
-	IdentityApplied  string              `json:"identity_applied,omitempty"`
-	MutatorApplied   string              `json:"mutator_applied,omitempty"`
+	FinalURL        string              `json:"final_url"`
+	StatusCode      int                 `json:"status_code"`
+	Redirects       []string            `json:"redirects,omitempty"`
+	Headers         map[string][]string `json:"headers"`
+	BodyBytes       int                 `json:"body_bytes"`
+	BodySHA256      string              `json:"body_sha256"`
+	BodyText        string              `json:"body_text,omitempty"`
+	BodyOmitted     bool                `json:"body_preview_omitted,omitempty"`
+	IdentityApplied string              `json:"identity_applied,omitempty"`
+	MutatorApplied  string              `json:"mutator_applied,omitempty"`
+	ReauthRefreshed bool                `json:"reauth_refreshed,omitempty"`
+	ReauthExhausted bool                `json:"reauth_exhausted,omitempty"`
 }
 
 // NewHTTPSendTool constructs the managed single-step HTTP probe tool (exposed
@@ -170,96 +174,135 @@ func ExecuteManagedHTTPSend(
 		mut = m
 	}
 
-	curURL := u
-	curMethod := method
-	curBody := append([]byte(nil), body...)
-	curHdr := make(http.Header, len(headers))
-	for k, v := range headers {
-		curHdr.Set(k, v)
-	}
-
 	var (
-		redirects     []string
-		secretValues  []string
-		lastResp      *http.Response
-		lastRespBytes []byte
+		redirects       []string
+		secretValues    []string
+		lastResp        *http.Response
+		lastRespBytes   []byte
+		reauthRefreshed bool
+		reauthExhausted bool
 	)
 	maxHops := 1
 	if followRedirects {
 		maxHops = httpSendMaxRedirects + 1
 	}
 
-	for hop := 0; hop < maxHops; hop++ {
-		hopHdr := curHdr.Clone()
-		hopURL := *curURL
-		hopBody := append([]byte(nil), curBody...)
-
-		if jar != nil {
-			inj := jar.ApplyToHeaders(&hopURL, hopHdr, idName, time.Now())
-			secretValues = append(secretValues, inj.Values...)
+	runAttempt := func() (*url.URL, error) {
+		attemptURL := u
+		attemptMethod := method
+		attemptBody := append([]byte(nil), body...)
+		attemptHdr := make(http.Header, len(headers))
+		for k, v := range headers {
+			attemptHdr.Set(k, v)
 		}
-		if hop == 0 && mut != nil {
-			mReq := &vault.MutableHTTPRequest{Method: curMethod, URL: &hopURL, Headers: hopHdr, Body: hopBody}
-			mRes, merr := mut.Apply(ctx, mReq, time.Now())
-			if merr != nil {
-				return nil, fmt.Errorf("apply mutator %q: %w", mutName, merr)
+		attemptJar := jar
+		redirects = nil
+
+		for hop := 0; hop < maxHops; hop++ {
+			hopHdr := attemptHdr.Clone()
+			hopURL := *attemptURL
+			hopBody := append([]byte(nil), attemptBody...)
+
+			if attemptJar != nil {
+				inj := attemptJar.ApplyToHeaders(&hopURL, hopHdr, idName, time.Now())
+				secretValues = append(secretValues, inj.Values...)
 			}
-			hopBody = mReq.Body
-			secretValues = append(secretValues, mRes.InjectedValues...)
-		}
-
-		req, rerr := http.NewRequestWithContext(ctx, curMethod, hopURL.String(), bytes.NewReader(hopBody))
-		if rerr != nil {
-			return nil, rerr
-		}
-		req.Header = hopHdr
-		resp, derr := client.Do(req)
-		if derr != nil {
-			return nil, derr
-		}
-		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, httpSendMaxRespBytes))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if jar != nil && len(resp.Header.Values("Set-Cookie")) > 0 {
-			if jar.IngestSetCookies(&hopURL, resp.Header.Values("Set-Cookie"), time.Now()) && deps.SaveIdentity != nil {
-				deps.SaveIdentity(idName, jar)
+			if hop == 0 && mut != nil {
+				mReq := &vault.MutableHTTPRequest{Method: attemptMethod, URL: &hopURL, Headers: hopHdr, Body: hopBody}
+				mRes, merr := mut.Apply(ctx, mReq, time.Now())
+				if merr != nil {
+					return nil, fmt.Errorf("apply mutator %q: %w", mutName, merr)
+				}
+				hopBody = mReq.Body
+				secretValues = append(secretValues, mRes.InjectedValues...)
 			}
-		}
-		lastResp = resp
-		lastRespBytes = respBytes
 
-		if !followRedirects || hop == maxHops-1 || !isRedirectCode(resp.StatusCode) {
-			curURL = &hopURL
-			break
-		}
-		loc := strings.TrimSpace(resp.Header.Get("Location"))
-		if loc == "" {
-			curURL = &hopURL
-			break
-		}
-		nextRef, perr := url.Parse(loc)
-		if perr != nil {
-			curURL = &hopURL
-			break
-		}
-		nextURL := hopURL.ResolveReference(nextRef)
-		redirects = append(redirects, nextURL.String())
-		// Cross-origin redirect: strip all credential headers to prevent leakage!
-		if !strings.EqualFold(nextURL.Scheme, hopURL.Scheme) || !strings.EqualFold(nextURL.Host, hopURL.Host) {
-			for k := range curHdr {
-				if vault.IsSensitiveHeader(k) {
-					curHdr.Del(k)
+			req, rerr := http.NewRequestWithContext(ctx, attemptMethod, hopURL.String(), bytes.NewReader(hopBody))
+			if rerr != nil {
+				return nil, rerr
+			}
+			req.Header = hopHdr
+			resp, derr := client.Do(req)
+			if derr != nil {
+				return nil, derr
+			}
+			respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, httpSendMaxRespBytes))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			if attemptJar != nil && len(resp.Header.Values("Set-Cookie")) > 0 {
+				if attemptJar.IngestSetCookies(&hopURL, resp.Header.Values("Set-Cookie"), time.Now()) && deps.SaveIdentity != nil {
+					deps.SaveIdentity(idName, attemptJar)
 				}
 			}
-			jar = nil // do not re-inject origin A credentials into origin B
+			lastResp = resp
+			lastRespBytes = respBytes
+
+			if !followRedirects || hop == maxHops-1 || !isRedirectCode(resp.StatusCode) {
+				attemptURL = &hopURL
+				break
+			}
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				attemptURL = &hopURL
+				break
+			}
+			nextRef, perr := url.Parse(loc)
+			if perr != nil {
+				attemptURL = &hopURL
+				break
+			}
+			nextURL := hopURL.ResolveReference(nextRef)
+			redirects = append(redirects, nextURL.String())
+			// Cross-origin redirect: strip all credential headers to prevent leakage!
+			if !strings.EqualFold(nextURL.Scheme, hopURL.Scheme) || !strings.EqualFold(nextURL.Host, hopURL.Host) {
+				for k := range attemptHdr {
+					if vault.IsSensitiveHeader(k) {
+						attemptHdr.Del(k)
+					}
+				}
+				attemptJar = nil // do not re-inject origin A credentials into origin B
+			}
+			if resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther {
+				attemptMethod = http.MethodGet
+				attemptBody = nil
+			}
+			attemptURL = nextURL
 		}
-		if resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther {
-			curMethod = http.MethodGet
-			curBody = nil
+		return attemptURL, nil
+	}
+
+	curURL, err := runAttempt()
+	if err != nil {
+		return nil, err
+	}
+
+	// Single-flight 401/403 auto-reauth for sealed identities with a configured login_recipe.
+	if jar != nil && lastResp != nil && deps.ReauthTracker != nil && deps.ResolveLoginRecipe != nil {
+		if recipe, rerr := deps.ResolveLoginRecipe(idName); rerr == nil && recipe != nil && strings.TrimSpace(recipe.URL) != "" {
+			recipeCopy := *recipe
+			recipeCopy.ContextID = idName
+			shouldReauth, exhausted := deps.ReauthTracker.ObserveStatus(idName, lastResp.StatusCode, recipeCopy)
+			reauthExhausted = exhausted
+			if shouldReauth {
+				rres := deps.ReauthTracker.Execute(ctx, client, recipeCopy, jar)
+				if rres.Exhausted {
+					reauthExhausted = true
+				}
+				if rres.Success {
+					reauthRefreshed = true
+					if deps.SaveIdentity != nil {
+						deps.SaveIdentity(idName, jar)
+					}
+					if vault.IsRetrySafeMethod(method) {
+						if retryURL, retryErr := runAttempt(); retryErr == nil {
+							curURL = retryURL
+						}
+					}
+				}
+			}
 		}
-		curURL = nextURL
 	}
 
 	safeHdr := make(map[string][]string, len(lastResp.Header))
@@ -285,6 +328,8 @@ func ExecuteManagedHTTPSend(
 		BodySHA256:      hex.EncodeToString(sum[:]),
 		IdentityApplied: idName,
 		MutatorApplied:  mutName,
+		ReauthRefreshed: reauthRefreshed,
+		ReauthExhausted: reauthExhausted,
 	}
 	if len(lastRespBytes) <= httpSendInlineCap {
 		out.BodyText = vault.RedactSensitiveText(string(lastRespBytes), secretValues)

@@ -7,13 +7,126 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/connectors"
 	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/oast"
 )
+
+func loadOASTConfigFromEnv() oast.Config {
+	httpAddr := strings.TrimSpace(os.Getenv("ARTEX_OAST_HTTP_ADDR"))
+	if httpAddr == "" {
+		httpAddr = "127.0.0.1:0"
+	}
+	return oast.Config{
+		HTTPListenAddr:  httpAddr,
+		PublicHTTPBase:  strings.TrimSpace(os.Getenv("ARTEX_OAST_PUBLIC_HTTP_BASE")),
+		DNSListenAddr:   strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_ADDR")),
+		DNSBaseDomain:   strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_DOMAIN")),
+		DNSAnswerIP:     strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_ANSWER_IP")),
+		ExternalBaseURL: strings.TrimSpace(os.Getenv("ARTEX_OAST_EXTERNAL_BASE_URL")),
+		HMACKey:         []byte(strings.TrimSpace(os.Getenv("ARTEX_OAST_HMAC_KEY"))),
+	}
+}
+
+func (s *Server) startOASTListeners() {
+	if s == nil || s.oastMgr == nil {
+		return
+	}
+	cfg := loadOASTConfigFromEnv()
+	if addr := strings.TrimSpace(cfg.HTTPListenAddr); addr != "" && !strings.EqualFold(addr, "off") && !strings.EqualFold(addr, "disabled") {
+		if bound, err := s.oastMgr.StartHTTP(addr); err != nil {
+			log.Printf("[oast] HTTP listener start failed (%s): %v", addr, err)
+		} else {
+			log.Printf("[oast] HTTP callback listener active on %s", bound)
+		}
+	}
+	if addr := strings.TrimSpace(cfg.DNSListenAddr); addr != "" && !strings.EqualFold(addr, "off") && !strings.EqualFold(addr, "disabled") {
+		if bound, err := s.oastMgr.StartDNS(addr); err != nil {
+			log.Printf("[oast] DNS listener start failed (%s): %v", addr, err)
+		} else {
+			log.Printf("[oast] DNS callback listener active on %s (domain=%s)", bound, cfg.DNSBaseDomain)
+		}
+	}
+}
+
+const assetMonitorPollInterval = 60 * time.Second
+
+// startAssetMonitorLoop runs the lightweight background ASM monitor scheduler
+// that polls due active rows in asset_monitors (indexed by next_run_at).
+// When no monitors are configured, each tick completes in <1ms with zero network I/O.
+func (s *Server) startAssetMonitorLoop() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	s.monitorWG.Add(1)
+	go func(ctx context.Context) {
+		defer s.monitorWG.Done()
+		ticker := time.NewTicker(assetMonitorPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.runDueAssetMonitors(ctx)
+			}
+		}
+	}(s.ctx)
+}
+
+func (s *Server) runDueAssetMonitors(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	rows, err := s.m.pg.QueryContext(ctx, `
+SELECT id, task_id, interval_minutes
+FROM asset_monitors
+WHERE state='active' AND next_run_at <= now()
+ORDER BY next_run_at ASC
+LIMIT 8`)
+	if err != nil {
+		return
+	}
+	type dueRow struct {
+		id, taskID  int64
+		intervalMin int
+	}
+	var due []dueRow
+	for rows.Next() {
+		var r dueRow
+		if rows.Scan(&r.id, &r.taskID, &r.intervalMin) == nil {
+			due = append(due, r)
+		}
+	}
+	_ = rows.Close()
+	for _, r := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		_, rerr := s.RunAssetMonitorOnce(rctx, r.taskID, r.id, connectors.OnlineQueryConfig{})
+		cancel()
+		if rerr != nil {
+			// Advance next_run_at even on transient error so a misconfigured key
+			// does not hot-loop every 60s.
+			mins := r.intervalMin
+			if mins < 5 {
+				mins = 60
+			}
+			_, _ = s.m.pg.ExecContext(ctx, `
+UPDATE asset_monitors
+SET next_run_at = now() + make_interval(mins => $2), updated_at = now()
+WHERE id = $1 AND state = 'active'`, r.id, mins)
+			log.Printf("[monitor] due run monitor=%d task=%d error: %v", r.id, r.taskID, rerr)
+		}
+	}
+}
 
 // MonitorDenoiseRules filters noisy fields or regex matches before computing
 // continuous ASM change alerts.

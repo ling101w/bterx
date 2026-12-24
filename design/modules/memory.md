@@ -1,8 +1,8 @@
-# Memory 模块（四层记忆、纯 PG 实时投影、知识库与按需 Challenger）
+# Memory 模块（四层记忆 + 一正一反双后台 Dreamer / Challenger）
 
 ## 1. 设计目的
 
-在不同时间尺度（Planner 轮间 / 单任务全局 / 同资产跨轮 / 跨任务经验）提供**职责不重叠、单一事实源（PG）、低失真、不覆盖当前实测证据**的四层记忆体系，并在探索停滞时由按需 `Challenger` 统一承接一手证据复核与跨资产组合破局，彻底消除多层缓存漂移与定时后台角色打架。
+在不同时间尺度（Planner 轮间 / 单任务全局 / 同资产跨轮 / 跨任务经验）提供**职责不重叠、单一事实源（PG）、低失真、不覆盖当前实测证据**的四层记忆体系，并由边界清晰的**正向拼图官 `Dreamer`** 与 **停滞审计破局官 `Challenger`** 一正一反互补协作。
 
 ## 2. 四层记忆总览
 
@@ -13,13 +13,12 @@
 | **L2 资产跨轮纯 PG 实时投影** | 无磁盘静态简报（`ProjectAssetBriefs` 内存现算 + 零写回 `.exit-summary.txt` 兜底） | 同资产跨多轮意图 | 启动 Worker、Pi 压缩检查点与 `peek_intent_evidence` 时**直接从 PG 黑板实时投影**活跃 findings、`dead_end`、facts 与历史轮目录产物，彻底取消磁盘 `briefs/asset_<id>.md` 缓存 | PG 为唯一真相，撤回/替换后的毒 Fact 下一轮立刻消失；超预算绝不静默截断，显式附 `body_delivered: false` 与未展开节点 ID 引导按需 `node_detail`；Nonce 围栏 + 反注入提示 + 第 ≥2 轮换面纪律 |
 | **L3 宿主机共享离线知识库与动态沉淀** | `knowledge/`（`packs/`、`hacktricks/`、`mechanisms/`、`custom/`、`learned/`、`KNOWLEDGE_INDEX.txt`）+ `project_memories` | 跨任务只读参考 + 企业/任务长期记忆 | 默认不自动注入；`cmd/kb-sync` 稀疏同步 16,628 篇去二进制文档，经 `KNOWLEDGE_INDEX.txt` mtime 毫秒缓存供 `kb_query` 检索，容器只读挂载 `/opt/knowledge/*:ro`；前端 `/system/knowledge` 只读浏览；漏洞 `confirmed` 后自动脱敏域名/IP/JWT/Cookie/Token 生成 `scope: generic` 机理卡写入 `knowledge/learned/` 并刷新索引；`project_memories` 仅将 ≤400 字短 `preferences` 注入启动索引 | 强制 `KBScopeAuth` 作用域隔离、`INV-008 reference_only` 声明及防路径穿越/软链逃逸；返回附 `source` / `applicable_when` / `invalidation_conditions` |
 
-## 3. 按需盲点破局与跨资产拼图（Challenger，替代原定时 Dreamer）
+## 3. 一正一反互补双后台（Dreamer + Challenger）
 
-v2.8.3 已移除定时后台 `Dreamer`（消除与 `Challenger`/`Planner` 的三路职责重叠），统一收口为停滞按需触发的 `Challenger`（`barren_streak >= 3`、单飞冷却 ≥3 意图 & 90s、限 8 步 / 90s）：
+两者在触发时机、工具权限与职责上严格正交：
 
-1. **硬门禁一手证据核查**：淘汰任何既有结论前必须先调用 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）；
-2. **毒 Fact 淘汰与轻复核**：使用 `supersede_fact` 清理未经源码/实测验证的臆断 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核；
-3. **跨资产/跨子域组合破局**：整合原 Dreamer 的跨资产组合链（`cross_asset_chain`）与同任务跨子域手法迁移（`cross_subdomain_transfer`）视角，直接新开 1~2 条正交高杠杆破局意图。
+- **顺风正向拼图 · `Dreamer`（`server/dreamer.go` + `agent/dreamer.go`）**：每新增 ≥6 条 `confirmed` 事实（按单调递增 `lastMaxFactID`）且满 10m 冷却触发；**0 工具、单轮纯文本**（`Thinking: "disabled"`，`MaxTokens 4096→8192`），仅覆盖 4 类正向角度（`cross_asset_relation` 的 `supports`/`chains_with`/`duplicates`、`chain_upgrade_advice`、`cross_subdomain_transfer`、`chain_gap_diagnosis`、`candidate_fact`），逐条原文引用校验后仅通过 `dreamer_advice` 提建议、绝不直接改图；已剔除原越界的停滞换面与矛盾推翻角度。
+- **逆风停滞翻案 · `Challenger`（`server/challenger.go` + `agent/challenger.go`）**：连续 ≥3 条结案意图无新漏洞或高信号突破原语时单飞触发（`db.ComputeBarrenStreak` 已修复，普通指纹/403 观察不再清零 `barren_streak`），硬门禁先调用 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）再执行 `supersede_fact` / `challenge_fact` 并新开 1~2 条正交破局意图。
 
 ## 4. Pi 上下文压缩检查点
 
@@ -30,7 +29,7 @@ v2.8.3 已移除定时后台 `Dreamer`（消除与 `Challenger`/`Planner` 的三
 ## 5. 上下游依赖关系
 
 - **上游**：`agent/worker.go`、`agent/worker_pi.go`、`agent/planner.go`、`db.ExplorationStore`、`db.AssetStore`
-- **下游**：`agent/planner.go`（读取 `PLANNER_MEMO.md`）、`agent/worker.go` & `agent/worker_pi.go`（按需现算 PG 资产投影）
+- **下游**：`agent/planner.go`（读取 `PLANNER_MEMO.md` 与 `dreamer_leads`）、`agent/worker.go` & `agent/worker_pi.go`（按需现算 PG 资产投影）
 
 ## 6. 核心实现映射
 
@@ -41,7 +40,8 @@ v2.8.3 已移除定时后台 `Dreamer`（消除与 `Challenger`/`Planner` 的三
 | Pi 确定性压缩检查点 | `agent/worker_pi.go` | `buildPiCheckpoint` |
 | 按需机理知识库、索引同步、前端浏览与动态沉淀 | `agent/kb_query.go`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go`, `cmd/kb-sync/` | `NewKBQueryToolWithScope`, `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard` |
 | 持久化项目长期记忆（`INV-008`） | `db/src_modules.go`, `agent/src_tools.go` | `GetProjectMemory`, `SaveProjectMemory`（按行去重 + 乐观锁） |
-| 按需盲点破局与跨资产拼图 | `server/challenger.go`, `agent/challenger.go`, `agent/peek_evidence.go` | `maybeTriggerChallenger`, `Challenger.Run`, `PeekIntentEvidence` |
+| 正向跨资产拼图（Dreamer） | `server/dreamer.go`, `agent/dreamer.go` | `maybeTriggerDreamer` (`lastMaxFactID`), `Dreamer.Reflect`, `validateDreamerProposal` |
+| 停滞盲点破局（Challenger） | `server/challenger.go`, `agent/challenger.go`, `agent/peek_evidence.go`, `db/graph_upgrades.go` | `maybeTriggerChallenger`, `Challenger.Run`, `PeekIntentEvidence`, `ComputeBarrenStreak` |
 | 冷历史图分批压缩 | `agent/coldgraph.go`, `agent/compaction.go` | `coldGraph`, `Compactor` (`maxBlocksPerRun=6`, `blockTimeout=90s`) |
 
 ## 7. 关联约束

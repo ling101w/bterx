@@ -25,7 +25,8 @@ BTERX 是一个面向**企业 SRC 实战挖掘**与授权安全评估的多 Agen
 | **Goals（目标拆解）** | 按需调用 `parse_scope_targets` / `batch_import_scope` 解析并导入资产范围，提取操作约束与可核验的验收目标 | 不执行目标探测 |
 | **Planner（统一指挥官）** | 单任务唯一调度大脑：读取全局态势、全并发派单并自主指定 `tool_budget`、查看在跑 Worker 状态与轨迹、按需纠偏/升档/止损、修订失实事实、核对 `confirmed` 证据后执行 `prove_goal` 验收 | 严禁直接执行命令、读写目标文件或发起目标网络请求 |
 | **Worker（自治执行者）** | 在隔离目录内执行端到端探测与验证，按需写脚本，边推进边输出单行进展并写回 `insert_assets` / `record_fact` / `report_finding`（同源多别名合并登记为 1 条），跨账号复测时按需使用任务物料库 | 严禁越出本任务目录或混用其他任务凭据；严禁以推断冒充实锤漏洞 |
-| **Challenger（盲点破局与跨资产拼图官）** | 连续 ≥3 条意图停滞（`barren_streak >= 3`）时按需触发：硬门禁先 `peek_intent_evidence` 核查原始 `.tool-results/`，再淘汰毒 Fact（`supersede_fact`）、轻复核（`challenge_fact`）、挖掘跨资产/跨子域组合链并新开 1~2 条正交破局意图 | 不直接对目标发包执行；与 Verifier 触发互斥 |
+| **Dreamer（正向跨资产拼图官）** | 有新进展时低频触发（新增 ≥6 条 confirmed fact + 10m 冷却）：0 工具、单轮纯文本、强制原文引用校验，专心做跨资产串联、跨子域手法迁移、高危链缺口诊断与活动线索补遗 | 只提只读建议（`dreamer_advice`），绝不改图、不调工具，不做停滞换面或毒 Fact 翻案 |
+| **Challenger（停滞盲点破局官）** | 连续 ≥3 条结案意图无漏洞或高信号突破原语（`barren_streak >= 3`，普通指纹/403 观察不再清零）时触发：硬门禁先 `peek_intent_evidence` 核查原始 `.tool-results/`，再淘汰毒 Fact（`supersede_fact`）、轻复核（`challenge_fact`）并新开 1~2 条正交破局意图 | 不直接对目标发包执行；与 Dreamer 一正一反互补、与 Verifier 触发互斥 |
 | **Reporter / Retester（下游验真与成文）** | 漏洞落库后接手流量关联核验、8 模式纯 Go 确定性验真（含 `oob_callback`）、FIRST CVSS 3.1 评分与多模板/DOCX/Fail-Closed 报告交付；`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/` | 不反向干预一线探索调度 |
 | **Co-Pilot SRC 工作台（人机协同）** | 面向人工深度介入：密封多身份保险箱、动态加签、竞态/OAST/WS-SSE 实验室、14 源连接器与 OpenAPI/GraphQL 摄取、细粒度覆盖率与脏对象账本、项目长期记忆与离线知识库浏览 | 纯增量可选，不干扰全自动主循环 |
 | **Guard / Intercept（安全护栏）** | 拦截所有工具调用的 `PreToolUse` / `PostToolUse`，执行目录隔离、目标范围/黑名单校验及高危命令规则/Judge 审查 | 只管动作合规，不评判漏洞真伪 |

@@ -1728,18 +1728,6 @@ CREATE INDEX IF NOT EXISTS idx_findings_strong_sig ON findings(strong_signature)
 
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS conflicts JSONB NOT NULL DEFAULT '{}';
 
-CREATE TABLE IF NOT EXISTS asset_observations (
-    id              BIGSERIAL PRIMARY KEY,
-    asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-    task_id         BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
-    source_kind     TEXT NOT NULL DEFAULT 'probe',
-    manual          BOOLEAN NOT NULL DEFAULT false,
-    observed_fields JSONB NOT NULL DEFAULT '{}',
-    reason          TEXT NOT NULL DEFAULT '',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_asset_observations_asset ON asset_observations(asset_id, id DESC);
-
 CREATE TABLE IF NOT EXISTS task_identities (
     id                   BIGSERIAL PRIMARY KEY,
     task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
