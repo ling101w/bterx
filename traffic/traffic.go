@@ -173,6 +173,8 @@ type Traffic struct {
 	upstream        atomic.Pointer[url.URL]
 	upstreamMu      sync.RWMutex
 	upstreamFailure func(error)
+	proxyHook       atomic.Pointer[ProxyTransformHook]
+	flowRedactions  sync.Map // *mproxy.Flow -> *flowRedactionState
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -485,11 +487,17 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 }
 
+func (s *sink) Request(f *mproxy.Flow) {
+	s.t.applyProxyRequestTransforms(f)
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
+		s.t.clearFlowRedaction(f)
 		return
 	}
-	s.t.record(f)
+	secrets := s.t.finalizeProxyResponseTransforms(f)
+	s.t.recordWithRedactions(f, secrets)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -497,6 +505,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.t.clearFlowRedaction(f)
 	s.t.reportUpstreamFailure(err)
 	s.t.maybePassthrough(f, err)
 }
@@ -537,6 +546,10 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	t.recordWithRedactions(f, nil)
+}
+
+func (t *Traffic) recordWithRedactions(f *mproxy.Flow, secrets []string) {
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -549,17 +562,19 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
-	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	rawURL := redactHeaderLines(f.Request.URL.String(), secrets)
+	reqHead := redactHeaderLines(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request)), secrets)
+	respHead := redactHeaderLines(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header)), secrets)
+	reqBody := redactBodyBytes(f.Request.Body, secrets)
+	respBody := redactBodyBytes(f.Response.Body, secrets)
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqB := t.spill(reqBody, f.Request.Header.Get("Content-Type"))
+	respB := t.spill(respBody, ct)
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", rawURL, err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -568,22 +583,22 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// row whose bodies still live in the old on-disk tree (see Get).
 	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		id, now.Unix(), host, method, tmpl, rawURL, f.Response.StatusCode, ct,
+		len(reqBody), len(respBody))
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", rawURL, err)
 		return
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", rawURL, err)
 		return
 	}
 
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", rawURL, err)
 		return
 	}
 
@@ -592,7 +607,7 @@ VALUES(?,?,?,?,?,?,?)`,
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", rawURL, err)
 			return
 		}
 	}
@@ -600,15 +615,15 @@ VALUES(?,?,?,?,?,?,?)`,
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := strings.Join([]string{rawURL, reqHead, reqB.index, respHead, respB.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", rawURL, err)
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（提交）：%v", rawURL, err)
 	}
 }
 

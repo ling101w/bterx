@@ -166,12 +166,21 @@ type Interceptor struct {
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
+	onPending    func(pendingID int64, taskID, agentName, toolName, reason string)
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
 func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Lock()
 	i.reviewer = r
+	i.mu.Unlock()
+}
+
+// SetOnPending installs a callback fired when a new human approval request
+// enters pending state (used for operational alert fan-out).
+func (i *Interceptor) SetOnPending(fn func(pendingID int64, taskID, agentName, toolName, reason string)) {
+	i.mu.Lock()
+	i.onPending = fn
 	i.mu.Unlock()
 }
 
@@ -699,6 +708,13 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
 	if err != nil {
 		return false
+	}
+
+	i.mu.RLock()
+	notifyPending := i.onPending
+	i.mu.RUnlock()
+	if notifyPending != nil {
+		notifyPending(pendingID, taskID, agentName, toolName, dec.Message)
 	}
 
 	i.bindResult(ctx, pendingID, audit)

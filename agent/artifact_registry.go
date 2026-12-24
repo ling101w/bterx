@@ -209,9 +209,30 @@ func (r *ArtifactRegistry) RecentSummary(n int) string {
 	return strings.Join(parts, ", ")
 }
 
+// IsSelfReportArtifact reports whether a tool/artifact provenance name looks
+// like a model-authored summary or self-report rather than real target output.
+func IsSelfReportArtifact(nameOrPath, sourceKind string) bool {
+	check := func(raw string) bool {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" {
+			return false
+		}
+		for _, marker := range []string{
+			"subagent_report", "subagent-report", "self_report", "self-report",
+			"model_summary", "agent_summary", "report_result", "report-result",
+		} {
+			if strings.Contains(low, marker) {
+				return true
+			}
+		}
+		return false
+	}
+	return check(nameOrPath) || check(sourceKind)
+}
+
 // VerifyIDs validates that every requested artifact_id (or relative spill path
-// under .tool-results/ / .artifacts/) belongs to THIS run and, if file-backed,
-// still matches its recorded SHA-256 digest on disk.
+// under .tool-results/ / .artifacts/) belongs to THIS run, is non-empty, is not
+// a model self-report, and if file-backed still matches its recorded SHA-256.
 func (r *ArtifactRegistry) VerifyIDs(ids []string) ([]ArtifactRecord, error) {
 	cleaned := normalizeArtifactIDs(ids)
 	if len(cleaned) == 0 {
@@ -238,6 +259,14 @@ func (r *ArtifactRegistry) VerifyIDs(ids []string) ([]ArtifactRecord, error) {
 				return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物（严禁编造或跨轮借用）；本轮可用最近产物：[%s]", raw, hint)
 			}
 			return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物（当前尚无已登记产物）", raw)
+		}
+		if rec.Bytes <= 0 {
+			r.mu.RUnlock()
+			return nil, fmt.Errorf("artifact_id %q 为 0 字节空产物，禁止作为实证引用", rec.ID)
+		}
+		if IsSelfReportArtifact(rec.Path, rec.Tool) {
+			r.mu.RUnlock()
+			return nil, fmt.Errorf("artifact_id %q 属于模型自述汇总产物，禁止作为实测证据引用", rec.ID)
 		}
 		records = append(records, rec)
 	}

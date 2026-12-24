@@ -431,10 +431,16 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) bool {
 	switch {
 	case won && err != nil:
 		log.Printf("[deadline] task %s 终态 %s 已提交，刷新状态失败: %v", t.ID, status, err)
+		if e.onTaskTerminal != nil {
+			e.onTaskTerminal(t.ID, status, "deadline_settled")
+		}
 	case err != nil:
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
 	case won:
 		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+		if e.onTaskTerminal != nil {
+			e.onTaskTerminal(t.ID, status, "deadline_settled")
+		}
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}

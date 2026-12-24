@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/vault"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -653,6 +654,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetUsageRecorder(s.recordExternalLLMUsage)
 	wk.SetSkillDir(s.skillDir)
 	wk.SetContainerManager(s.workerContainers)
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+		wk.SetSRCToolDeps(s.workerSRCToolDeps(tid))
+	}
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -783,8 +787,32 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	worker.SetUsageRecorder(s.recordExternalLLMUsage)
 	worker.SetSkillDir(s.skillDir)
 	worker.SetContainerManager(s.workerContainers)
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+		worker.SetSRCToolDeps(s.workerSRCToolDeps(tid))
+	}
 	bundle.pinnedWorkers[id] = worker
 	return worker, nil
+}
+
+// workerSRCToolDeps builds the host-owned v2.8 SRC tool dependency bundle for a
+// task's Worker (strictly excluded from Planner per INV-001).
+func (s *Server) workerSRCToolDeps(taskID int64) *agent.SRCToolDeps {
+	return &agent.SRCToolDeps{
+		PG:          s.m.pg,
+		Keyring:     s.vaultKeyring,
+		OAST:        s.oastMgr,
+		TaskID:      taskID,
+		ProxyAddrFn: s.m.EgressProxyAddr,
+		ResolveJar: func(ctx context.Context, contextID string) (*vault.SessionJar, error) {
+			return s.resolveTaskJar(ctx, taskID, contextID)
+		},
+		ResolveMutator: func(ctx context.Context, mutatorID string) (*vault.RequestMutator, error) {
+			return s.resolveTaskMutator(ctx, taskID, mutatorID)
+		},
+		SaveJar: func(ctx context.Context, contextID string, jar *vault.SessionJar) {
+			s.saveProxyIdentityBySpec(fmt.Sprintf("%d:%s", taskID, contextID), jar)
+		},
+	}
 }
 
 // subtaskFastProvider returns the active/default fast provider for 1-level

@@ -20,17 +20,98 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/connectors"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/intercept/jev"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/vault"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
+
+func (s *Server) resolveProxyIdentityBySpec(spec string) (*vault.SessionJar, error) {
+	taskID, ctxID := s.parseScopedVaultSpec(spec)
+	if taskID > 0 {
+		return s.resolveTaskJar(context.Background(), taskID, ctxID)
+	}
+	for _, t := range s.m.List() {
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+			if jar, err := s.resolveTaskJar(context.Background(), tid, ctxID); err == nil && jar != nil {
+				return jar, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("identity %q not found", spec)
+}
+
+func (s *Server) resolveProxyMutatorBySpec(spec string) (*vault.RequestMutator, error) {
+	taskID, mutID := s.parseScopedVaultSpec(spec)
+	if taskID > 0 {
+		return s.resolveTaskMutator(context.Background(), taskID, mutID)
+	}
+	for _, t := range s.m.List() {
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+			if mut, err := s.resolveTaskMutator(context.Background(), tid, mutID); err == nil && mut != nil {
+				return mut, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("mutator %q not found", spec)
+}
+
+func (s *Server) saveProxyIdentityBySpec(spec string, jar *vault.SessionJar) {
+	if s == nil || s.m == nil || s.m.pg == nil || s.vaultKeyring == nil || jar == nil {
+		return
+	}
+	taskID, ctxID := s.parseScopedVaultSpec(spec)
+	if taskID <= 0 {
+		for _, t := range s.m.List() {
+			if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+				if row, err := s.m.pg.GetTaskIdentity(context.Background(), tid, ctxID); err == nil && row != nil {
+					taskID = tid
+					break
+				}
+			}
+		}
+	}
+	if taskID <= 0 {
+		return
+	}
+	row, err := s.m.pg.GetTaskIdentity(context.Background(), taskID, ctxID)
+	if err != nil || row == nil {
+		return
+	}
+	sealed, err := jar.MarshalSealed(s.vaultKeyring)
+	if err != nil {
+		return
+	}
+	sum := jar.Summary(row.ContextID, row.Role, row.Tenant, row.AccountLabel, row.ProbeStatus, time.Now())
+	row.SealedJar = sealed
+	row.CookieCount = sum.CookieCount
+	row.ExpiredCookieCount = sum.ExpiredCookieCount
+	row.TOTPConfigured = sum.TOTPConfigured
+	row.ProbeStatus = sum.EffectiveStatus
+	if err := s.m.pg.UpsertTaskIdentity(context.Background(), row); err != nil {
+		log.Printf("[vault] persist rotated proxy jar %s failed: %v", spec, err)
+	}
+}
+
+func (s *Server) parseScopedVaultSpec(spec string) (int64, string) {
+	spec = strings.TrimSpace(spec)
+	if left, right, ok := strings.Cut(spec, ":"); ok {
+		if tid, err := strconv.ParseInt(strings.TrimSpace(left), 10, 64); err == nil && tid > 0 && strings.TrimSpace(right) != "" {
+			return tid, strings.TrimSpace(right)
+		}
+	}
+	return 0, spec
+}
 
 // BuildVersion is the backend application version, injected from cmd/artex at
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
@@ -148,6 +229,9 @@ type Server struct {
 	verifierInFlight sync.Map // finding_id (int64) -> struct{}
 	verifierHints     sync.Map // dedup key -> struct{}
 	distilledFindings sync.Map // findingID -> struct{} (dedup dynamic KB card distillation)
+	vaultKeyring      *vault.Keyring
+	oastMgr           *oast.Manager
+	connectorGuard    *connectors.DispatchGuard
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -190,7 +274,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg), piLLMGate: newLLMConcurrencyGate(0),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1),
 		workerContainers: agent.NewTaskContainerManager(m.LoadEffectiveWorkerContainerConfig()),
-		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency)}
+		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency),
+		oastMgr:          oast.NewManager(oast.Config{}),
+		connectorGuard:   connectors.NewDispatchGuard()}
+	if kr, kerr := vault.LoadOrCreateKeyring(dataDir); kerr == nil {
+		s.vaultKeyring = kr
+	} else {
+		log.Printf("[vault] init keyring failed: %v", kerr)
+	}
 	m.SetTaskControlMutex(&s.concMu)
 	s.initSideQuestions()
 	if m.pg != nil {
@@ -226,8 +317,39 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return s.llmOn
 	})
 	s.engine.SetProxyFailureHandler(s.handleProxyFailure)
+	s.engine.SetOnCoordinatorPaused(func(taskID string, consecutiveErrs int, reason string) {
+		tid, _ := strconv.ParseInt(taskID, 10, 64)
+		s.EnqueueOperationalNotify(s.ctx, notify.EventCoordinatorPaused, tid, "high",
+			fmt.Sprintf("任务 #%s 协调者异常暂停", taskID),
+			fmt.Sprintf("连续规划失败 %d 次：%s", consecutiveErrs, reason))
+	})
+	s.engine.SetOnTaskTerminal(func(taskID, status, reason string) {
+		tid, _ := strconv.ParseInt(taskID, 10, 64)
+		if status == "timeout" {
+			s.EnqueueOperationalNotify(s.ctx, notify.EventTaskTimeout, tid, "medium",
+				fmt.Sprintf("任务 #%s 超时收尾完成", taskID),
+				fmt.Sprintf("任务已达到时间上限并完成收尾 (%s)", reason))
+		} else {
+			s.EnqueueOperationalNotify(s.ctx, notify.EventTaskCompleted, tid, "low",
+				fmt.Sprintf("任务 #%s 已完成", taskID),
+				reason)
+		}
+	})
+	if m.interceptor != nil {
+		m.interceptor.SetOnPending(func(pendingID int64, taskID, agentName, toolName, reason string) {
+			tid, _ := strconv.ParseInt(taskID, 10, 64)
+			s.EnqueueOperationalNotify(s.ctx, notify.EventApprovalPending, tid, "high",
+				fmt.Sprintf("高危工具 %s 等待人工审批 (#%d)", toolName, pendingID),
+				fmt.Sprintf("Agent=%s · 原因：%s", agentName, reason))
+		})
+	}
 	if m.traffic != nil {
 		m.traffic.SetUpstreamFailureHandler(s.handleProxyTrafficFailure)
+		m.traffic.SetProxyTransformHook(&traffic.ProxyTransformHook{
+			ResolveIdentity: s.resolveProxyIdentityBySpec,
+			ResolveMutator:  s.resolveProxyMutatorBySpec,
+			SaveIdentity:    s.saveProxyIdentityBySpec,
+		})
 	}
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
@@ -362,6 +484,9 @@ func (s *Server) Close() {
 	}
 	if s.workerContainers != nil {
 		s.workerContainers.CloseAll(context.Background())
+	}
+	if s.oastMgr != nil {
+		s.oastMgr.Close()
 	}
 	s.verifierWG.Wait()
 	s.proxyPoolWG.Wait()
@@ -1200,6 +1325,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
+
+	// v2.8 Muteki SRC Absorption Workbench APIs
+	s.registerV28SRCWorkbenchRoutes(mux)
 
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the

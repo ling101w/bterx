@@ -251,6 +251,7 @@ type Engine struct {
 	watchdogInterval     time.Duration
 	plannerRetryBackoffs []time.Duration // nil = default plannerErrorRetryBackoffs
 	onCoordinatorPaused  func(taskID string, consecutiveErrs int, reason string)
+	onTaskTerminal       func(taskID, status, reason string)
 	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
 	sameFamilyRotate     func(pinnedID int64) (int64, string)
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
@@ -1366,6 +1367,18 @@ func (e *Engine) pauseTaskForCoordinatorFailure(t *Task, consecutiveErrs int, la
 	}
 }
 
+// SetOnCoordinatorPaused installs a callback invoked when a task is paused due
+// to consecutive coordinator/planner failures.
+func (e *Engine) SetOnCoordinatorPaused(fn func(taskID string, consecutiveErrs int, reason string)) {
+	e.onCoordinatorPaused = fn
+}
+
+// SetOnTaskTerminal installs a callback invoked when a task commits a terminal
+// status ("done" or "timeout").
+func (e *Engine) SetOnTaskTerminal(fn func(taskID, status, reason string)) {
+	e.onTaskTerminal = fn
+}
+
 // Cancel only after this writer commits done. A post-commit refresh can
 // return both won=true and an error. The committed state still wins.
 func (e *Engine) completePlannerTask(id, reason string) {
@@ -1384,6 +1397,9 @@ func (e *Engine) completePlannerTask(id, reason string) {
 		}
 		log.Printf("[planner] task %s 已完成: %s", id, reason)
 		e.cancelExec(id, agent.AbortGoalMet)
+		if e.onTaskTerminal != nil {
+			e.onTaskTerminal(id, "done", reason)
+		}
 	case err != nil:
 		log.Printf("[planner] task %s 完成未提交: %v", id, err)
 	default:

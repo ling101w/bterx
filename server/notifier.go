@@ -441,11 +441,44 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		ToStatus:   snap.ToStatus,
 	}
 	if baseURL != "" {
-		// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
-		// 它从 query 参数 id 读取漏洞 id。
-		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
+		if notify.IsOperationalEvent(snap.Kind) && snap.TaskID > 0 {
+			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
+		} else if snap.FindingID > 0 {
+			// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
+			// 它从 query 参数 id 读取漏洞 id。
+			item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
+		}
 	}
 	return item, nil
+}
+
+// EnqueueOperationalNotify enqueues a non-finding operational alert (human
+// approval wait, coordinator pause, task terminal, proxy pool exhaustion, or
+// continuous monitor change) into notification_events for asynchronous fan-out.
+func (s *Server) EnqueueOperationalNotify(ctx context.Context, kind string, taskID int64, severity, title, summary string) {
+	if s == nil || s.m == nil || s.m.pg == nil || !notify.IsOperationalEvent(kind) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if severity == "" {
+		severity = "medium"
+	}
+	if title == "" {
+		title = notify.OperationalEventLabel(kind)
+	}
+	snap := notify.Snapshot{
+		Kind:      kind,
+		TaskID:    taskID,
+		VulnClass: notify.OperationalEventLabel(kind),
+		Name:      title,
+		Severity:  severity,
+		Summary:   summary,
+	}
+	if _, err := s.m.pg.AddNotificationEvent(ctx, kind, 0, snap); err != nil {
+		log.Printf("[notify] 写入运维告警事件 %s 失败 task=%d: %v", kind, taskID, err)
+	}
 }
 
 // takeTokens 从渠道令牌桶里取走**最多 want 个**令牌，返回实际取到的数量。

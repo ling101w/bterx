@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, BugIcon, CheckIcon, CircleAlertIcon, EyeIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { IntelligencePanel } from "@/components/intelligence-panel";
@@ -24,6 +24,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -38,8 +39,9 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import { api, openSSE } from "@/lib/api";
+import { srcWorkbenchApi } from "@/lib/src-workbench-api";
+import type { Activity, LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -51,9 +53,11 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { SrcWorkbenchTab } from "./_tabs/src-workbench-tab";
 
 const TABS = [
   { value: "sessions", label: "会话" },
+  { value: "src-workbench", label: "SRC 工作台" },
   { value: "overview", label: "总览" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
@@ -224,6 +228,35 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [workbenchRefreshSeq, setWorkbenchRefreshSeq] = React.useState(0);
+  const [exportingDebug, setExportingDebug] = React.useState(false);
+
+  // Bidirectional Co-Pilot SSE focus & incremental domain refresh (no polling storm)
+  React.useEffect(() => {
+    if (!id) return;
+    let alive = true;
+    const es = openSSE(`/api/exploration/activity/stream?task=${encodeURIComponent(id)}`);
+    es.onmessage = (e) => {
+      if (!alive) return;
+      try {
+        const act = JSON.parse(e.data) as Activity;
+        if (act.kind === "workbench_changed") {
+          setWorkbenchRefreshSeq((n) => n + 1);
+        } else if (act.kind === "workbench_focus" && act.detail) {
+          const focus = JSON.parse(act.detail) as { tab?: string };
+          if (focus.tab && TABS.some((item) => item.value === focus.tab)) {
+            setTab(focus.tab);
+          }
+        }
+      } catch {
+        // ignore non-workbench or malformed SSE frames
+      }
+    };
+    return () => {
+      alive = false;
+      es.close();
+    };
+  }, [id]);
 
   React.useEffect(() => {
     api
@@ -367,6 +400,9 @@ function TaskDetailInner() {
         params.set("tab", value);
         params.delete("session");
         router.replace(`/function/tasks/detail?${params.toString()}`, { scroll: false });
+        if (id) {
+          void srcWorkbenchApi.syncWorkbenchFocus(id, { tab: value }).catch(() => {});
+        }
       }}
       className="flex flex-1 flex-col gap-0"
     >
@@ -386,6 +422,31 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <Badge variant="outline" className="hidden items-center gap-1 text-[11px] font-normal xl:inline-flex" title="Co-Pilot 隐式焦点同步">
+            <EyeIcon className="size-3 text-muted-foreground" />
+            正在看：{TABS.find((t) => t.value === tab)?.label ?? tab}
+          </Badge>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                disabled={exportingDebug}
+                aria-label="打包脱敏诊断日志"
+                onClick={() => {
+                  setExportingDebug(true);
+                  void srcWorkbenchApi
+                    .downloadDebugLogs(task.id)
+                    .then((r) => toast.success(`已导出脱敏诊断包 ${r.filename}`))
+                    .catch((e) => toast.error(`导出失败：${(e as Error).message}`))
+                    .finally(() => setExportingDebug(false));
+                }}
+              >
+                {exportingDebug ? <Spinner /> : <BugIcon />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>一键打包脱敏诊断日志 (.tar.gz)</TooltipContent>
+          </Tooltip>
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
@@ -453,6 +514,15 @@ function TaskDetailInner() {
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
           <SessionsTab key={id} taskId={id} requestedSession={searchParams.get("session") ?? ""} />
+        </TabsContent>
+        <TabsContent value="src-workbench" className="mt-0">
+          <SrcWorkbenchTab
+            taskId={id}
+            refreshSignal={workbenchRefreshSeq}
+            onFocusChange={(sub) => {
+              void srcWorkbenchApi.syncWorkbenchFocus(id, { tab: "src-workbench", ref_kind: "section", ref_id: sub }).catch(() => {});
+            }}
+          />
         </TabsContent>
         <TabsContent value="traffic" className="mt-0">
           <TrafficHistory taskId={id} />

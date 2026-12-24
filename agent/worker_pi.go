@@ -967,40 +967,70 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 	}
 	token := hex.EncodeToString(rawTok[:])
 
-	toolMap := make(map[string]actool.CoreTool, len(tools))
-	specs := make([]piBridgeToolSpec, 0, len(tools))
+	// Hybrid progressive tool disclosure (ADR-004 + INV-006):
+	// Keep core worker tools eager and fold secondary SRC tools behind
+	// bterx_tools_discover / bterx_tools_call with full host PreToolUse/PostToolUse
+	// and ArtifactRegistry wrapping.
+	var nonShadowed []actool.CoreTool
 	for _, t := range tools {
 		if t == nil || isPiNativeShadowedTool(t.Name()) {
 			continue
 		}
-		name := t.Name()
-		if _, dup := toolMap[name]; dup {
-			continue
-		}
-		toolMap[name] = t
-		schema := t.InputSchema()
-		if schema == nil {
-			schema = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		specs = append(specs, piBridgeToolSpec{
-			Name:        name,
-			Description: t.Description(),
-			Parameters:  schema,
-		})
+		nonShadowed = append(nonShadowed, t)
 	}
+	eagerTools, disclosureGW := PartitionToolsForDisclosure(nonShadowed)
 
 	b := &piBridgeServer{
 		socketPath:    strings.TrimSpace(socketPath),
 		pathMap:       pathMap,
 		token:         token,
-		tools:         toolMap,
-		specs:         specs,
+		tools:         make(map[string]actool.CoreTool, len(eagerTools)+2),
+		specs:         make([]piBridgeToolSpec, 0, len(eagerTools)+2),
 		toolCtx:       &actool.ToolContext{WorkingDir: runDir},
 		checkpointFn:  checkpointFn,
 		hooks:         hooks,
 		llmProxy:      llmProxy,
 		settleCh:      make(chan struct{}),
 		pendingWrites: make(map[string]piPendingWrite),
+	}
+	if disclosureGW != nil && disclosureGW.HasTools() {
+		disclosureGW.OnBeforeCall = func(ctx context.Context, toolName string, input json.RawMessage) (bool, string, json.RawMessage) {
+			if blocked, reason := b.settlementBlockReason(toolName, input); blocked {
+				return true, reason, nil
+			}
+			if b.hooks != nil {
+				return b.hooks.PreToolUse(ctx, canonicalPiHookToolName(toolName), input)
+			}
+			return false, "", nil
+		}
+		disclosureGW.OnAfterCall = func(ctx context.Context, toolName string, input json.RawMessage, output string, isError bool) string {
+			if b.hooks != nil {
+				b.hooks.PostToolUse(ctx, canonicalPiHookToolName(toolName), input, []byte(output), isError)
+			}
+			if b.artifacts != nil {
+				if rec, ok := b.artifacts.Register(toolName, output, "", isError); ok {
+					return rec.ID
+				}
+			}
+			return ""
+		}
+		eagerTools = append(eagerTools, disclosureGW.GatewayTools()...)
+	}
+	for _, t := range eagerTools {
+		name := t.Name()
+		if _, dup := b.tools[name]; dup {
+			continue
+		}
+		b.tools[name] = t
+		schema := t.InputSchema()
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		b.specs = append(b.specs, piBridgeToolSpec{
+			Name:        name,
+			Description: t.Description(),
+			Parameters:  schema,
+		})
 	}
 
 	mux := http.NewServeMux()

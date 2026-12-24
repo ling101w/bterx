@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/notify"
 )
 
 const (
@@ -321,6 +323,12 @@ func (s *Server) proxyReconnectTick() {
 			v.ReconnectLastError = err
 		})
 		log.Printf("[proxy] reconnect attempt %d/%d failed: %s", attempt, max, err)
+		if exhausted {
+			tid, _ := strconv.ParseInt(t.ID, 10, 64)
+			s.EnqueueOperationalNotify(s.ctx, notify.EventProxyExhausted, tid, "high",
+				fmt.Sprintf("任务 #%s 出口代理重连已耗尽", t.ID),
+				fmt.Sprintf("连续重连 %d/%d 次失败，任务保持暂停等待人工排查代理：%s", attempt, max, err))
+		}
 	}
 }
 

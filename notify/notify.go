@@ -25,7 +25,46 @@ const (
 const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
+	EventApprovalPending      = "approval_pending"
+	EventCoordinatorPaused    = "coordinator_paused"
+	EventTaskCompleted        = "task_completed"
+	EventTaskTimeout          = "task_timeout"
+	EventProxyExhausted       = "proxy_exhausted"
+	EventMonitorChange        = "monitor_change"
 )
+
+// IsOperationalEvent reports whether kind is a non-finding operational alert
+// (human approval wait, coordinator failure pause, task terminal, proxy failure,
+// or continuous monitor change).
+func IsOperationalEvent(kind string) bool {
+	switch kind {
+	case EventApprovalPending, EventCoordinatorPaused, EventTaskCompleted,
+		EventTaskTimeout, EventProxyExhausted, EventMonitorChange:
+		return true
+	default:
+		return false
+	}
+}
+
+// OperationalEventLabel returns a concise Chinese label for operational events.
+func OperationalEventLabel(kind string) string {
+	switch kind {
+	case EventApprovalPending:
+		return "⏳ 等待人工审批"
+	case EventCoordinatorPaused:
+		return "🛑 协调者失败暂停"
+	case EventTaskCompleted:
+		return "✅ 任务已完成"
+	case EventTaskTimeout:
+		return "⌛ 任务已超时"
+	case EventProxyExhausted:
+		return "⚠️ 代理池全部失效"
+	case EventMonitorChange:
+		return "🔔 持续监控发现变更"
+	default:
+		return kind
+	}
+}
 
 // InitKind 是 config 里为空的 kind 的兜底值。
 const InitKind = KindDingTalk

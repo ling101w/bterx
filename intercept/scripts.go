@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -490,23 +488,4 @@ func readScriptWithPending(path string, pending map[string][]byte) ([]byte, bool
 	}
 	raw, err := readScript(path)
 	return raw, false, err
-}
-
-func readScript(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("不是普通文件")
-	}
-	if info.Size() > maxReviewScriptBytes {
-		return nil, fmt.Errorf("脚本超过完整快照限制（1 MiB）")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxReviewScriptBytes+1))
 }

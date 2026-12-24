@@ -1,18 +1,18 @@
 # BTERX 系统架构设计（当前实现）
 
-> **权威性声明**：本文件严格描述当前基线（`design-v2.7`）的真实运行架构与源码落点；历史演进与取舍原因单独维护在 `design/decisions/` 与 `design/changes/` 中。
+> **权威性声明**：本文件严格描述当前基线（`design-v2.8`）的真实运行架构与源码落点；历史演进与取舍原因单独维护在 `design/decisions/` 与 `design/changes/` 中。
 
 ## 1. 整体架构图
 
 ```mermaid
 flowchart TD
-    User["用户 / WebUI (Next.js embedui)"] --> API["HTTP Server & Manager<br/>server/server.go · server/manager.go"]
+    User["用户 / WebUI (Next.js embedui + Co-Pilot SRC 工作台)"] --> API["HTTP Server & Manager<br/>server/server.go · server/src_workbench_api.go"]
     API --> Goals["目标拆解 Goals<br/>parse_scope_targets / batch_import_scope<br/>agent/goals.go"]
-    Goals --> PG[("PostgreSQL 黑板<br/>探索图 · 资产台账 · 物料库 · 活动轨迹")]
+    Goals --> PG[("PostgreSQL 黑板 & SRC 台账<br/>探索图 · 资产 · 密封身份 · 覆盖率 · 脏对象 · 记忆 · 报告版本 · 监控")]
 
-    API --> Engine["任务引擎 Engine<br/>server/engine.go"]
+    API --> Engine["任务引擎 Engine<br/>server/engine.go · server/monitors.go"]
     Engine --> QGate{"Quiet Gate + 内存探针<br/>progress / budget / anomaly<br/>server/supervisor_probe.go"}
-    QGate -->|状态跃迁 / 异常 / 闹钟| Planner["Planner（统一任务指挥官）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
+    QGate -->|状态跃迁 / 异常 / 闹钟| Planner["Planner（统一任务指挥官 · INV-001 零执行）<br/>agent/planner.go · planner_policy.go · planner_memo.go"]
     Planner -->|add_intent / steer / kill / escalate| Engine
     Planner -->|三段滚动备忘| Memo[("<taskDir>/PLANNER_MEMO.md")]
     Planner -->|核对 confirmed 证据 -> prove_goal| Engine
@@ -27,16 +27,19 @@ flowchart TD
     Planner --> LLM
     Compactor --> LLM
 
-    Pi -->|PreToolUse / PostToolUse 桥接| Guard["Guard + Intercept/Judge<br/>guard/ · intercept/"]
-    Guard --> Tools["原生命令行/文件工具 + 黑板/资产/物料/KB 工具<br/>agent/tools.go · tools_insert.go · kb_query.go"]
+    Pi -->|PreToolUse / PostToolUse + 渐进式工具披露网关| Guard["Guard + Intercept/Judge + ToolDisclosureGateway<br/>guard/ · intercept/ · agent/tool_disclosure.go"]
+    Guard --> Tools["核心黑板/JS-SourceMap/资产工具 + 6子域懒加载 SRC 工具<br/>agent/src_tools.go · http_send.go · openapi_ingest.go · graphql_grpc.go"]
     Tools --> PG
     Tools --> LocalFiles[("<taskDir>/briefs/asset_<id>.md<br/><taskDir>/i<id>/ (脚本产物 + .tool-results/)")]
-    Tools -. "全量录包(默认) 或 bterx-capture" .-> MITM["MITM 流量录制与归档<br/>traffic/"]
+    Tools -. "透明身份/加签注入 + 归档前脱敏" .-> MITM["MITM 流量录制 · 身份加签 Hook · WS/SSE 探测<br/>traffic/ · vault/"]
+    Tools -. "原生 HTTP/DNS 外带回调" .-> OAST["原生 OAST 管理器<br/>oast/oast.go"]
+    API -. "14 源离线/在线资产摄取" .-> Conn["统一连接器层<br/>connectors/"]
+    Engine -. "6 类运维告警 + 漏洞推送" .-> Notify["统一通知出站<br/>notify/ · server/notifier.go"]
 
     PG -. "≥6新confirmed事实 & 10m冷却" .-> Dreamer["后台 Dreamer 只读拼图<br/>server/dreamer.go · agent/dreamer.go"]
     Dreamer -. "原文引用校验 -> dreamer_advice" .-> Engine
 
-    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 纯Go验真器<br/>evidence/verifier.go · traffic/identity_diff.go"]
+    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 8模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
 ```
 
 ## 2. 主循环时序图
@@ -109,11 +112,19 @@ stateDiagram-v2
 | `agent/planner.go`, `agent/planner_policy.go`, `agent/planner_memo.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook、三段滚动备忘与 `PARKED:` 唤醒 | `plannerDefaultTmpl`, `plannerToolNames`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | `agent/commander.go` | 全局态势分层视图、跨资产线索抽取、墓碑汇总、防幻觉写门禁 | `buildLayeredChainView`, `extractCrossAssetClues`, `classifyFactInitialState` |
 | `agent/worker.go`, `agent/worker_pi.go`, `agent/worker_container.go`, `agent/budget.go` | Worker 双运行时、可选每任务轻量容器与 UDS 桥接、路径映射、工具次数预算主控与压缩检查点 | `Worker.execute`, `executeWithPi`, `TaskContainerManager`, `startPiBridgeServerWithSocket`, `IntentToolCallBudget` |
-| `agent/advisory_lookup.go`, `agent/recon_tools.go` | 宿主机共享只读 CVE 版本区间检索、批量 HTTP 指纹探活入库与静态前端 JS 路由提取 | `NewCVELookupTool`, `BuildAdvisoryIndex`, `NewReconProbeTool`, `NewJSExtractTool` |
-| `server/finding_verifier.go` | 异步两段式漏洞筛查（同源去重 + `verify_poc` + 6 步证伪 Agent）、`Reporter` 确认门禁与 `verifier_chain_hint`/`verifier_disproved` 回写 Planner | `EnqueueFindingVerification`, `fastScreenFinding`, `runSemanticFindingVerifier` |
-| `agent/asset_brief.go` | 同资产跨轮 Markdown 简报（含目录产物清单）与第 2 轮起换面提醒 | `LoadAssetBrief`, `AppendAssetBrief`, `RenderAssetPivotDirective`, `RecordIntentAssetBriefs` |
+| `agent/advisory_lookup.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go` | 宿主机共享只读 CVE 版本区间检索、批量 HTTP 指纹探活入库、前端构建清单探测、SourceMap 还原与依赖包离线 CVE 联动 | `NewCVELookupTool`, `BuildAdvisoryIndex`, `NewReconProbeTool`, `NewJSExtractToolWithWorkDir` |
+| `agent/tool_disclosure.go`, `agent/src_tools.go`, `agent/http_send.go`, `agent/openapi_ingest.go`, `agent/graphql_grpc.go`, `agent/refusal_guard.go` | 混合渐进式工具披露网关（`bterx_tools_discover`/`bterx_tools_call`，6 个 SRC 子域，含全套 `INV-006` 护栏）、托管单步发包、OpenAPI 影子 API 差分、GraphQL/gRPC BFLA 矩阵与 LLM 拒答单次澄清状态机 | `NewToolDisclosureGateway`, `PartitionToolsForDisclosure`, `NewWorkerSRCTools`, `ExecuteManagedHTTPSend`, `CompareOpenAPIWithTraffic`, `BuildGraphQLGRPCBFLAMatrix`, `RefusalAuditGuard` |
+| `vault/` | AES-256-GCM 密封多身份保险箱（Cookie 域/路径/过期匹配 + RFC 6238 TOTP）、声明式 + 纯 Go `goja` 沙箱动态加签器、401/403 单飞重登配方 | `LoadOrCreateKeyring`, `SessionJar`, `RequestMutator`, `ExecuteLoginRecipe`, `ReauthTracker` |
+| `oast/` | 原生 Go OAST 外带回调管理器（内嵌 HTTP/1.x + UDP DNS 监听器、HMAC-SHA256 关联令牌、迟到回调标记） | `Manager`, `Allocate`, `Poll`, `IngestExternalCallback` |
+| `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |
+| `server/finding_verifier.go`, `server/src_workbench_api.go`, `server/monitors.go` | 异步两段式漏洞筛查、30+ Co-Pilot SRC 工作台 API（含双向 SSE 焦点同步与脱敏诊断日志 `.tar.gz` 打包）、去噪差分持续 ASM 监控引擎 | `EnqueueFindingVerification`, `registerV28SRCWorkbenchRoutes`, `RunAssetMonitorOnce`, `ComputeDenoisedMonitorDiff` |
+| `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产跨轮 Markdown 简报与换面提醒、0 字节/自报产物拒绝拦截 | `LoadAssetBrief`, `RenderAssetPivotDirective`, `ArtifactRegistry.VerifyIDs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
-| `evidence/verifier.go`, `traffic/` | 纯 Go 确定性验真器、跨身份响应比对、MITM 录包 | `Verifier.Verify`, `IdentityDiff` |
-| `guard/`, `intercept/` | 目录与目标范围守卫、静态命令分析、模型 Judge 审查 | `Guard`, `Interceptor` |
-| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置存储 | `db/schema.sql`, `ExplorationStore`, `AssetStore` |
+| `evidence/verifier.go`, `evidence/verifier_oob.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 8 模式纯 Go 确定性验真器（含 `oob_callback`）、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |
+| `traffic/` | MITM 录包与归档前脱敏、透明 `X-Bterx-Identity`/`X-Bterx-Mutator` 注入 Hook、去噪 JSON 结构多身份差分、WebSocket/SSE 帧与断线重放探测 | `SetProxyTransformHook`, `CompareJSONStructurally`, `RunActiveIdentityDiff`, `ProbeProtocolStream` |
+| `report/` | 报告冻结前领域证据契约检查、6 套国内外 SRC/赏金模板、Fail-Closed 认证与敏感词脱敏、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP 与抗解压炸弹 `.tar.zst` 团队交接包 | `LintFindingForFreeze`, `RenderFindingTemplate`, `RedactReportFailClosed`, `BuildFindingDOCX`, `ExportHandoffArchive`, `ImportHandoffArchive` |
+| `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |
+| `guard/`, `intercept/` | 目录与目标范围守卫、TOCTOU-safe (`O_NOFOLLOW` + `(dev,ino)`) 脚本读取、静态命令分析、模型 Judge 审查与待审批通知回调 | `Guard`, `Interceptor`, `SetOnPending` |
+| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 13 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、报告版本、提交反馈、建议/待办、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
+| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）与漏洞详情页 SRC 交付与评分面板 | `SrcWorkbenchTab`, `FindingSrcDeliveryPanel`, `srcWorkbenchApi` |

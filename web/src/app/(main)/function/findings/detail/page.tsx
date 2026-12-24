@@ -13,6 +13,7 @@ import { FindingAutoChat } from "@/components/finding-auto-chat";
 import { FindingPythonPocCard } from "@/components/finding-python-poc-card";
 import { FindingReproductionPanel } from "@/components/finding-reproduction-panel";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import { FindingSrcDeliveryPanel } from "@/components/finding-src-delivery-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { FindingVerificationBadge, FindingVerificationCard } from "@/components/finding-verification-badge";
 import { Markdown } from "@/components/markdown";
@@ -207,6 +208,7 @@ function FindingDetailInner() {
         </div>
         <TabsList>
           <TabsTrigger value="overview">概览</TabsTrigger>
+          <TabsTrigger value="src-delivery">SRC 交付与评分</TabsTrigger>
           <TabsTrigger value="lineage">链路图</TabsTrigger>
         </TabsList>
       </header>
@@ -418,6 +420,11 @@ function FindingDetailInner() {
               />
             </div>
           </div>
+        </TabsContent>
+
+        {/* SRC 交付与评分：CVSS 3.1 / 冻结契约 / 6 套模板 / Fail-Closed 脱敏导出 / 提交与反馈台账 */}
+        <TabsContent value="src-delivery" className="mt-0">
+          <FindingSrcDeliveryPanel finding={finding} trafficDetails={trafficDetails} onUpdated={load} />
         </TabsContent>
 
         {/* 链路图：从任务初始节点回溯到本漏洞节点的攻击链路 */}

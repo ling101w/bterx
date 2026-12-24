@@ -87,6 +87,7 @@ type jsExtractAccumulator struct {
 	secretHints    []jsSecretHint
 	sourceMapURLs  map[string]bool
 	chunks         map[string]bool
+	baseURLs       map[string]bool
 	fetched        []string
 	blocked        []string
 	errors         []string
@@ -103,6 +104,7 @@ func newJSExtractAccumulator() *jsExtractAccumulator {
 		secretSeen:    make(map[string]bool),
 		sourceMapURLs: make(map[string]bool),
 		chunks:        make(map[string]bool),
+		baseURLs:      make(map[string]bool),
 	}
 }
 
@@ -138,11 +140,16 @@ func maskSecretPreview(raw string) string {
 
 // NewJSExtractTool constructs a read-only static endpoint, GraphQL, sourcemap,
 // and secret-hint extractor powered by pure-Go JavaScript AST parsing
-// (github.com/tdewolff/parse/v2/js). Every fetched URL, redirect hop, script,
-// async chunk, and sourcemap is validated against the task's asset gate first.
+// (github.com/tdewolff/parse/v2/js).
 func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) actool.CoreTool {
+	return NewJSExtractToolWithWorkDir(as, taskID, "", proxyFn)
+}
+
+// NewJSExtractToolWithWorkDir enables automatic SourceMap package.json ->
+// offline CVE advisory lookup against workDir's host-shared advisory catalog.
+func NewJSExtractToolWithWorkDir(as *db.AssetStore, taskID int64, workDir string, proxyFn func() string) actool.CoreTool {
 	return readTool(JSExtractToolName,
-		"基于纯 Go JS AST 解析器的前端路由/接口/GraphQL/SourceMap/泄露线索提取工具（最多 10 个入口 URL）：自动校验每跳资产拦截闸门，并发抓取 HTML 内联脚本、<script src> 与同源 Webpack/Vite/Next.js 异步 chunk，精准还原模板字符串 `${var}/api/...` 与字符串拼接路径，输出去重 API 端点、外部 URL、GraphQL 操作名、参数名、公开配置键、SourceMap 可达性与脱敏敏感凭据线索。",
+		"基于纯 Go JS AST 解析器的前端路由/接口/GraphQL/tRPC/构建清单/SourceMap 解包与依赖 CVE 线索提取工具（最多 10 个入口 URL）：自动探测 10 类构建清单，按业务优先/Vendor 滞后双队列抓取脚本与异步 chunk，跨包回填 baseURL，自动解包可达 .js.map 提取源码路由与 package.json 并匹配离线 CVE 索引。",
 		obj(map[string]any{
 			"urls": map[string]any{
 				"type":        "array",
@@ -151,7 +158,7 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 			},
 			"follow_scripts": map[string]any{
 				"type":        "boolean",
-				"description": "可选：是否自动并发抓取关联 <script src> 及同源异步 chunk（默认 true）",
+				"description": "可选：是否自动并发抓取关联 <script src>、构建清单与同源异步 chunk（默认 true）",
 			},
 			"max_bundles": map[string]any{
 				"type":        "integer",
@@ -160,6 +167,14 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 			"check_sourcemaps": map[string]any{
 				"type":        "boolean",
 				"description": "可选：发现 sourceMappingURL 时是否做 HEAD 可达性检查（默认 true，最多查 8 个）",
+			},
+			"unpack_sourcemaps": map[string]any{
+				"type":        "boolean",
+				"description": "可选：可达 .js.map 时是否自动解包源码提取路由与 package.json 并匹配离线 CVE（默认 true）",
+			},
+			"auto_insert_assets": map[string]any{
+				"type":        "boolean",
+				"description": "可选：是否将提取到的端点自动去重写入任务 assets 台账（默认 false）",
 			},
 			"headers": map[string]any{
 				"type":                 "object",
@@ -173,12 +188,14 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 		}, "urls"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				URLs            []string          `json:"urls"`
-				FollowScripts   *bool             `json:"follow_scripts"`
-				MaxBundles      int               `json:"max_bundles"`
-				CheckSourceMaps *bool             `json:"check_sourcemaps"`
-				Headers         map[string]string `json:"headers"`
-				Cookie          string            `json:"cookie"`
+				URLs             []string          `json:"urls"`
+				FollowScripts    *bool             `json:"follow_scripts"`
+				MaxBundles       int               `json:"max_bundles"`
+				CheckSourceMaps  *bool             `json:"check_sourcemaps"`
+				UnpackSourceMaps *bool             `json:"unpack_sourcemaps"`
+				AutoInsertAssets bool              `json:"auto_insert_assets"`
+				Headers          map[string]string `json:"headers"`
+				Cookie           string            `json:"cookie"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid js_extract input: %v", err)), nil
@@ -191,6 +208,7 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 			}
 			follow := a.FollowScripts == nil || *a.FollowScripts
 			checkMaps := a.CheckSourceMaps == nil || *a.CheckSourceMaps
+			unpackMaps := a.UnpackSourceMaps == nil || *a.UnpackSourceMaps
 			maxBundles := a.MaxBundles
 			if maxBundles <= 0 {
 				maxBundles = jsExtractDefaultBundles
@@ -207,15 +225,41 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 			acc := newJSExtractAccumulator()
 			seenMu := sync.Mutex{}
 			seenURLs := make(map[string]bool)
-			var bundleQueue []string
+			queuedSet := make(map[string]bool)
+			var bizQueue []string
+			var vendorQueue []string
 
 			queueBundle := func(raw string) {
 				seenMu.Lock()
 				defer seenMu.Unlock()
-				if len(bundleQueue) >= maxBundles || seenURLs[raw] {
+				if seenURLs[raw] || queuedSet[raw] {
 					return
 				}
-				bundleQueue = append(bundleQueue, raw)
+				if len(bizQueue)+len(vendorQueue) >= maxBundles*2 {
+					return
+				}
+				queuedSet[raw] = true
+				if isVendorBundleURL(raw) {
+					vendorQueue = append(vendorQueue, raw)
+				} else {
+					bizQueue = append(bizQueue, raw)
+				}
+			}
+
+			drainQueue := func(limit int) []string {
+				seenMu.Lock()
+				defer seenMu.Unlock()
+				out := make([]string, 0, minInt(limit, len(bizQueue)+len(vendorQueue)))
+				// Business chunks ALWAYS drain before vendor chunks.
+				for len(bizQueue) > 0 && len(out) < limit {
+					out = append(out, bizQueue[0])
+					bizQueue = bizQueue[1:]
+				}
+				for len(vendorQueue) > 0 && len(out) < limit {
+					out = append(out, vendorQueue[0])
+					vendorQueue = vendorQueue[1:]
+				}
+				return out
 			}
 
 			fetchOne := func(rawURL string, allowDiscover bool) {
@@ -290,6 +334,7 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 					extractHTMLAndInlineJS(text, finalURL, acc, follow && allowDiscover, queueBundle)
 				} else {
 					analyzeJSContent(bodyBytes, text, finalURL, acc, follow && allowDiscover, queueBundle)
+					extractTRPCAndBaseURLs(text, acc)
 				}
 			}
 
@@ -318,32 +363,52 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 
 			runPool(a.URLs, true)
 
-			// Stage 2: Fetch discovered <script src> and modulepreload bundles concurrently,
-			// allowing discovery of same-origin async chunks.
-			seenMu.Lock()
-			stage2 := append([]string(nil), bundleQueue...)
-			bundleQueue = nil
-			seenMu.Unlock()
+			// Stage 1b: Probe build manifests on the first entry origin (Vite/Next/Nuxt/Webpack).
+			var manifestsFound []string
+			if follow && len(a.URLs) > 0 {
+				if firstNorm, err := normalizeTargetURL(a.URLs[0]); err == nil {
+					if firstU, uerr := url.Parse(firstNorm); uerr == nil {
+						mURLs, mBundles := discoverBuildManifestBundles(ctx, firstU, client, as, taskID, a.Headers, a.Cookie)
+						manifestsFound = mURLs
+						for _, mb := range mBundles {
+							queueBundle(mb)
+						}
+					}
+				}
+			}
+
+			// Stage 2: Fetch discovered <script src>, modulepreload, and manifest bundles
+			// (business chunks first, vendor chunks second).
+			stage2 := drainQueue(maxBundles)
 			runPool(stage2, true)
 
 			// Stage 3: Fetch newly discovered async chunks (capped by remaining budget).
-			seenMu.Lock()
-			stage3 := append([]string(nil), bundleQueue...)
-			seenMu.Unlock()
 			remaining := maxBundles - len(stage2)
-			if remaining > 0 && len(stage3) > 0 {
-				if len(stage3) > remaining {
-					stage3 = stage3[:remaining]
-				}
+			if remaining > 0 {
+				stage3 := drainQueue(remaining)
 				runPool(stage3, false)
 			}
 
-			// Optional: Probe discovered sourceMappingURLs via gated HEAD.
-			var sourceMaps []jsSourceMapInfo
+			// Cross-bundle baseURL backfill for unambiguous single client prefix.
+			backfillCrossBundleEndpoints(acc)
+
+			// Optional: Probe discovered sourceMappingURLs via gated HEAD, and unpack
+			// accessible sourcemaps into verified endpoints + package.json -> CVE matches.
+			var (
+				sourceMaps        []jsSourceMapInfo
+				sourcemapVerified []string
+				pkgObservations   []jsPkgObservation
+				cveMatches        []jsCVEMatchHint
+			)
 			mapCandidates := sortedCappedKeys(acc.sourceMapURLs, jsExtractMaxSourceMaps)
 			if len(mapCandidates) > 0 {
 				if checkMaps {
 					sourceMaps = checkSourceMapAvailability(ctx, mapCandidates, as, taskID, proxyURL, a.Headers, a.Cookie)
+					if unpackMaps {
+						sourcemapVerified, pkgObservations, cveMatches = unpackAccessibleSourceMaps(
+							ctx, sourceMaps, as, taskID, workDir, proxyURL, a.Headers, a.Cookie, acc,
+						)
+					}
 				} else {
 					for _, mu := range mapCandidates {
 						sourceMaps = append(sourceMaps, jsSourceMapInfo{URL: mu})
@@ -351,24 +416,35 @@ func NewJSExtractTool(as *db.AssetStore, taskID int64, proxyFn func() string) ac
 				}
 			}
 
+			endpoints := sortedCappedKeys(acc.endpoints, jsExtractMaxItemsPerCat)
+			insertedAssets := 0
+			if a.AutoInsertAssets && as != nil {
+				insertedAssets = autoInsertJSEndpointAssets(as, taskID, a.URLs, endpoints)
+			}
+
 			sort.Strings(acc.fetched)
 			sort.Strings(acc.blocked)
 			sort.Strings(acc.errors)
 
 			respObj := map[string]any{
-				"fetched_count":    len(acc.fetched),
-				"fetched_urls":     acc.fetched,
-				"ast_parsed_count": acc.astParsedCount,
-				"endpoints":        sortedCappedKeys(acc.endpoints, jsExtractMaxItemsPerCat),
-				"external_urls":    sortedCappedKeys(acc.externalURLs, 40),
-				"graphql_ops":      sortedCappedKeys(acc.graphqlOps, 40),
-				"params":           sortedCappedKeys(acc.params, jsExtractMaxItemsPerCat),
-				"config_keys":      sortedCappedKeys(acc.configKeys, 40),
-				"chunks":           sortedCappedKeys(acc.chunks, 30),
-				"secret_hints":     acc.secretHints,
-				"sourcemaps":       sourceMaps,
-				"blocked_urls":     acc.blocked,
-				"errors":           acc.errors,
+				"fetched_count":               len(acc.fetched),
+				"fetched_urls":                acc.fetched,
+				"ast_parsed_count":            acc.astParsedCount,
+				"build_manifests":             manifestsFound,
+				"endpoints":                   endpoints,
+				"sourcemap_verified_endpoints": sourcemapVerified,
+				"external_urls":               sortedCappedKeys(acc.externalURLs, 40),
+				"graphql_ops":                 sortedCappedKeys(acc.graphqlOps, 40),
+				"params":                      sortedCappedKeys(acc.params, jsExtractMaxItemsPerCat),
+				"config_keys":                 sortedCappedKeys(acc.configKeys, 40),
+				"chunks":                      sortedCappedKeys(acc.chunks, 30),
+				"secret_hints":                acc.secretHints,
+				"sourcemaps":                  sourceMaps,
+				"package_observations":        pkgObservations,
+				"cve_matches":                 cveMatches,
+				"auto_inserted_assets":        insertedAssets,
+				"blocked_urls":                acc.blocked,
+				"errors":                      acc.errors,
 			}
 			return jsonResult(respObj)
 		})

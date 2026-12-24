@@ -1,0 +1,639 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/oast"
+	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/vault"
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// SRCToolDeps injects host-owned dependencies for Worker-only v2.8 SRC tools.
+// All tools returned by NewWorkerSRCTools belong to secondary progressive
+// disclosure sub-domains (see SubdomainForTool), so they never bloat eager
+// Worker prompts and are strictly excluded from Planner (INV-001).
+type SRCToolDeps struct {
+	PG             *db.DB
+	Keyring        *vault.Keyring
+	OAST           *oast.Manager
+	TaskID         int64
+	ProxyAddrFn    func() string
+	ResolveJar     func(ctx context.Context, contextID string) (*vault.SessionJar, error)
+	ResolveMutator func(ctx context.Context, mutatorID string) (*vault.RequestMutator, error)
+	SaveJar        func(ctx context.Context, contextID string, jar *vault.SessionJar)
+}
+
+// NewWorkerSRCTools builds the secondary SRC tool suite for Worker agents.
+func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
+	var tools []actool.CoreTool
+
+	// 1. traffic-exploit: managed http_send + synchronized race_probe + OAST
+	tools = append(tools, NewHTTPSendTool(HTTPSendDeps{
+		ProxyURL: deps.ProxyAddrFn,
+		ResolveIdentity: func(contextID string) (*vault.SessionJar, error) {
+			if deps.ResolveJar == nil {
+				return nil, fmt.Errorf("identity vault unavailable")
+			}
+			return deps.ResolveJar(context.Background(), contextID)
+		},
+		SaveIdentity: func(contextID string, jar *vault.SessionJar) {
+			if deps.SaveJar != nil {
+				deps.SaveJar(context.Background(), contextID, jar)
+			}
+		},
+		ResolveMutator: func(mutatorID string) (*vault.RequestMutator, error) {
+			if deps.ResolveMutator == nil {
+				return nil, fmt.Errorf("mutator vault unavailable")
+			}
+			return deps.ResolveMutator(context.Background(), mutatorID)
+		},
+	}))
+	tools = append(tools, newRaceProbeTool(deps))
+	if deps.OAST != nil {
+		tools = append(tools, newOASTAllocateTool(deps), newOASTPollTool(deps))
+	}
+
+	// 2. identity: zero-secret identity list + live multi-identity diff
+	if deps.PG != nil {
+		tools = append(tools, newIdentityListTool(deps), newIdentityDiffTool(deps))
+		// 3. coverage-objects: coverage audit/record + live object lease/restore
+		tools = append(tools,
+			newCoverageAuditTool(deps),
+			newCoverageRecordTool(deps),
+			newObjectLeaseAcquireTool(deps),
+			newObjectLeaseRestoreTool(deps),
+		)
+		// 4. memory-intel: persistent company/project memory (INV-008 reference_only)
+		tools = append(tools, newProjectMemoryReadTool(deps), newProjectMemorySaveTool(deps))
+	}
+
+	// 5. reports-retest: deterministic FIRST CVSS 3.1 calculator
+	tools = append(tools, newCVSSEvaluateTool())
+
+	return tools
+}
+
+func newRaceProbeTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "race_probe",
+		Description: "执行真实并发竞态窗口探测（HTTP/1.1 预连末字节同步屏障或 HTTP/2 单连接同步屏障），返回去噪响应聚类结果。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"method":            map[string]any{"type": "string", "description": "HTTP 方法，默认 POST"},
+				"url":               map[string]any{"type": "string", "description": "目标完整 URL"},
+				"headers":           map[string]any{"type": "object", "description": "自定义请求头"},
+				"body":              map[string]any{"type": "string", "description": "请求体"},
+				"concurrency":       map[string]any{"type": "integer", "description": "并发槽位数（2..20，默认 5）"},
+				"prefer_http2":      map[string]any{"type": "boolean", "description": "优先尝试 HTTP/2 单连接同步屏障"},
+				"identity_context":  map[string]any{"type": "string", "description": "密封身份上下文名（可选）"},
+				"mutator_id":        map[string]any{"type": "string", "description": "动态加签器 ID（可选）"},
+				"per_slot_mutator":  map[string]any{"type": "boolean", "description": "是否为每个并发槽位独立签发 nonce/timestamp"},
+				"timeout_seconds":   map[string]any{"type": "integer", "description": "单次探测超时秒数"},
+			},
+			"required": []any{"url"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Method          string            `json:"method"`
+				URL             string            `json:"url"`
+				Headers         map[string]string `json:"headers"`
+				Body            string            `json:"body"`
+				Concurrency     int               `json:"concurrency"`
+				PreferHTTP2     bool              `json:"prefer_http2"`
+				IdentityContext string            `json:"identity_context"`
+				MutatorID       string            `json:"mutator_id"`
+				PerSlotMutator  bool              `json:"per_slot_mutator"`
+				TimeoutSeconds  int               `json:"timeout_seconds"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid race_probe args: " + err.Error()), nil
+			}
+			spec := evidence.RaceProbeSpec{
+				Method:         args.Method,
+				URL:            args.URL,
+				Headers:        args.Headers,
+				Body:           args.Body,
+				Concurrency:    args.Concurrency,
+				PreferHTTP2:    args.PreferHTTP2,
+				PerSlotMutator: args.PerSlotMutator,
+				TimeoutSeconds: args.TimeoutSeconds,
+			}
+			if strings.TrimSpace(args.IdentityContext) != "" && deps.ResolveJar != nil {
+				jar, err := deps.ResolveJar(ctx, args.IdentityContext)
+				if err != nil {
+					return actool.Errorf("resolve identity failed: " + err.Error()), nil
+				}
+				spec.IdentityID = args.IdentityContext
+				spec.Identity = jar
+			}
+			if strings.TrimSpace(args.MutatorID) != "" && deps.ResolveMutator != nil {
+				mut, err := deps.ResolveMutator(ctx, args.MutatorID)
+				if err != nil {
+					return actool.Errorf("resolve mutator failed: " + err.Error()), nil
+				}
+				spec.Mutator = mut
+			}
+			res, err := evidence.RunRaceProbe(ctx, spec)
+			if err != nil {
+				return actool.Errorf("race_probe failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newOASTAllocateTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "oast_allocate",
+		Description: "申请带 HMAC 关联令牌的原生 OAST 外带回调地址（支持 HTTP / DNS），用于盲测外带验证。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"label":   map[string]any{"type": "string", "description": "探测标签，例如 blind-ssrf-avatar"},
+				"ttl_sec": map[string]any{"type": "integer", "description": "令牌有效期（秒），默认 3600"},
+			},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Label             string            `json:"label"`
+				TTLSec            int               `json:"ttl_sec"`
+				TriggerExchangeID string            `json:"trigger_exchange_id"`
+				Correlation       map[string]string `json:"correlation"`
+			}
+			if len(in) > 0 {
+				_ = json.Unmarshal(in, &args)
+			}
+			corr := args.Correlation
+			if strings.TrimSpace(args.Label) != "" {
+				if corr == nil {
+					corr = map[string]string{}
+				}
+				corr["label"] = strings.TrimSpace(args.Label)
+			}
+			alloc := deps.OAST.Allocate(deps.TaskID, time.Duration(args.TTLSec)*time.Second, args.TriggerExchangeID, corr)
+			b, _ := json.MarshalIndent(alloc, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newOASTPollTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "oast_poll",
+		Description: "按 OAST token 轮询已收到的外带 DNS/HTTP 回调事件。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"token":   map[string]any{"type": "string", "description": "oast_allocate 返回的 token"},
+				"wait_ms": map[string]any{"type": "integer", "description": "最长等待毫秒数（默认 3000，上限 15000）"},
+			},
+			"required": []any{"token"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Token    string `json:"token"`
+				AfterSeq int64  `json:"after_seq"`
+				WaitMs   int    `json:"wait_ms"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid oast_poll args: " + err.Error()), nil
+			}
+			wait := time.Duration(args.WaitMs) * time.Millisecond
+			if wait <= 0 {
+				wait = 3 * time.Second
+			}
+			if wait > 15*time.Second {
+				wait = 15 * time.Second
+			}
+			events := deps.OAST.Poll(ctx, strings.TrimSpace(args.Token), args.AfterSeq, wait)
+			b, _ := json.MarshalIndent(map[string]any{
+				"token":       strings.TrimSpace(args.Token),
+				"event_count": len(events),
+				"events":      events,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newIdentityListTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "identity_list",
+		Description: "列出当前任务可用的密封多身份上下文元数据（仅 Cookie 数量/角色/租户/过期状态，零明文凭据）。",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			rows, err := deps.PG.ListTaskIdentities(ctx, deps.TaskID)
+			if err != nil {
+				return actool.Errorf("identity_list failed: " + err.Error()), nil
+			}
+			type safeRow struct {
+				ContextID          string `json:"context_id"`
+				Role               string `json:"role"`
+				Tenant             string `json:"tenant"`
+				AccountLabel       string `json:"account_label"`
+				HeaderDomain       string `json:"header_domain"`
+				CookieCount        int    `json:"cookie_count"`
+				ExpiredCookieCount int    `json:"expired_cookie_count"`
+				TOTPConfigured     bool   `json:"totp_configured"`
+				ProbeStatus        string `json:"probe_status"`
+			}
+			out := make([]safeRow, 0, len(rows))
+			for _, r := range rows {
+				out = append(out, safeRow{
+					ContextID:          r.ContextID,
+					Role:               r.Role,
+					Tenant:             r.Tenant,
+					AccountLabel:       r.AccountLabel,
+					HeaderDomain:       r.HeaderDomain,
+					CookieCount:        r.CookieCount,
+					ExpiredCookieCount: r.ExpiredCookieCount,
+					TOTPConfigured:     r.TOTPConfigured,
+					ProbeStatus:        r.ProbeStatus,
+				})
+			}
+			b, _ := json.MarshalIndent(map[string]any{"identities": out}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newIdentityDiffTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "identity_diff",
+		Description: "对同一接口跨多个密封身份（含 anonymous）执行主动重放，并输出去噪后的 JSON 结构差分与登录壳识别结果。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"method":          map[string]any{"type": "string", "description": "HTTP 方法，默认 GET"},
+				"url":             map[string]any{"type": "string", "description": "目标完整 URL"},
+				"headers":         map[string]any{"type": "object"},
+				"body":            map[string]any{"type": "string"},
+				"identities":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "身份上下文名列表，如 [\"anonymous\",\"userA\",\"userB\"]"},
+				"mutator_id":      map[string]any{"type": "string"},
+				"ignore_pointers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []any{"url", "identities"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Method         string            `json:"method"`
+				URL            string            `json:"url"`
+				Headers        map[string]string `json:"headers"`
+				Body           string            `json:"body"`
+				Identities     []string          `json:"identities"`
+				MutatorID      string            `json:"mutator_id"`
+				IgnorePointers []string          `json:"ignore_pointers"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid identity_diff args: " + err.Error()), nil
+			}
+			client := &http.Client{Timeout: 15 * time.Second}
+			if deps.ProxyAddrFn != nil {
+				if p := strings.TrimSpace(deps.ProxyAddrFn()); p != "" {
+					if pu, err := url.Parse(p); err == nil {
+						client.Transport = &http.Transport{Proxy: http.ProxyURL(pu)}
+					}
+				}
+			}
+			reqSpec := traffic.ActiveIdentityProbeRequest{
+				Method:         args.Method,
+				URL:            args.URL,
+				Headers:        args.Headers,
+				Body:           []byte(args.Body),
+				Identities:     args.Identities,
+				IgnorePointers: args.IgnorePointers,
+			}
+			if strings.TrimSpace(args.MutatorID) != "" && deps.ResolveMutator != nil {
+				mut, err := deps.ResolveMutator(ctx, args.MutatorID)
+				if err != nil {
+					return actool.Errorf("resolve mutator failed: " + err.Error()), nil
+				}
+				reqSpec.Mutator = mut
+			}
+			rep, err := traffic.RunActiveIdentityDiff(ctx, client, reqSpec, func(id string) (*vault.SessionJar, error) {
+				if deps.ResolveJar == nil {
+					return nil, fmt.Errorf("identity vault unavailable")
+				}
+				return deps.ResolveJar(ctx, id)
+			})
+			if err != nil {
+				return actool.Errorf("identity_diff failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newCoverageAuditTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "coverage_audit",
+		Description: "审计当前任务的细粒度接口/功能覆盖率（严格区分导入面与实测 verified 面，并提示低分母风险与环境阻塞项）。",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			rep, err := deps.PG.AuditTaskCoverage(ctx, deps.TaskID)
+			if err != nil {
+				return actool.Errorf("coverage_audit failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newCoverageRecordTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "coverage_record",
+		Description: "登记或更新一条攻击面覆盖率项（若标记 verified 必须附带实测 evidence_refs，纯导入流量自动降级为 claimed）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"method":         map[string]any{"type": "string"},
+				"route_template": map[string]any{"type": "string"},
+				"priority":       map[string]any{"type": "string", "enum": []any{"high", "medium", "low"}},
+				"state":          map[string]any{"type": "string", "enum": []any{"pending", "claimed", "verified", "blocked", "out_of_scope"}},
+				"source_kind":    map[string]any{"type": "string"},
+				"evidence_refs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"notes":          map[string]any{"type": "string"},
+			},
+			"required": []any{"route_template"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var item db.CoverageItem
+			if err := json.Unmarshal(in, &item); err != nil {
+				return actool.Errorf("invalid coverage_record args: " + err.Error()), nil
+			}
+			item.TaskID = deps.TaskID
+			if item.SourceKind == "" {
+				item.SourceKind = "live"
+			}
+			if err := deps.PG.UpsertCoverageItem(ctx, &item); err != nil {
+				return actool.Errorf("coverage_record failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(item, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newObjectLeaseAcquireTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "object_lease_acquire",
+		Description: "为跨身份状态修改测试申请活体业务对象互斥租约（返回单调 fencing_token 并快照修改前状态，避免多 Worker 污染同一对象）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"object_type":     map[string]any{"type": "string", "description": "业务对象类型，如 order / profile / project"},
+				"object_id":       map[string]any{"type": "string", "description": "业务对象主键"},
+				"owner_worker":    map[string]any{"type": "string"},
+				"ttl_sec":         map[string]any{"type": "integer", "description": "租约时长（秒），默认 900"},
+				"before_snapshot": map[string]any{"type": "object", "description": "修改前对象状态快照"},
+			},
+			"required": []any{"object_type", "object_id"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				ObjectType     string          `json:"object_type"`
+				ObjectID       string          `json:"object_id"`
+				OwnerWorker    string          `json:"owner_worker"`
+				TTLSec         int             `json:"ttl_sec"`
+				BeforeSnapshot json.RawMessage `json:"before_snapshot"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid object_lease_acquire args: " + err.Error()), nil
+			}
+			owner := strings.TrimSpace(args.OwnerWorker)
+			if owner == "" {
+				owner = "worker"
+			}
+			exp, err := deps.PG.AcquireObjectLease(ctx, deps.TaskID, args.ObjectType, args.ObjectID, owner, time.Duration(args.TTLSec)*time.Second, args.BeforeSnapshot)
+			if err != nil {
+				return actool.Errorf("object_lease_acquire failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(exp, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newObjectLeaseRestoreTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "object_lease_restore",
+		Description: "记录测试对象恢复/清理结果并释放互斥租约（报告冻结前要求所有脏对象已 restored 或显式 waived）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"object_type":    map[string]any{"type": "string"},
+				"object_id":      map[string]any{"type": "string"},
+				"fencing_token":  map[string]any{"type": "integer"},
+				"status":         map[string]any{"type": "string", "enum": []any{"restored", "waived", "not_applicable", "failed"}},
+				"note":           map[string]any{"type": "string"},
+				"waiver_reason":  map[string]any{"type": "string"},
+				"after_snapshot": map[string]any{"type": "object"},
+			},
+			"required": []any{"object_type", "object_id", "status"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				ObjectType    string          `json:"object_type"`
+				ObjectID      string          `json:"object_id"`
+				FencingToken  int64           `json:"fencing_token"`
+				Status        string          `json:"status"`
+				Note          string          `json:"note"`
+				WaiverReason  string          `json:"waiver_reason"`
+				AfterSnapshot json.RawMessage `json:"after_snapshot"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid object_lease_restore args: " + err.Error()), nil
+			}
+			if err := deps.PG.RestoreObjectExperiment(ctx, deps.TaskID, args.ObjectType, args.ObjectID, args.FencingToken, args.Status, args.Note, args.WaiverReason, args.AfterSnapshot); err != nil {
+				return actool.Errorf("object_lease_restore failed: " + err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf(`{"ok":true,"object_type":%q,"object_id":%q,"status":%q}`, args.ObjectType, args.ObjectID, args.Status)), nil
+		},
+	})
+}
+
+func newProjectMemoryReadTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "project_memory_read",
+		Description: "读取持久化项目/企业长期记忆（严格遵守 INV-008：仅作背景查证线索，不可替代当轮实测证据）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"scope_key": map[string]any{"type": "string", "description": "记忆作用域键，默认 task:<task_id>"},
+			},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				ScopeKey string `json:"scope_key"`
+			}
+			if len(in) > 0 {
+				_ = json.Unmarshal(in, &args)
+			}
+			key := strings.TrimSpace(args.ScopeKey)
+			if key == "" {
+				key = fmt.Sprintf("task:%d", deps.TaskID)
+			}
+			mem, err := deps.PG.GetProjectMemory(ctx, key)
+			if err != nil {
+				return actool.Errorf("project_memory_read failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"scope_key":      key,
+				"reference_only": true,
+				"epistemic_note": "历史长期记忆仅作线索参考（INV-008），禁止直接当作当前漏洞证明。",
+				"memory":         mem,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newProjectMemorySaveTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "project_memory_save",
+		Description: "追加或更新项目长期记忆（支持按行去重 append 与乐观锁 base_revision 校验，严禁写入明文凭据）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"scope_key":     map[string]any{"type": "string"},
+				"mode":          map[string]any{"type": "string", "enum": []any{"append", "replace"}},
+				"preferences":   map[string]any{"type": "string"},
+				"notes":         map[string]any{"type": "string"},
+				"base_revision": map[string]any{"type": "integer"},
+			},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				ScopeKey     string `json:"scope_key"`
+				Mode         string `json:"mode"`
+				Preferences  string `json:"preferences"`
+				Notes        string `json:"notes"`
+				BaseRevision int64  `json:"base_revision"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid project_memory_save args: " + err.Error()), nil
+			}
+			key := strings.TrimSpace(args.ScopeKey)
+			if key == "" {
+				key = fmt.Sprintf("task:%d", deps.TaskID)
+			}
+			mode := strings.TrimSpace(args.Mode)
+			if mode == "" {
+				mode = "append"
+			}
+			tid := deps.TaskID
+			mem, err := deps.PG.SaveProjectMemory(ctx, key, nil, &tid, mode, args.Preferences, args.Notes, "worker", args.BaseRevision)
+			if err != nil {
+				return actool.Errorf("project_memory_save failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(mem, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+func newCVSSEvaluateTool() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "cvss_evaluate",
+		Description: "按 FIRST CVSS 3.1 官方规范精确计算基础/时间/环境分并校验 8 项指标理由（防止模型心算偏差与越级夸大）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"vector":            map[string]any{"type": "string", "description": "CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:..."},
+				"metric_reasons":    map[string]any{"type": "object", "description": "8 项基础指标逐项理由映射（AV/AC/PR/UI/S/C/I/A）"},
+				"claimed_score":     map[string]any{"type": "number"},
+				"claimed_severity":  map[string]any{"type": "string"},
+				"evidence_status":   map[string]any{"type": "string", "enum": []any{"confirmed", "pending", "possible"}},
+			},
+			"required": []any{"vector", "metric_reasons"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Vector           string            `json:"vector"`
+				MetricReasons    map[string]string `json:"metric_reasons"`
+				ClaimedBaseScore *float64          `json:"claimed_base_score"`
+				EvidenceStatus   string            `json:"evidence_status"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid cvss_evaluate args: " + err.Error()), nil
+			}
+			res, err := evidence.EvaluateCVSS31(evidence.CVSSInput{
+				Vector:           args.Vector,
+				MetricReasons:    args.MetricReasons,
+				RequireReasons:   true,
+				ClaimedBaseScore: args.ClaimedBaseScore,
+			})
+			if err != nil {
+				return actool.Errorf("cvss_evaluate rejected: " + err.Error()), nil
+			}
+			eff := evidence.EffectiveSeverityCap(res.BaseScore, args.EvidenceStatus)
+			b, _ := json.MarshalIndent(map[string]any{
+				"cvss":      res,
+				"effective": eff,
+			}, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}

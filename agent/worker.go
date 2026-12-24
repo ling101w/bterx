@@ -93,6 +93,7 @@ type Worker struct {
 	skillDir      string       // optional host skill directory passed to native pi via --skill
 	verifier      *evidence.Verifier
 	containerMgr  *TaskContainerManager // optional lightweight per-task Docker container runtime for Pi workers
+	srcToolDeps   *SRCToolDeps          // optional host-owned v2.8 SRC tool suite (folded behind progressive disclosure)
 }
 
 func (w *Worker) SetConfigResolver(fn WorkerConfigResolver)   { w.cfgResolver = fn }
@@ -101,6 +102,7 @@ func (w *Worker) SetLLMProxy(h http.Handler)                  { w.llmProxy = h }
 func (w *Worker) SetSkillDir(dir string)                      { w.skillDir = strings.TrimSpace(dir) }
 func (w *Worker) SetVerifier(v *evidence.Verifier)            { w.verifier = v }
 func (w *Worker) SetContainerManager(m *TaskContainerManager) { w.containerMgr = m }
+func (w *Worker) SetSRCToolDeps(deps *SRCToolDeps)            { w.srcToolDeps = deps }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the
@@ -811,7 +813,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	tsx.SetWorkpadRunDir(runDir)
-	tsx.SetArtifactRegistry(NewArtifactRegistry(runDir))
+	artReg := NewArtifactRegistry(runDir)
+	tsx.SetArtifactRegistry(artReg)
 	workpad, _ := LoadWorkpad(runDir)
 	usePi := piWorkerEnabled() && w.cfgResolver != nil
 	terminalOnlyHandoff, escalateReason := intentTerminalOnlyHandoff(intent)
@@ -847,10 +850,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	base = append(base,
 		NewKBQueryToolWithScope(w.workDir, kbScope),
 		NewReconProbeTool(as, taskID, func() string { return egressAddr }),
-		NewJSExtractTool(as, taskID, func() string { return egressAddr }),
+		NewJSExtractToolWithWorkDir(as, taskID, w.workDir, func() string { return egressAddr }),
 	)
 	if ResolveAdvisoryIndexInfo(w.workDir).Ready {
 		base = append(base, NewCVELookupTool(w.workDir))
+	}
+	if w.srcToolDeps != nil {
+		depsCopy := *w.srcToolDeps
+		if depsCopy.TaskID <= 0 {
+			depsCopy.TaskID = taskID
+		}
+		if depsCopy.ProxyAddrFn == nil {
+			depsCopy.ProxyAddrFn = func() string { return egressAddr }
+		}
+		base = append(base, NewWorkerSRCTools(depsCopy)...)
 	}
 	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
@@ -941,11 +954,32 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
 	}
+	normaTools, normaGW := PartitionToolsForDisclosure(tools)
+	if normaGW != nil && normaGW.HasTools() {
+		normaGW.OnBeforeCall = func(ctx context.Context, toolName string, input json.RawMessage) (bool, string, json.RawMessage) {
+			if hooks != nil {
+				return hooks.PreToolUse(ctx, toolName, input)
+			}
+			return false, "", nil
+		}
+		normaGW.OnAfterCall = func(ctx context.Context, toolName string, input json.RawMessage, output string, isError bool) string {
+			if hooks != nil {
+				hooks.PostToolUse(ctx, toolName, input, []byte(output), isError)
+			}
+			if artReg != nil {
+				if rec, ok := artReg.Register(toolName, output, "", isError); ok {
+					return rec.ID
+				}
+			}
+			return ""
+		}
+		normaTools = append(normaTools, normaGW.GatewayTools()...)
+	}
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           append(tools, deepSeekTools(w.webSearch)...),
+		Tools:           append(normaTools, deepSeekTools(w.webSearch)...),
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,

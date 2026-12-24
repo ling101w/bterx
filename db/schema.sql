@@ -1713,3 +1713,227 @@ CREATE TABLE IF NOT EXISTS task_cleanup_jobs (
     completed_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_task_cleanup_due ON task_cleanup_jobs(next_attempt_at,id) WHERE state='pending';
+
+-- =====================================================================
+-- v2.8 Muteki SRC Absorption Modules (CVSS, Vault, Coverage, Objects,
+-- Project Memory, Versioned Reports, Workbench Suggestions/Todos, ASM Monitors)
+-- =====================================================================
+
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_score DOUBLE PRECISION;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_reasons JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cwe_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS strong_signature TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_strong_sig ON findings(strong_signature) WHERE strong_signature <> '';
+
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS conflicts JSONB NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS asset_observations (
+    id              BIGSERIAL PRIMARY KEY,
+    asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    task_id         BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    source_kind     TEXT NOT NULL DEFAULT 'probe',
+    manual          BOOLEAN NOT NULL DEFAULT false,
+    observed_fields JSONB NOT NULL DEFAULT '{}',
+    reason          TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_asset_observations_asset ON asset_observations(asset_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS task_identities (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    context_id           TEXT NOT NULL,
+    role                 TEXT NOT NULL DEFAULT '',
+    tenant               TEXT NOT NULL DEFAULT '',
+    account_label        TEXT NOT NULL DEFAULT '',
+    sealed_jar           TEXT NOT NULL DEFAULT '',
+    header_domain        TEXT NOT NULL DEFAULT '',
+    cookie_count         INTEGER NOT NULL DEFAULT 0,
+    expired_cookie_count INTEGER NOT NULL DEFAULT 0,
+    totp_configured      BOOLEAN NOT NULL DEFAULT false,
+    probe_status         TEXT NOT NULL DEFAULT 'unverified',
+    login_recipe         JSONB NOT NULL DEFAULT '{}',
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, context_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_identities_task ON task_identities(task_id);
+
+CREATE TABLE IF NOT EXISTS task_mutators (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    mutator_id     TEXT NOT NULL,
+    name           TEXT NOT NULL DEFAULT '',
+    mode           TEXT NOT NULL DEFAULT 'declarative',
+    config         JSONB NOT NULL DEFAULT '{}',
+    sealed_secrets TEXT NOT NULL DEFAULT '',
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, mutator_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_mutators_task ON task_mutators(task_id);
+
+CREATE TABLE IF NOT EXISTS coverage_items (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    item_key       TEXT NOT NULL,
+    method         TEXT NOT NULL DEFAULT 'GET',
+    route_template TEXT NOT NULL,
+    priority       TEXT NOT NULL DEFAULT 'medium',
+    state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','claimed','verified','not_applicable','blocked','failed')),
+    source_kind    TEXT NOT NULL DEFAULT 'derived',
+    evidence_refs  JSONB NOT NULL DEFAULT '[]',
+    notes          TEXT NOT NULL DEFAULT '',
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_items_task ON coverage_items(task_id, priority, state);
+
+CREATE TABLE IF NOT EXISTS target_blockers (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    blocker_key   TEXT NOT NULL,
+    category      TEXT NOT NULL DEFAULT 'environment',
+    summary       TEXT NOT NULL,
+    evidence_refs JSONB NOT NULL DEFAULT '[]',
+    resolved      BOOLEAN NOT NULL DEFAULT false,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at   TIMESTAMPTZ,
+    UNIQUE(task_id, blocker_key)
+);
+CREATE INDEX IF NOT EXISTS idx_target_blockers_task ON target_blockers(task_id) WHERE NOT resolved;
+
+CREATE TABLE IF NOT EXISTS object_experiments (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    finding_id         BIGINT REFERENCES findings(id) ON DELETE SET NULL,
+    object_type        TEXT NOT NULL,
+    object_id          TEXT NOT NULL,
+    owner_worker       TEXT NOT NULL DEFAULT '',
+    fencing_token      BIGINT NOT NULL DEFAULT 1,
+    lease_expires_at   TIMESTAMPTZ,
+    before_snapshot    JSONB NOT NULL DEFAULT '{}',
+    after_snapshot     JSONB NOT NULL DEFAULT '{}',
+    restoration_status TEXT NOT NULL DEFAULT 'active' CHECK (restoration_status IN ('active','restored','unrestored','waived','not_applicable')),
+    restoration_note   TEXT NOT NULL DEFAULT '',
+    waiver_reason      TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, object_type, object_id)
+);
+CREATE INDEX IF NOT EXISTS idx_object_experiments_task ON object_experiments(task_id, restoration_status);
+
+CREATE TABLE IF NOT EXISTS project_memories (
+    id          BIGSERIAL PRIMARY KEY,
+    scope_key   TEXT NOT NULL UNIQUE,
+    company_id  BIGINT REFERENCES companies(id) ON DELETE CASCADE,
+    task_id     BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    preferences TEXT NOT NULL DEFAULT '',
+    notes       TEXT NOT NULL DEFAULT '',
+    revision    BIGINT NOT NULL DEFAULT 1,
+    updated_by  TEXT NOT NULL DEFAULT '',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS finding_report_versions (
+    id               BIGSERIAL PRIMARY KEY,
+    finding_id       BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    version_seq      INTEGER NOT NULL,
+    template_id      TEXT NOT NULL DEFAULT 'generic-zh-v1',
+    state            TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','frozen')),
+    content_md       TEXT NOT NULL DEFAULT '',
+    canonical_json   JSONB NOT NULL DEFAULT '{}',
+    evidence_version BIGINT NOT NULL DEFAULT 0,
+    cvss_vector      TEXT NOT NULL DEFAULT '',
+    cvss_score       DOUBLE PRECISION,
+    frozen_at        TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(finding_id, version_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_report_versions_finding ON finding_report_versions(finding_id, version_seq DESC);
+
+CREATE TABLE IF NOT EXISTS finding_submissions (
+    id                BIGSERIAL PRIMARY KEY,
+    finding_id        BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    report_version_id BIGINT REFERENCES finding_report_versions(id) ON DELETE SET NULL,
+    platform          TEXT NOT NULL DEFAULT '',
+    external_id       TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'not_submitted',
+    bounty_amount     DOUBLE PRECISION NOT NULL DEFAULT 0,
+    bounty_currency   TEXT NOT NULL DEFAULT 'CNY',
+    notes             TEXT NOT NULL DEFAULT '',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_submissions_finding ON finding_submissions(finding_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS finding_platform_feedback (
+    id                   BIGSERIAL PRIMARY KEY,
+    finding_id           BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    kind                 TEXT NOT NULL DEFAULT 'general',
+    content              TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'unresolved' CHECK (status IN ('unresolved','answered')),
+    response_version_seq INTEGER NOT NULL DEFAULT 0,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_platform_feedback_finding ON finding_platform_feedback(finding_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS workbench_suggestions (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    turn_id     TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    rationale   TEXT NOT NULL DEFAULT '',
+    payload     JSONB NOT NULL DEFAULT '{}',
+    state       TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','accepted','dismissed')),
+    revision    BIGINT NOT NULL DEFAULT 1,
+    applied_ref TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_workbench_suggestions_task ON workbench_suggestions(task_id, state, id DESC);
+
+CREATE TABLE IF NOT EXISTS workbench_todos (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','done','blocked')),
+    priority   TEXT NOT NULL DEFAULT 'medium',
+    owner      TEXT NOT NULL DEFAULT '',
+    linked_ref TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_workbench_todos_task ON workbench_todos(task_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS asset_monitors (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name               TEXT NOT NULL,
+    connector_id       TEXT NOT NULL,
+    definition_version INTEGER NOT NULL DEFAULT 1,
+    definition_sig     TEXT NOT NULL DEFAULT '',
+    coverage_sig       TEXT NOT NULL DEFAULT '',
+    config             JSONB NOT NULL DEFAULT '{}',
+    denoise_rules      JSONB NOT NULL DEFAULT '{}',
+    interval_minutes   INTEGER NOT NULL DEFAULT 60,
+    state              TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','paused','blocked_unknown')),
+    last_baseline      JSONB NOT NULL DEFAULT '{}',
+    last_run_at        TIMESTAMPTZ,
+    next_run_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_asset_monitors_due ON asset_monitors(next_run_at) WHERE state='active';
+
+CREATE TABLE IF NOT EXISTS asset_monitor_runs (
+    id             BIGSERIAL PRIMARY KEY,
+    monitor_id     BIGINT NOT NULL REFERENCES asset_monitors(id) ON DELETE CASCADE,
+    dispatch_state TEXT NOT NULL DEFAULT 'dispatched',
+    comparable     BOOLEAN NOT NULL DEFAULT true,
+    raw_diff       JSONB NOT NULL DEFAULT '{}',
+    denoised_diff  JSONB NOT NULL DEFAULT '{}',
+    change_count   INTEGER NOT NULL DEFAULT 0,
+    error          TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_asset_monitor_runs_monitor ON asset_monitor_runs(monitor_id, id DESC);
