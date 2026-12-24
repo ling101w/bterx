@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/connectors"
 )
 
@@ -178,6 +179,20 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 	incomp := ComputeDenoisedMonitorDiff([]string{"a"}, []string{"b"}, "sig1", "sig2", "cov1", "cov1", MonitorDenoiseRules{})
 	if incomp.Comparable || incomp.IncomparableReason != "definition_changed" {
 		t.Fatalf("expected incomparable on definition change: %+v", incomp)
+	}
+
+	// 8. Verify Worker & Planner dynamic SRC workbench awareness indexes surface
+	// safe identity/coverage metadata without leaking plaintext cookies.
+	wIdx := agent.BuildWorkerSRCWorkbenchIndex(context.Background(), ts.workerSRCToolDeps(task.ID))
+	if !strings.Contains(wIdx, "user_a(member)") || !strings.Contains(wIdx, "bterx_tools_discover") {
+		t.Fatalf("expected worker SRC index to advertise configured identity and discovery gateway, got:\n%s", wIdx)
+	}
+	if strings.Contains(wIdx, "top_secret_cookie_value") || strings.Contains(wIdx, "secret_jwt_xyz") {
+		t.Fatalf("worker SRC index must NEVER leak plaintext secrets: %s", wIdx)
+	}
+	pSum := agent.BuildPlannerSRCWorkbenchSummary(context.Background(), ts.m.pg, task.ID)
+	if !strings.Contains(pSum, "user_a(member)") || !strings.Contains(pSum, "SRC 细粒度覆盖率") {
+		t.Fatalf("expected planner SRC summary to reflect configured identities & coverage, got:\n%s", pSum)
 	}
 	_ = connectors.ListManifests()
 }

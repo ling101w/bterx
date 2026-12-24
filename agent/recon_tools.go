@@ -640,6 +640,10 @@ func sortedCappedKeys(m map[string]bool, capN int) []string {
 // workerAvailableCLIHint returns a concise 1-line summary of pre-installed CLI
 // tools and wordlists directory so Worker does not waste early turns probing PATH.
 func workerAvailableCLIHint(workDir string, inContainer bool) string {
+	return workerAvailableCLIHintWithSRC(workDir, inContainer, false)
+}
+
+func workerAvailableCLIHintWithSRC(workDir string, inContainer, hasSRCTools bool) string {
 	candidates := []string{"curl", "python3", "jq", "rg", "httpx", "dnsx", "subfinder", "katana", "ffuf", "nmap"}
 	var present []string
 	if inContainer {
@@ -662,12 +666,15 @@ func workerAvailableCLIHint(workDir string, inContainer bool) string {
 	if wordlists != "" {
 		parts = append(parts, "精简词典目录: "+wordlists)
 	}
-	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST路由/GraphQL/泄露线索提取)"
+	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST/SourceMap路由与依赖CVE线索提取)"
 	if ResolveKnowledgeIndexInfo(workDir).Ready {
 		builtinDesc += ", kb_query(离线知识库检索)"
 	}
 	if ResolveAdvisoryIndexInfo(workDir).Ready {
 		builtinDesc += ", cve_lookup(离线组件版本检索)"
+	}
+	if hasSRCTools {
+		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/真并发竞态/OAST外带/覆盖率/脏对象租约/长期记忆/CVSS3.1)"
 	}
 	parts = append(parts, builtinDesc)
 	return "\n**工具箱速览**：" + strings.Join(parts, "；") + "。"

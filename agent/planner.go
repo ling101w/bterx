@@ -45,7 +45,8 @@ type Planner struct {
 	nonStreamingFn    func() bool   // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn      func() bool   // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int    // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor         *Compactor    // cold-node compaction (§7); nil = disabled
+	compactor         *Compactor                       // cold-node compaction (§7); nil = disabled
+	srcSummaryFn      func(ctx context.Context) string // read-only SRC workbench summary (INV-001)
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -98,6 +99,11 @@ func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
 
 // SetDreamerProposals wires latest read-only background synthesis leads into graph_overview.
 func (p *Planner) SetDreamerProposals(fn func() []DreamerProposal) { p.dreamerProposals = fn }
+
+// SetSRCSummaryProvider wires a read-only SRC workbench state summary (sealed
+// identity names, coverage gaps, dirty objects, pending human suggestions) into
+// Planner's situational turn while keeping Planner strictly zero-execution (INV-001).
+func (p *Planner) SetSRCSummaryProvider(fn func(ctx context.Context) string) { p.srcSummaryFn = fn }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
@@ -438,6 +444,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	startGraphSeq, _ := ts.GraphSeq()
 	situational := renderGraphOverview(plannerCompactOverview(tsx.graphOverviewData()))
+	if p.srcSummaryFn != nil {
+		if srcSum := strings.TrimSpace(p.srcSummaryFn(ctx)); srcSum != "" {
+			situational += "\n\n" + newDataEnvelope().wrap("src_workbench_state", srcSum)
+		}
+	}
 	if !policy.final {
 		situational = renderTriggers(ts, triggers) + situational
 	}

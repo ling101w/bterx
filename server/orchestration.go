@@ -41,6 +41,7 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
+	tools = append(tools, agent.NewCVSSEvaluateTool())
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
@@ -760,7 +761,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v17"
+	const flag = "src_planner_funnel_v18"
 	var disabledReviewers, deletedTools int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		if err := tx.AddAgentToToolBinding("planner", []string{
@@ -852,10 +853,28 @@ func (s *Server) seedSRCPlannerTools() {
 		}
 		// Verification & traffic-diff belong to downstream Finding agents (reporter / retester),
 		// keeping Workers focused on exploitation and fast finding ingestion.
-		if err := tx.AddAgentToToolBinding("reporter", []string{agent.VerifyPoCToolName, "diff_identity"}); err != nil {
+		cvssTool := agent.NewCVSSEvaluateTool()
+		if cvssSchema, err := json.Marshal(cvssTool.InputSchema()); err == nil {
+			if err := tx.SeedTool(cvssTool.Name(), cvssTool.Description(), cvssSchema, json.RawMessage(`["worker","mainagent","reporter","retester"]`)); err != nil {
+				return err
+			}
+			if err := tx.RefreshToolDefaults(cvssTool.Name(), cvssTool.Description(), cvssSchema); err != nil {
+				return err
+			}
+		}
+		if err := tx.AddAgentToToolBinding("reporter", []string{agent.VerifyPoCToolName, "diff_identity", cvssTool.Name()}); err != nil {
 			return err
 		}
-		if err := tx.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity"}); err != nil {
+		if err := tx.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity", cvssTool.Name()}); err != nil {
+			return err
+		}
+		if err := tx.AddAgentToToolBinding("worker", []string{cvssTool.Name()}); err != nil {
+			return err
+		}
+		if err := tx.AddAgentToToolBinding("mainagent", []string{cvssTool.Name()}); err != nil {
+			return err
+		}
+		if err := tx.RemoveAgentFromTool("planner", cvssTool.Name()); err != nil {
 			return err
 		}
 		if err := tx.RemoveAgentFromTool("worker", agent.VerifyPoCToolName); err != nil {

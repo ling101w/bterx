@@ -855,6 +855,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if ResolveAdvisoryIndexInfo(w.workDir).Ready {
 		base = append(base, NewCVELookupTool(w.workDir))
 	}
+	var activeSRCDeps *SRCToolDeps
 	if w.srcToolDeps != nil {
 		depsCopy := *w.srcToolDeps
 		if depsCopy.TaskID <= 0 {
@@ -863,6 +864,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		if depsCopy.ProxyAddrFn == nil {
 			depsCopy.ProxyAddrFn = func() string { return egressAddr }
 		}
+		activeSRCDeps = &depsCopy
 		base = append(base, NewWorkerSRCTools(depsCopy)...)
 	}
 	base = append(base, defaultToolsExcept()...)
@@ -885,7 +887,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		displayProxy = recordAddr
 	}
 	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir) +
-		workerAvailableCLIHint(w.workDir, w.containerMgr != nil && w.containerMgr.Enabled())
+		workerAvailableCLIHintWithSRC(w.workDir, w.containerMgr != nil && w.containerMgr.Enabled(), activeSRCDeps != nil)
 	if constraintText != "" {
 		sysBody += constraintText // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -944,6 +946,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if idxLine := buildWorkerResourceIndex(ctx, taskID, ts, briefAssetIDs); idxLine != "" {
 		sysBody += idxLine
+	}
+	if srcIdx := BuildWorkerSRCWorkbenchIndex(ctx, activeSRCDeps); srcIdx != "" {
+		sysBody += "\n\n" + workerEnv.wrap("src_workbench_index", srcIdx)
 	}
 	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；发现真实漏洞时优先直接 report_finding 入库（下游报告/复测 Agent 会接手流量整理与报告撰写）。若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)

@@ -285,7 +285,7 @@ export function SrcWorkbenchTab({
                         await srcWorkbenchApi.createSuggestion(taskId, {
                           kind: "next_probe",
                           title: newSugTitle.trim(),
-                          summary: newSugSummary.trim(),
+                          rationale: newSugSummary.trim(),
                         });
                         setNewSugTitle("");
                         setNewSugSummary("");
@@ -312,7 +312,7 @@ export function SrcWorkbenchTab({
                               {s.state}
                             </Badge>
                           </div>
-                          {s.summary && <p className="text-muted-foreground">{s.summary}</p>}
+                          {s.rationale && <p className="text-muted-foreground">{s.rationale}</p>}
                         </div>
                         {s.state === "pending" && (
                           <div className="flex shrink-0 gap-1">
@@ -322,7 +322,7 @@ export function SrcWorkbenchTab({
                               className="h-7 px-2 text-xs"
                               onClick={() =>
                                 void srcWorkbenchApi
-                                  .resolveSuggestion(taskId, s.id, { decision: "applied", base_revision: s.revision })
+                                  .resolveSuggestion(taskId, s.id, { decision: "accepted", base_revision: s.revision })
                                   .then(() => {
                                     toast.success("已采纳建议");
                                     void loadAll();
@@ -591,7 +591,7 @@ export function SrcWorkbenchTab({
               <AlertTriangleIcon className="size-4" />
               <AlertTitle>低分母覆盖率预警</AlertTitle>
               <AlertDescription>
-                当前总覆盖项仅 {coverage.total_items} 条，高比例可能失真；请先通过 OpenAPI / 流量 / JS 补全攻击面。
+                当前总覆盖项仅 {coverage.total} 条，高比例可能失真；请先通过 OpenAPI / 流量 / JS 补全攻击面。
               </AlertDescription>
             </Alert>
           )}
@@ -603,32 +603,32 @@ export function SrcWorkbenchTab({
                   细粒度攻击面覆盖率审计
                 </CardTitle>
                 <CardDescription>
-                  {coverage?.epistemic_guardrail ?? "严格区分导入流量(claimed)与实测证据(verified)，杜绝虚假覆盖率。"}
+                  {coverage?.verified_means ?? "严格区分导入流量(claimed)与实测证据(verified)，杜绝虚假覆盖率。"}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
                 {coverage && (
                   <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
                     <div className="rounded-md bg-muted/60 p-2 text-center">
-                      <div className="text-base font-semibold">{coverage.total_items}</div>
+                      <div className="text-base font-semibold">{coverage.total}</div>
                       <div className="text-[11px] text-muted-foreground">总面</div>
                     </div>
                     <div className="rounded-md bg-emerald-500/10 p-2 text-center">
                       <div className="text-base font-semibold text-emerald-700 dark:text-emerald-400">
-                        {coverage.verified_count}
+                        {coverage.verified}
                       </div>
                       <div className="text-[11px] text-muted-foreground">已实测</div>
                     </div>
                     <div className="rounded-md bg-blue-500/10 p-2 text-center">
-                      <div className="text-base font-semibold">{coverage.claimed_count}</div>
+                      <div className="text-base font-semibold">{coverage.claimed}</div>
                       <div className="text-[11px] text-muted-foreground">已认领/导入</div>
                     </div>
                     <div className="rounded-md bg-muted/60 p-2 text-center">
-                      <div className="text-base font-semibold">{coverage.pending_count}</div>
+                      <div className="text-base font-semibold">{coverage.pending}</div>
                       <div className="text-[11px] text-muted-foreground">待测</div>
                     </div>
                     <div className="rounded-md bg-amber-500/10 p-2 text-center">
-                      <div className="text-base font-semibold">{coverage.blocked_count}</div>
+                      <div className="text-base font-semibold">{coverage.blocked}</div>
                       <div className="text-[11px] text-muted-foreground">阻塞</div>
                     </div>
                     <div className="rounded-md bg-muted/60 p-2 text-center">
@@ -732,9 +732,9 @@ export function SrcWorkbenchTab({
                   </Button>
                 </div>
 
-                {coverage?.items && coverage.items.length > 0 && (
+                {coverage?.critical_unresolved_items && coverage.critical_unresolved_items.length > 0 && (
                   <div className="max-h-60 space-y-1 overflow-auto">
-                    {coverage.items.map((it) => (
+                    {coverage.critical_unresolved_items.map((it) => (
                       <div key={it.id} className="flex items-center justify-between rounded border px-2 py-1">
                         <div className="min-w-0 truncate font-mono">
                           <Badge variant="outline" className="mr-1.5 text-[10px]">

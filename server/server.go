@@ -232,6 +232,7 @@ type Server struct {
 	vaultKeyring      *vault.Keyring
 	oastMgr           *oast.Manager
 	connectorGuard    *connectors.DispatchGuard
+	workbenchFocus    sync.Map // taskID (int64) -> string (latest human UI "正在看" focus)
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.

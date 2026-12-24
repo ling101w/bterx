@@ -78,9 +78,194 @@ func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 	}
 
 	// 5. reports-retest: deterministic FIRST CVSS 3.1 calculator
-	tools = append(tools, newCVSSEvaluateTool())
+	tools = append(tools, NewCVSSEvaluateTool())
 
 	return tools
+}
+
+// NewCVSSEvaluateTool exposes the deterministic FIRST CVSS 3.1 evaluator tool
+// so Worker (via progressive disclosure), MainAgent, Reporter, and Retester
+// share one exact scoring implementation without hallucinated math.
+func NewCVSSEvaluateTool() actool.CoreTool {
+	return newCVSSEvaluateTool()
+}
+
+// NewMainAgentSRCTools returns compact read-only SRC workbench inspection tools
+// plus structured suggestion creation for the human-facing MainAgent chat.
+func NewMainAgentSRCTools(deps SRCToolDeps) []actool.CoreTool {
+	var tools []actool.CoreTool
+	if deps.PG != nil {
+		tools = append(tools,
+			newIdentityListTool(deps),
+			newCoverageAuditTool(deps),
+			newProjectMemoryReadTool(deps),
+			newWorkbenchCreateSuggestionTool(deps),
+		)
+	}
+	tools = append(tools, NewCVSSEvaluateTool())
+	return tools
+}
+
+func newWorkbenchCreateSuggestionTool(deps SRCToolDeps) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "workbench_create_suggestion",
+		Description: "向当前任务的 SRC 协同工作台建议收件箱推送一条结构化跟进建议（供操作员一键采纳或忽略）。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"kind":    map[string]any{"type": "string", "description": "建议类别，如 next_probe / auth_check / coverage_gap"},
+				"title":   map[string]any{"type": "string", "description": "简短建议标题"},
+				"summary": map[string]any{"type": "string", "description": "具体依据与建议动作"},
+			},
+			"required": []any{"title"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				Kind    string `json:"kind"`
+				Title   string `json:"title"`
+				Summary string `json:"summary"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid workbench_create_suggestion args: " + err.Error()), nil
+			}
+			if strings.TrimSpace(args.Title) == "" {
+				return actool.Errorf("title is required"), nil
+			}
+			kind := strings.TrimSpace(args.Kind)
+			if kind == "" {
+				kind = "next_probe"
+			}
+			sug := &db.WorkbenchSuggestion{
+				TaskID:    deps.TaskID,
+				Kind:      kind,
+				Title:     strings.TrimSpace(args.Title),
+				Rationale: strings.TrimSpace(args.Summary),
+			}
+			if err := deps.PG.CreateWorkbenchSuggestion(ctx, sug); err != nil {
+				return actool.Errorf("workbench_create_suggestion failed: " + err.Error()), nil
+			}
+			b, _ := json.MarshalIndent(sug, "", "  ")
+			return actool.Text(string(b)), nil
+		},
+	})
+}
+
+// BuildWorkerSRCWorkbenchIndex queries lightweight metadata from the task's SRC
+// workbench tables (zero plaintext secrets). Returns "" when nothing is
+// configured (0 token overhead); otherwise returns a crisp 1-line startup index
+// telling Worker what identities, mutators, coverage gaps, dirty objects,
+// long-term memory, and human suggestions are available via bterx_tools_discover.
+func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string {
+	if deps == nil || deps.PG == nil || deps.TaskID <= 0 {
+		return ""
+	}
+	var parts []string
+	if ids, err := deps.PG.ListTaskIdentities(ctx, deps.TaskID); err == nil && len(ids) > 0 {
+		names := make([]string, 0, min(len(ids), 6))
+		for i, r := range ids {
+			if i >= 6 {
+				break
+			}
+			if strings.TrimSpace(r.Role) != "" {
+				names = append(names, fmt.Sprintf("%s(%s)", r.ContextID, r.Role))
+			} else {
+				names = append(names, r.ContextID)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("已配 %d 个密封身份[%s]（可用 bterx_tools_call 调 identity_diff / http_send，或在录包代理请求头传 X-Bterx-Identity:%d:<id> 透明注入）",
+			len(ids), strings.Join(names, ","), deps.TaskID))
+	}
+	if muts, err := deps.PG.ListTaskMutators(ctx, deps.TaskID); err == nil && len(muts) > 0 {
+		names := make([]string, 0, min(len(muts), 4))
+		for i, m := range muts {
+			if i >= 4 {
+				break
+			}
+			names = append(names, fmt.Sprintf("%s(%s)", m.MutatorID, m.Mode))
+		}
+		parts = append(parts, fmt.Sprintf("已配 %d 个动态加签器[%s]（可传 mutator_id 或 X-Bterx-Mutator:%d:<id> 自动重算签名）",
+			len(muts), strings.Join(names, ","), deps.TaskID))
+	}
+	if cov, err := deps.PG.AuditTaskCoverage(ctx, deps.TaskID); err == nil && cov != nil && (cov.Total > 0 || len(cov.OpenBlockers) > 0) {
+		unverified := cov.Pending + cov.Claimed
+		parts = append(parts, fmt.Sprintf("攻击面覆盖率: 总 %d / 已实测 %d / 待测或仅导入 %d / 阻塞 %d（调 coverage_audit / coverage_record）",
+			cov.Total, cov.Verified, unverified, len(cov.OpenBlockers)))
+	}
+	if objs, err := deps.PG.ListUncleanedObjectExperiments(ctx, deps.TaskID); err == nil && len(objs) > 0 {
+		parts = append(parts, fmt.Sprintf("有 %d 个未清理活体测试对象（写修改类越权前调 object_lease_acquire，完结调 object_lease_restore）", len(objs)))
+	}
+	if mem, err := deps.PG.GetProjectMemory(ctx, fmt.Sprintf("task:%d", deps.TaskID)); err == nil && mem != nil && (strings.TrimSpace(mem.Preferences) != "" || strings.TrimSpace(mem.Notes) != "") {
+		parts = append(parts, fmt.Sprintf("存在项目长期记忆(rev %d，INV-008 reference_only，调 project_memory_read 按需查证)", mem.Revision))
+	}
+	if sugs, err := deps.PG.ListWorkbenchSuggestions(ctx, deps.TaskID, "pending"); err == nil && len(sugs) > 0 {
+		parts = append(parts, fmt.Sprintf("工作台有 %d 条待跟进人工/协同建议", len(sugs)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "SRC 工作台已配置以下实时上下文（通过 bterx_tools_discover → bterx_tools_call 取用，严禁编造或打印凭据明文）：\n- " + strings.Join(parts, "\n- ")
+}
+
+// BuildPlannerSRCWorkbenchSummary returns a compact, strictly read-only summary
+// of the task's SRC workbench state for Planner & MainAgent (INV-001 compliant,
+// zero execution tools, zero plaintext secrets, 0 chars when nothing is set).
+func BuildPlannerSRCWorkbenchSummary(ctx context.Context, pg *db.DB, taskID int64) string {
+	if pg == nil || taskID <= 0 {
+		return ""
+	}
+	var lines []string
+	if ids, err := pg.ListTaskIdentities(ctx, taskID); err == nil && len(ids) > 0 {
+		roles := make([]string, 0, min(len(ids), 6))
+		for i, r := range ids {
+			if i >= 6 {
+				break
+			}
+			if r.Role != "" {
+				roles = append(roles, fmt.Sprintf("%s(%s)", r.ContextID, r.Role))
+			} else {
+				roles = append(roles, r.ContextID)
+			}
+		}
+		lines = append(lines, fmt.Sprintf("密封多身份(%d): %s（派发越权/IDOR 意图时可明确让 Worker 使用对应 context_id 做 identity_diff）", len(ids), strings.Join(roles, ", ")))
+	}
+	if muts, err := pg.ListTaskMutators(ctx, taskID); err == nil && len(muts) > 0 {
+		names := make([]string, 0, min(len(muts), 4))
+		for i, m := range muts {
+			if i >= 4 {
+				break
+			}
+			names = append(names, m.MutatorID)
+		}
+		lines = append(lines, fmt.Sprintf("动态加签器(%d): %s", len(muts), strings.Join(names, ", ")))
+	}
+	if cov, err := pg.AuditTaskCoverage(ctx, taskID); err == nil && cov != nil && (cov.Total > 0 || len(cov.OpenBlockers) > 0) {
+		lines = append(lines, fmt.Sprintf("SRC 细粒度覆盖率: 总 %d · 已实测 %d (%.0f%%) · 未实测 %d · 阻塞项 %d",
+			cov.Total, cov.Verified, cov.VerifiedRatio*100, cov.Pending+cov.Claimed, len(cov.OpenBlockers)))
+	}
+	if objs, err := pg.ListUncleanedObjectExperiments(ctx, taskID); err == nil && len(objs) > 0 {
+		lines = append(lines, fmt.Sprintf("未清理测试对象: %d 个（收尾前提醒恢复或豁免）", len(objs)))
+	}
+	if sugs, err := pg.ListWorkbenchSuggestions(ctx, taskID, "pending"); err == nil && len(sugs) > 0 {
+		titles := make([]string, 0, min(len(sugs), 3))
+		for i, s := range sugs {
+			if i >= 3 {
+				break
+			}
+			titles = append(titles, s.Title)
+		}
+		lines = append(lines, fmt.Sprintf("待处理工作台建议(%d): %s", len(sugs), strings.Join(titles, " | ")))
+	}
+	if mem, err := pg.GetProjectMemory(ctx, fmt.Sprintf("task:%d", taskID)); err == nil && mem != nil && (strings.TrimSpace(mem.Preferences) != "" || strings.TrimSpace(mem.Notes) != "") {
+		lines = append(lines, fmt.Sprintf("存在项目长期记忆(rev %d，仅作线索参考)", mem.Revision))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "【SRC 协同工作台态势（只读元数据，供规划/协同参考）】\n- " + strings.Join(lines, "\n- ")
 }
 
 func newRaceProbeTool(deps SRCToolDeps) actool.CoreTool {

@@ -1,6 +1,6 @@
 # BTERX 当前运行状态与待办清单（STATE）
 
-- **当前开发基线**：`design-v2.8`（特性分支 `feat/v2.8-muteki-src-absorption`，基于 `design-v2.7.1` / `6a2f16b`，PG 迁移标志 `src_planner_funnel_v17`）
+- **当前开发基线**：`design-v2.8`（特性分支 `feat/v2.8-muteki-src-absorption`，基于 `design-v2.7.1` / `6a2f16b`，PG 迁移标志 `src_planner_funnel_v18`）
 - **最后更新**：2026-12-24
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -13,7 +13,7 @@
 | Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v28_test` 上 `go test -p 1 -race -count=1 ./...` 23/23 含测试包全绿（0 failures，0 data races）；新增关键写路径无静默 `_ =` 吞错 |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit && npm run build:static` 全绿通过 |
 | 嵌入式单二进制（`INV-012`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8' -o artex ./cmd/artex` 编译成功；临时启动实测 `/` 与 `/function/tasks/detail/` 均返回 HTTP `200` |
-| 本机 / 远端实例升级部署 | `尚未验证` | 当前改动位于独立分支 `feat/v2.8-muteki-src-absorption`，尚未部署替换本机 `8787` 或 `artex.nenuctf.pw` 线上实例 |
+| 本机 / 远端实例升级部署 | `预览实例已部署` | 蓝旭服务器已实现双入口并行：主入口 `https://artex.nenuctf.pw`（`18919`）保持原版 `design-v2.8.0-6a2f16b`；独立预览实例 `bterx-v28-src.service`（`18929`，独立克隆库 `bterx_v28_src_preview`）运行 `feat/v2.8-muteki-src-absorption` |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待合入并部署后执行端到端对照实测 |
 
 ## 2. 明确暂不引入项（项目负责人拍板）

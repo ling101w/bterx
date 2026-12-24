@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -34,6 +35,8 @@ type MainAgent struct {
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	srcContextFn    func(ctx context.Context) string       // optional live Co-Pilot focus & read-only SRC workbench snapshot
+	srcTools        []actool.CoreTool                      // optional compact read-only SRC tools + suggestion writer
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -83,6 +86,13 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
+// SetSRCContextProvider wires live Co-Pilot UI focus ("正在看") and read-only SRC
+// workbench metadata into MainAgent chat sessions (0 chars when empty).
+func (m *MainAgent) SetSRCContextProvider(fn func(ctx context.Context) string) { m.srcContextFn = fn }
+
+// SetSRCTools attaches read-only SRC workbench tools + suggestion writer to MainAgent.
+func (m *MainAgent) SetSRCTools(tools []actool.CoreTool) { m.srcTools = tools }
+
 // mainAgentDefaultTmpl is the built-in EDITABLE body (段 [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间
 // 产物输出规约 tail is code-owned (artifactSpec), appended after rendering.
@@ -129,12 +139,19 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetPlaybookDirs(m.workDir, mainDir)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
+	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), m.srcTools...)
+	base = append(base, actool.DefaultTools()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	sysPrompt := mainAgentSystem(goal, m.workDir, mainDir)
+	if m.srcContextFn != nil {
+		if snap := strings.TrimSpace(m.srcContextFn(ctx)); snap != "" {
+			sysPrompt += "\n\n" + newDataEnvelope().wrap("workbench_copilot_context", snap)
+		}
+	}
+	system, boundary := deferredSystem(sysPrompt, def)
 	proxyAddr := m.proxyAddr
 	if m.proxyAddrFn != nil {
 		proxyAddr = m.proxyAddrFn()

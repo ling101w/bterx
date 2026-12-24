@@ -191,19 +191,20 @@ export interface TargetBlocker {
 
 export interface CoverageAuditReport {
   task_id: number;
-  total_items: number;
-  verified_count: number;
-  claimed_count: number;
-  pending_count: number;
-  blocked_count: number;
-  out_of_scope_count: number;
+  status: string;
+  total: number;
+  applicable: number;
+  verified: number;
+  claimed: number;
+  pending: number;
+  blocked: number;
+  failed: number;
+  not_applicable: number;
   verified_coverage_ratio: number;
-  high_priority_total: number;
-  high_priority_verified: number;
   low_denominator_warning: boolean;
-  epistemic_guardrail: string;
-  items: CoverageItem[];
-  blockers: TargetBlocker[];
+  verified_means: string;
+  open_blockers?: TargetBlocker[];
+  critical_unresolved_items?: CoverageItem[];
 }
 
 export interface ObjectExperiment {
@@ -236,7 +237,7 @@ export interface WorkbenchSuggestion {
   task_id: number;
   kind: string;
   title: string;
-  summary: string;
+  rationale?: string;
   state: string;
   applied_ref: string;
   revision: number;

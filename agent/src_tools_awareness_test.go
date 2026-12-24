@@ -1,0 +1,29 @@
+package agent
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+func TestWorkerCLIHintSurfacesSRCDiscoveryGateway(t *testing.T) {
+	plain := workerAvailableCLIHint("", false)
+	if strings.Contains(plain, ToolsDiscoverToolName) {
+		t.Fatalf("expected plain hint to omit %s when SRC tools disabled", ToolsDiscoverToolName)
+	}
+	withSRC := workerAvailableCLIHintWithSRC("", false, true)
+	for _, want := range []string{ToolsDiscoverToolName, ToolsCallToolName, "OAST", "CVSS3.1"} {
+		if !strings.Contains(withSRC, want) {
+			t.Fatalf("expected %q in worker SRC hint, got:\n%s", want, withSRC)
+		}
+	}
+}
+
+func TestBuildSRCWorkbenchIndexesZeroWasteWhenUnconfigured(t *testing.T) {
+	if got := BuildWorkerSRCWorkbenchIndex(context.Background(), nil); got != "" {
+		t.Fatalf("expected empty worker index for nil deps, got %q", got)
+	}
+	if got := BuildPlannerSRCWorkbenchSummary(context.Background(), nil, 1); got != "" {
+		t.Fatalf("expected empty planner summary for nil pg, got %q", got)
+	}
+}

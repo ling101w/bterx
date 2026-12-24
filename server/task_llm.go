@@ -692,6 +692,11 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetDreamerProposals(func() []agent.DreamerProposal {
 		return s.engine.DreamerProposalsForTask(taskID)
 	})
+	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
+		pl.SetSRCSummaryProvider(func(ctx context.Context) string {
+			return agent.BuildPlannerSRCWorkbenchSummary(ctx, s.m.pg, tid)
+		})
+	}
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetProxyProvider(s.m.ProxyAddr)
 	pl.SetWebSearch(s.webSearchFor("planner"))
@@ -712,6 +717,21 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetProxyProvider(s.m.ProxyAddr)
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
+		main.SetSRCTools(agent.NewMainAgentSRCTools(*s.workerSRCToolDeps(tid)))
+		main.SetSRCContextProvider(func(ctx context.Context) string {
+			var parts []string
+			if v, ok := s.workbenchFocus.Load(tid); ok {
+				if fs, ok2 := v.(string); ok2 && strings.TrimSpace(fs) != "" {
+					parts = append(parts, "用户当前界面焦点（正在看）："+fs)
+				}
+			}
+			if sum := agent.BuildPlannerSRCWorkbenchSummary(ctx, s.m.pg, tid); sum != "" {
+				parts = append(parts, sum)
+			}
+			return strings.Join(parts, "\n")
+		})
+	}
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main, pinnedWorkers: map[int64]*agent.Worker{},

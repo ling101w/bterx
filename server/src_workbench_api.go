@@ -1366,6 +1366,11 @@ func (s *Server) v28WorkbenchFocus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload, _ := json.Marshal(req)
+	focusText := fmt.Sprintf("Tab=%s", strings.TrimSpace(req.Tab))
+	if strings.TrimSpace(req.RefKind) != "" || strings.TrimSpace(req.RefID) != "" {
+		focusText += fmt.Sprintf(" (%s:%s)", strings.TrimSpace(req.RefKind), strings.TrimSpace(req.RefID))
+	}
+	s.workbenchFocus.Store(taskID, focusText)
 	if s.engine != nil && s.engine.Broadcaster() != nil {
 		s.engine.Broadcaster().Publish(strconv.FormatInt(taskID, 10), db.Activity{
 			Kind:    "workbench_focus",
