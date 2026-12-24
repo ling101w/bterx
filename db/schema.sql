@@ -193,6 +193,8 @@ CREATE TABLE IF NOT EXISTS explorations (
 -- planner wakes and processes a round. Drives the ≥R cold-node debounce (measured in
 -- this exploration's own rounds, not global node ids or wall-clock).
 ALTER TABLE explorations ADD COLUMN IF NOT EXISTS round_no BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS graph_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS last_decided_seq BIGINT NOT NULL DEFAULT 0;
 DROP TRIGGER IF EXISTS trg_exp_upd ON explorations;
 CREATE TRIGGER trg_exp_upd BEFORE UPDATE ON explorations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -208,18 +210,20 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     owner          TEXT,
     blocked_reason TEXT,
     delete_reason  TEXT,
+    updated_seq    BIGINT NOT NULL DEFAULT 0,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at   TIMESTAMPTZ,
-    CONSTRAINT ck_node_kind CHECK (kind IN ('begin','goal','intent','fact','finding','hint','digest')),
+    CONSTRAINT ck_node_kind CHECK (kind IN ('begin','goal','intent','fact','dead_end','finding','hint','digest')),
     CONSTRAINT ck_node_state CHECK (
-        (kind='begin'   AND state IN ('open')) OR
-        (kind='intent'  AND state IN ('open','running','paused','done','blocked','exhausted','stopped','deleted')) OR
-        (kind='goal'    AND state IN ('open','met','abandoned')) OR
-        (kind='fact'    AND state IN ('confirmed','dismissed','origin','unverified','disputed','retracted')) OR
-        (kind='finding' AND state IN ('confirmed','dismissed')) OR
-        (kind='hint'    AND state IN ('active','consumed')) OR
-        (kind='digest'  AND state IN ('active','superseded'))
+        (kind='begin'    AND state IN ('open')) OR
+        (kind='intent'   AND state IN ('open','running','paused','done','blocked','exhausted','stopped','deleted')) OR
+        (kind='goal'     AND state IN ('open','met','abandoned')) OR
+        (kind='fact'     AND state IN ('confirmed','dismissed','origin','unverified','disputed','retracted','superseded')) OR
+        (kind='dead_end' AND state IN ('active','superseded')) OR
+        (kind='finding'  AND state IN ('confirmed','dismissed')) OR
+        (kind='hint'     AND state IN ('active','consumed')) OR
+        (kind='digest'   AND state IN ('active','superseded'))
     )
 );
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS blocked_reason TEXT;
@@ -230,22 +234,26 @@ ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT;
 -- a node most recently went from "has a live downstream branch" to none (NULL = hot).
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS content_version  INT    NOT NULL DEFAULT 0;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS cold_since_round BIGINT;
--- ck_node_kind: existing installs predate the 'digest' kind — recreate to allow it.
+-- Monotonic exploration graph sequence watermark stamped on every node creation/mutation
+-- so Planner receives active frontier + incremental delta (updated_seq > last_decided_seq).
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS updated_seq      BIGINT NOT NULL DEFAULT 0;
+-- ck_node_kind: existing installs predate 'digest' and 'dead_end' — recreate idempotently.
 DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid='exploration_nodes'::regclass
           AND conname='ck_node_kind'
-          AND pg_get_constraintdef(oid) NOT LIKE '%digest%'
+          AND (pg_get_constraintdef(oid) NOT LIKE '%digest%'
+               OR pg_get_constraintdef(oid) NOT LIKE '%dead_end%')
     ) THEN
         ALTER TABLE exploration_nodes DROP CONSTRAINT ck_node_kind;
         ALTER TABLE exploration_nodes ADD CONSTRAINT ck_node_kind
-            CHECK (kind IN ('begin','goal','intent','fact','finding','hint','digest'));
+            CHECK (kind IN ('begin','goal','intent','fact','dead_end','finding','hint','digest'));
     END IF;
 END $$;
--- ck_node_state: recreate when it lacks the 'paused' (older), 'superseded' (digest rev),
--- 'deleted' (intent soft-delete rev), or 'retracted' (supervisor fact verification rev) branches.
+-- ck_node_state: recreate when it lacks newer states ('paused', 'superseded' on fact,
+-- 'deleted', 'retracted', or the 'dead_end' branch).
 DO $$
 BEGIN
     IF EXISTS (
@@ -255,22 +263,25 @@ BEGIN
           AND (pg_get_constraintdef(oid) NOT LIKE '%paused%'
                OR pg_get_constraintdef(oid) NOT LIKE '%superseded%'
                OR pg_get_constraintdef(oid) NOT LIKE '%deleted%'
-               OR pg_get_constraintdef(oid) NOT LIKE '%retracted%')
+               OR pg_get_constraintdef(oid) NOT LIKE '%retracted%'
+               OR pg_get_constraintdef(oid) NOT LIKE '%dead_end%')
     ) THEN
         ALTER TABLE exploration_nodes DROP CONSTRAINT ck_node_state;
         ALTER TABLE exploration_nodes ADD CONSTRAINT ck_node_state CHECK (
-            (kind='begin'   AND state IN ('open')) OR
-            (kind='intent'  AND state IN ('open','running','paused','done','blocked','exhausted','stopped','deleted')) OR
-            (kind='goal'    AND state IN ('open','met','abandoned')) OR
-            (kind='fact'    AND state IN ('confirmed','dismissed','origin','unverified','disputed','retracted')) OR
-            (kind='finding' AND state IN ('confirmed','dismissed')) OR
-            (kind='hint'    AND state IN ('active','consumed')) OR
-            (kind='digest'  AND state IN ('active','superseded'))
+            (kind='begin'    AND state IN ('open')) OR
+            (kind='intent'   AND state IN ('open','running','paused','done','blocked','exhausted','stopped','deleted')) OR
+            (kind='goal'     AND state IN ('open','met','abandoned')) OR
+            (kind='fact'     AND state IN ('confirmed','dismissed','origin','unverified','disputed','retracted','superseded')) OR
+            (kind='dead_end' AND state IN ('active','superseded')) OR
+            (kind='finding'  AND state IN ('confirmed','dismissed')) OR
+            (kind='hint'     AND state IN ('active','consumed')) OR
+            (kind='digest'   AND state IN ('active','superseded'))
         );
     END IF;
 END $$;
-CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
-CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
+CREATE INDEX IF NOT EXISTS idx_expnodes_part        ON exploration_nodes(exploration_id, kind);
+CREATE INDEX IF NOT EXISTS idx_expnodes_updated_seq ON exploration_nodes(exploration_id, updated_seq DESC);
+CREATE INDEX IF NOT EXISTS idx_expnodes_frontier    ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
 CREATE TRIGGER trg_expnodes_upd BEFORE UPDATE ON exploration_nodes
@@ -284,23 +295,23 @@ CREATE TABLE IF NOT EXISTS exploration_edges (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (exploration_id, src_id, rel, dst_id),
     CONSTRAINT ck_edge_noself CHECK (src_id <> dst_id),
-    CONSTRAINT ck_edge_rel CHECK (rel IN ('spawns','derived_from','yields','proves','covers'))
+    CONSTRAINT ck_edge_rel CHECK (rel IN ('spawns','derived_from','yields','proves','covers','supersedes'))
 );
 CREATE INDEX IF NOT EXISTS idx_expedges_src ON exploration_edges(src_id, rel);
 CREATE INDEX IF NOT EXISTS idx_expedges_dst ON exploration_edges(dst_id, rel);
--- cold-digest (§1): the 'covers' relation (digest→member) postdates shipped installs,
--- whose rel CHECK is an inline auto-named constraint. Find and recreate it as ck_edge_rel.
+-- Ensure ck_edge_rel covers both 'covers' and 'supersedes' on upgraded installs.
 DO $$
 DECLARE cname text;
 BEGIN
     SELECT conname INTO cname FROM pg_constraint
      WHERE conrelid='exploration_edges'::regclass AND contype='c'
        AND pg_get_constraintdef(oid) LIKE '%rel%'
-       AND pg_get_constraintdef(oid) NOT LIKE '%covers%';
+       AND (pg_get_constraintdef(oid) NOT LIKE '%covers%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%supersedes%');
     IF cname IS NOT NULL THEN
         EXECUTE 'ALTER TABLE exploration_edges DROP CONSTRAINT '||quote_ident(cname);
         ALTER TABLE exploration_edges ADD CONSTRAINT ck_edge_rel
-            CHECK (rel IN ('spawns','derived_from','yields','proves','covers'));
+            CHECK (rel IN ('spawns','derived_from','yields','proves','covers','supersedes'));
     END IF;
 END $$;
 

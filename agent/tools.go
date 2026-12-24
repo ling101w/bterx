@@ -53,6 +53,18 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		if rs, ok := p["run_seconds"]; ok && rs != nil {
 			m["run_seconds"] = rs
 		}
+		if ck, ok := p["coverage_key"].(string); ok && ck != "" {
+			m["coverage_key"] = ck
+		}
+		if eo, ok := p["expected_observable"].(string); ok && eo != "" {
+			m["expected_observable"] = truncateRunes(eo, 100)
+		}
+		if sc, ok := p["stop_condition"].(string); ok && sc != "" {
+			m["stop_condition"] = truncateRunes(sc, 100)
+		}
+		if rf, ok := p["reopened_from"]; ok && rf != nil {
+			m["reopened_from"] = rf
+		}
 		out = append(out, m)
 	}
 	return out
@@ -612,6 +624,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	const recentFactsCap = 20
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	var retractedFacts []map[string]any
+	var supersededFacts []map[string]any
 	for _, n := range factNodes {
 		if isAssetTriagePayload(n.Payload) {
 			continue // Planner 语义评级节点直出在 chain_view.value_tier，不占 recent_facts 窗口
@@ -630,6 +643,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				retractedFacts = append(retractedFacts, rm)
 			}
 			continue // 已撤回的假事实不进入 recent_facts，仅在 retracted_facts 留墓碑防重踩
+		}
+		if n.State == db.StateFactSuperseded {
+			if len(supersededFacts) < 6 {
+				sm := compactNode(n)
+				var fp map[string]any
+				if json.Unmarshal(n.Payload, &fp) == nil {
+					if by := fp["superseded_by"]; by != nil {
+						sm["superseded_by"] = by
+					}
+					if reason, _ := fp["superseded_reason"].(string); reason != "" {
+						sm["reason"] = truncateRunes(reason, 140)
+					}
+				}
+				supersededFacts = append(supersededFacts, sm)
+			}
+			continue // 已被新证据替换的旧事实不污染正向活跃事实列表
 		}
 		if len(recentFacts) >= recentFactsCap {
 			continue
@@ -663,6 +692,77 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["recent_facts"] = recentFacts
 	if len(retractedFacts) > 0 {
 		out["retracted_facts"] = retractedFacts
+	}
+	if len(supersededFacts) > 0 {
+		out["superseded_facts"] = supersededFacts
+	}
+	// Bounded dead-ends isolated from positive facts so negative exclusions never
+	// pollute positive primitives or get referenced as positive parent_ids.
+	if deadEnds, derr := t.ts.ListByKind(db.KindDeadEnd, 100); derr == nil && len(deadEnds) > 0 {
+		activeDeadEnds := make([]map[string]any, 0, 12)
+		for _, n := range deadEnds {
+			if n == nil || n.State != db.StateDeadEndActive {
+				continue
+			}
+			var dp map[string]any
+			_ = json.Unmarshal(n.Payload, &dp)
+			entry := map[string]any{
+				"id":           n.ID,
+				"coverage_key": dp["coverage_key"],
+				"tested_scope": truncateRunes(fmt.Sprint(dp["tested_scope"]), 120),
+				"observed":     truncateRunes(fmt.Sprint(dp["observed"]), 120),
+			}
+			if from := factFrom[n.ID]; from > 0 {
+				entry["from_intent"] = from
+			}
+			activeDeadEnds = append(activeDeadEnds, entry)
+			if len(activeDeadEnds) >= 12 {
+				break
+			}
+		}
+		if len(activeDeadEnds) > 0 {
+			out["dead_ends"] = activeDeadEnds
+		}
+	}
+	// Monotonic graph watermark + incremental delta since last Planner decision.
+	if gseq, err := t.ts.GraphSeq(); err == nil {
+		lastSeq, _ := t.ts.LastDecidedSeq()
+		out["graph_seq"] = gseq
+		out["last_decided_seq"] = lastSeq
+		if gseq > lastSeq {
+			if changed, derr := t.ts.ListNodesUpdatedAfter(lastSeq, 25); derr == nil && len(changed) > 0 {
+				delta := make([]map[string]any, 0, len(changed))
+				for _, cn := range changed {
+					if cn == nil || cn.Kind == db.KindDigest {
+						continue
+					}
+					dm := map[string]any{
+						"id":          cn.ID,
+						"kind":        cn.Kind,
+						"state":       cn.State,
+						"updated_seq": cn.UpdatedSeq,
+					}
+					var cp map[string]any
+					if json.Unmarshal(cn.Payload, &cp) == nil {
+						if sm, ok := cp["summary"].(string); ok && sm != "" {
+							dm["summary"] = truncateRunes(sm, 120)
+						} else if txt, ok := cp["text"].(string); ok && txt != "" {
+							dm["summary"] = truncateRunes(txt, 120)
+						}
+						if ck, ok := cp["coverage_key"].(string); ok && ck != "" {
+							dm["coverage_key"] = ck
+						}
+					}
+					delta = append(delta, dm)
+				}
+				if len(delta) > 0 {
+					out["delta_since_last_decision"] = delta
+				}
+			}
+		}
+	}
+	if barren, berr := t.ts.ComputeBarrenStreak(); berr == nil && (barren.BarrenStreak > 0 || len(barren.HighImpactRootFacts) > 0) {
+		out["stagnation"] = barren
 	}
 	// L1 分层探索链路视图：按主资产/分支归拢活跃意图、漏洞、近期事实、跨资产关联与墓碑，
 	// 并为悬空高价值线索（含近期未测资产）预留固定配额，避免被老分支挤掉。
@@ -1379,20 +1479,24 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary         string            `json:"summary"`
-	AssetIDs        []json.RawMessage `json:"asset_ids"`
-	ParentIDs       []json.RawMessage `json:"parent_ids"`
-	Priority        int               `json:"priority"`
-	PinnedProfileID json.RawMessage   `json:"pinned_profile_id"`
-	ModelReason     string            `json:"model_reason"`
-	BudgetTier      string            `json:"budget_tier"`
-	RunSeconds      json.RawMessage   `json:"run_seconds"`
-	Lane            string            `json:"lane"`
-	HostLock        *bool             `json:"host_lock"`
-	TargetHost      string            `json:"target_host"`
-	ToolBudget      json.RawMessage   `json:"tool_budget"`
-	CheckInMinutes  json.RawMessage   `json:"check_in_minutes"`
-	IdempotencyKey  string            `json:"idempotency_key"`
+	Summary            string            `json:"summary"`
+	AssetIDs           []json.RawMessage `json:"asset_ids"`
+	ParentIDs          []json.RawMessage `json:"parent_ids"`
+	Priority           int               `json:"priority"`
+	PinnedProfileID    json.RawMessage   `json:"pinned_profile_id"`
+	ModelReason        string            `json:"model_reason"`
+	BudgetTier         string            `json:"budget_tier"`
+	RunSeconds         json.RawMessage   `json:"run_seconds"`
+	Lane               string            `json:"lane"`
+	HostLock           *bool             `json:"host_lock"`
+	TargetHost         string            `json:"target_host"`
+	ToolBudget         json.RawMessage   `json:"tool_budget"`
+	CheckInMinutes     json.RawMessage   `json:"check_in_minutes"`
+	IdempotencyKey     string            `json:"idempotency_key"`
+	CoverageKey        string            `json:"coverage_key"`
+	ExpectedObservable string            `json:"expected_observable"`
+	StopCondition      string            `json:"stop_condition"`
+	ReopenReason       string            `json:"reopen_reason"`
 }
 
 // intentDedupSignature computes a stable deduplication signature for active
@@ -1423,43 +1527,81 @@ func intentDedupSignature(summary string, assetIDs []int64, idempotencyKey strin
 	return b.String()
 }
 
-func (t *ToolSet) findDuplicateActiveIntent(summary string, anchors []int64, idempotencyKey string) int64 {
+// checkDuplicateCoverageIntent enforces full-lifecycle coverage deduplication:
+//   - Active states (open/running/paused): returns existing intent ID cleanly.
+//   - Concluded states (done/blocked) matching the same coverage_key (or
+//     idempotency_key): rejects re-dispatch unless the caller provides both a
+//     non-empty reopen_reason AND at least one NEW upstream parent_id not
+//     already present on the prior intent (returning reopenedFromID).
+func (t *ToolSet) checkDuplicateCoverageIntent(summary string, anchors []int64, idempotencyKey, coverageKey, reopenReason string, newParents []int64) (activeDupID int64, reopenedFromID int64, err error) {
 	if t.ts == nil {
-		return 0
+		return 0, 0, nil
 	}
 	wantSig := intentDedupSignature(summary, anchors, idempotencyKey)
-	if wantSig == "" {
-		return 0
+	wantCov := normalizeCoverageKey(coverageKey)
+	wantIdem := strings.ToLower(strings.TrimSpace(idempotencyKey))
+	if wantSig == "" && wantCov == "" {
+		return 0, 0, nil
 	}
-	existing, err := t.ts.ListByKind(db.KindIntent, 200)
-	if err != nil {
-		return 0
+	existing, listErr := t.ts.ListByKind(db.KindIntent, 300)
+	if listErr != nil {
+		return 0, 0, nil
 	}
+	var finishedMatch *db.Node
 	for _, n := range existing {
 		if n == nil {
-			continue
-		}
-		switch n.State {
-		case "open", "running", "paused":
-		default:
 			continue
 		}
 		var p struct {
 			Summary        string            `json:"summary"`
 			AssetIDs       []json.RawMessage `json:"asset_ids"`
 			IdempotencyKey string            `json:"idempotency_key"`
+			CoverageKey    string            `json:"coverage_key"`
 		}
 		if json.Unmarshal(n.Payload, &p) != nil {
 			continue
 		}
-		if idempotencyKey != "" && strings.EqualFold(strings.TrimSpace(p.IdempotencyKey), strings.TrimSpace(idempotencyKey)) {
-			return n.ID
-		}
-		if intentDedupSignature(p.Summary, dedupInt64(pidList(p.AssetIDs)), p.IdempotencyKey) == wantSig {
-			return n.ID
+		pCov := normalizeCoverageKey(p.CoverageKey)
+		pIdem := strings.ToLower(strings.TrimSpace(p.IdempotencyKey))
+		sameCoverage := (wantCov != "" && pCov != "" && pCov == wantCov) ||
+			(wantIdem != "" && pIdem != "" && pIdem == wantIdem)
+		sameSig := wantSig != "" && intentDedupSignature(p.Summary, dedupInt64(pidList(p.AssetIDs)), p.IdempotencyKey) == wantSig
+
+		switch n.State {
+		case "open", "running", "paused":
+			if sameCoverage || sameSig {
+				return n.ID, 0, nil
+			}
+		case "done", "blocked":
+			if sameCoverage && finishedMatch == nil {
+				finishedMatch = n
+			}
 		}
 	}
-	return 0
+	if finishedMatch == nil {
+		return 0, 0, nil
+	}
+	priorParents, _ := t.ts.IntentParentIDs(finishedMatch.ID)
+	priorSet := make(map[int64]bool, len(priorParents))
+	for _, pidv := range priorParents {
+		priorSet[pidv] = true
+	}
+	hasNewParent := false
+	for _, pidv := range newParents {
+		if pidv > 0 && !priorSet[pidv] {
+			hasNewParent = true
+			break
+		}
+	}
+	keyLabel := wantCov
+	if keyLabel == "" {
+		keyLabel = wantIdem
+	}
+	if strings.TrimSpace(reopenReason) == "" || !hasNewParent {
+		return 0, 0, fmt.Errorf("coverage_key %q 已在意图 #%d (%s) 中完成/覆盖；如需重开同一覆盖面，必须提供 reopen_reason 并引用至少一个新产出的上游 parent_ids（原上游：%v）",
+			keyLabel, finishedMatch.ID, finishedMatch.State, priorParents)
+	}
+	return 0, finishedMatch.ID, nil
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1512,11 +1654,14 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 		if err != nil || n == nil {
 			return 0, fmt.Errorf("parent_id %d 不存在于本任务或直接关联任务：parent_ids 必须是已存在的【事实(fact)/发现(finding)】节点 id；顶层全新方向请留空 parent_ids", pidv)
 		}
+		if n.Kind == db.KindDeadEnd {
+			return 0, fmt.Errorf("parent_id %d 是有界死胡同(dead_end)节点，禁止作为新意图的正向锚点；请锚定正向 fact/finding 或留空 parent_ids", pidv)
+		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
 			return 0, fmt.Errorf("parent_id %d 是 %q 节点，不能作为意图锚点：意图只能锚在已确认的【事实(fact)/发现(finding)】上，不能挂在意图/目标/提示上；顶层全新方向请留空 parent_ids", pidv, n.Kind)
 		}
-		if n.Kind == db.KindFact && n.State == db.StateFactRetracted {
-			return 0, fmt.Errorf("parent_id %d 是已被撤回(retracted)的事实节点，不能作为新意图的锚点", pidv)
+		if n.Kind == db.KindFact && (n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded) {
+			return 0, fmt.Errorf("parent_id %d 是已被%s的事实节点，不能作为新意图的锚点", pidv, n.State)
 		}
 	}
 	priority := it.Priority
@@ -1557,7 +1702,11 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
-	if dupID := t.findDuplicateActiveIntent(it.Summary, anchors, it.IdempotencyKey); dupID > 0 {
+	dupID, reopenedFrom, dupErr := t.checkDuplicateCoverageIntent(it.Summary, anchors, it.IdempotencyKey, it.CoverageKey, it.ReopenReason, parents)
+	if dupErr != nil {
+		return 0, dupErr
+	}
+	if dupID > 0 {
 		return dupID, nil
 	}
 	payload := map[string]any{"summary": it.Summary}
@@ -1566,6 +1715,21 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 	}
 	if ik := strings.TrimSpace(it.IdempotencyKey); ik != "" {
 		payload["idempotency_key"] = ik
+	}
+	if ck := normalizeCoverageKey(it.CoverageKey); ck != "" {
+		payload["coverage_key"] = ck
+	}
+	if eo := strings.TrimSpace(it.ExpectedObservable); eo != "" {
+		payload["expected_observable"] = eo
+	}
+	if sc := strings.TrimSpace(it.StopCondition); sc != "" {
+		payload["stop_condition"] = sc
+	}
+	if rr := strings.TrimSpace(it.ReopenReason); rr != "" {
+		payload["reopen_reason"] = rr
+	}
+	if reopenedFrom > 0 {
+		payload["reopened_from"] = reopenedFrom
 	}
 	if pinnedID > 0 {
 		payload["pinned_profile_id"] = pinnedID
@@ -1609,21 +1773,25 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent",
 		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。推荐按目标复杂度显式指定 tool_budget（30~600次），省略则按 budget_tier 兜底（quick=80/standard=180/deep=300/endgame=400）。",
 		obj(map[string]any{
-			"intents":           map[string]any{"type": "array", "description": "批量派单数组，元素字段同顶层；返回等长 ids/errors", "items": map[string]any{"type": "object"}},
-			"summary":           str("[单条] 一句话目标：做什么+为什么"),
-			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id 列表(list_assets 返回，非节点 id；具体目标尽量填)"},
-			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游已确认 fact/finding 节点 id（非意图/已撤回；新侦察留空）"},
-			"priority":          intp("优先级 0-10，默认 5"),
-			"pinned_profile_id": idp("可选：指定 LLM profile id（常规留空，攻坚升档）"),
-			"model_reason":      str("可选：升档/换模型理由"),
-			"tool_budget":       intp("推荐：由你指定的工具调用次数预算(30~600次)；省略则按 budget_tier 兜底"),
-			"budget_tier":       map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "兜底预算档位：quick(80次)/standard(180次)/deep(300次)/endgame(400次)"},
-			"run_seconds":       intp("可选：显式墙钟秒数上限(180~3600)"),
-			"lane":              map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "车道：recon(广度并发) / deep(单系统深挖，默认同 Host 互斥)"},
-			"host_lock":         map[string]any{"type": "boolean", "description": "可选：覆盖同 Host 互斥锁"},
-			"target_host":       str("可选：主目标主机/域名(未传从 asset_ids/summary 解析)"),
-			"check_in_minutes":  intp("可选：无进展复查闹钟间隔(5~60分钟)"),
-			"idempotency_key":   str("可选：幂等键，避免重复派单"),
+			"intents":             map[string]any{"type": "array", "description": "批量派单数组，字段同顶层", "items": map[string]any{"type": "object"}},
+			"summary":             str("[单条] 一句话目标：做什么+为什么"),
+			"asset_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id 列表"},
+			"parent_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游活跃 fact/finding id"},
+			"priority":            intp("优先级 0-10，默认 5"),
+			"pinned_profile_id":   idp("可选：升档模型 profile id"),
+			"model_reason":        str("可选：换模型理由"),
+			"tool_budget":         intp("工具调用预算(30~600)"),
+			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
+			"run_seconds":         intp("墙钟秒数上限(180~3600)"),
+			"lane":                map[string]any{"type": "string", "enum": []string{LaneRecon, LaneDeep}, "description": "recon(并发)/deep(深挖)"},
+			"host_lock":           map[string]any{"type": "boolean", "description": "覆盖同 Host 互斥锁"},
+			"target_host":         str("主目标主机/域名"),
+			"check_in_minutes":    intp("复查间隔(5~60m)"),
+			"idempotency_key":     str("幂等键"),
+			"coverage_key":        str("全生命周期去重键 <host>::<surface>::<hyp>"),
+			"expected_observable": str("预期有效观测指标"),
+			"stop_condition":      str("有界停止条件"),
+			"reopen_reason":       str("重开同 coverage_key 理由(需配新 parent_ids)"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if taskClockFrom(ctx).Final {
@@ -1919,8 +2087,10 @@ type factItem struct {
 	EvidenceActivityID json.RawMessage        `json:"evidence_activity_id"` // 可选：关联本任务的真实执行记录 ID，供 Supervisor/Planner 下钻原文
 	ArtifactIDs        []string               `json:"artifact_ids"`         // 可选：本轮工具输出宿主机签发的不可伪造 artifact_id（强校验）
 	TrafficIDs         []string               `json:"traffic_ids"`          // 可选：宿主机抓包库真实 traffic_id（强校验）
-	Confidence         string                 `json:"confidence"`           // observed（直接看到）| inferred（据现象推断）
-	AssetNote          bool                   `json:"asset_note"`           // 可选：标记为同资产实时共享的特征/踩坑备注，自动推送给后续同资产 Worker
+	Confidence         string                 `json:"confidence"`          // observed（直接看到）| inferred（据现象推断）
+	AssetNote          bool                   `json:"asset_note"`          // 可选：标记为同资产实时共享的特征/踩坑备注，自动推送给后续同资产 Worker
+	SupersedesFactIDs  []json.RawMessage      `json:"supersedes_fact_ids"` // 可选：用本条带实证的新事实原子替换旧错误/过时 fact（建立 supersedes 边）
+	SupersedeReason    string                 `json:"supersede_reason"`    // 可选：替换旧事实的依据说明
 	IntentID           json.RawMessage        `json:"intent_id"`
 	AssetIDs           []json.RawMessage      `json:"asset_ids"`
 }
@@ -2052,6 +2222,16 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	if downgradeReason != "" {
 		payload["downgrade_reason"] = downgradeReason
 	}
+	supersedeIDs := dedupInt64(pidList(it.SupersedesFactIDs))
+	if len(supersedeIDs) > 0 {
+		if !hasVerifiedArtifact && !hasVerifiedTraffic && (verifiedAct == nil || verifiedAct.IsError) {
+			return 0, fmt.Errorf("使用 supersedes_fact_ids 替换旧事实时必须附带真实 artifact_ids、traffic_ids 或非报错的 evidence_activity_id 证据")
+		}
+		payload["supersedes_fact_ids"] = supersedeIDs
+		if sr := strings.TrimSpace(it.SupersedeReason); sr != "" {
+			payload["supersede_reason"] = sr
+		}
+	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
 	id, err := t.ts.AddNode(db.KindFact, payload, 5, state, t.worker, pidList(it.AssetIDs))
 	if err != nil {
@@ -2059,6 +2239,15 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
+	}
+	if len(supersedeIDs) > 0 {
+		reason := strings.TrimSpace(it.SupersedeReason)
+		if reason == "" {
+			reason = fmt.Sprintf("被新实证事实 #%d 推翻替换：%s", id, truncateRunes(it.Summary, 100))
+		}
+		if _, serr := t.ts.SupersedeFacts(id, supersedeIDs, reason, t.worker); serr != nil {
+			return 0, fmt.Errorf("事实 #%d 已保存，但替换旧事实失败: %w", id, serr)
+		}
 	}
 	t.writes.Facts++
 	return id, nil
@@ -2078,6 +2267,8 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"evidence_activity_id": idp("可选：支撑本事实的本任务真实执行记录 id，便于 Supervisor/Planner 一键下钻原始输出"),
 			"confidence":           str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 			"asset_note":           map[string]any{"type": "boolean", "description": "可选：若本条为同资产可复用的特征/踩坑（如 WAF、软 200 鉴权失败、特殊入口规范），设为 true 并传 asset_ids，后续同资产 Worker 将自动注入。"},
+			"supersedes_fact_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：若本条实测新事实推翻或修正了前序错误/过时 fact（或 dead_end），传入其节点 id；必须附带真实 artifact_ids / traffic_ids / evidence_activity_id，写入时原子将其置为 superseded 并建立 supersedes 因果边。"},
+			"supersede_reason":     str("可选：替换旧事实的依据说明"),
 			"asset_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2878,6 +3069,7 @@ func (t *ToolSet) extendTaskDeadlineTool() actool.CoreTool {
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.queryGraphHistoryTool(), t.peekIntentEvidenceTool(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(),
@@ -2889,10 +3081,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.listAssets(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
-		// Unified Task Commander tools: retract hallucinated facts (with cascade stop),
+		// Unified Task Commander tools: retract/challenge suspect facts,
 		// persist asset-scoped shared notes, and extend active breakthrough deadlines
 		// within bounded caps. (Strategic handoff memo uses zero-tool <planner_memo>.)
 		t.retractFactTool(),
+		t.challengeFactTool(),
 		t.recordAssetNoteTool(),
 		t.extendTaskDeadlineTool(),
 	}

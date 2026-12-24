@@ -67,10 +67,11 @@ func ShouldTrackArtifactTool(toolName string) bool {
 		return false
 	}
 	switch name {
-	case "record_fact", "report_finding", "insert_assets", "save_material",
+	case "record_fact", "record_dead_end", "report_finding", "insert_assets", "save_material",
 		"record_intelligence", "update_workpad", "get_workpad",
 		"list_facts", "list_findings", "finding_list", "list_assets",
 		"list_asset_notes", "list_materials", "node_detail", "graph_overview",
+		"query_graph_history", "peek_intent_evidence", "challenge_fact",
 		"write", "edit", "todowrite":
 		return false
 	default:

@@ -578,6 +578,9 @@ func workerKnowledgeAndWordlistsNote(dataDir string) string {
 	var parts []string
 	if dirs := resolveKBDirs(dataDir); len(dirs) > 0 {
 		parts = append(parts, "只读离线知识库根目录："+strings.Join(dirs, ", "))
+		if idxFiles := detectKnowledgeIndexFiles(dirs); len(idxFiles) > 0 {
+			parts = append(parts, "路径索引清单（可直接 rg/read）："+strings.Join(idxFiles, ", "))
+		}
 	}
 	if wl := resolveWordlistsDir(dataDir); wl != "" {
 		parts = append(parts, "只读精选字典目录（web/passwords/usernames）："+wl)
@@ -646,7 +649,23 @@ func renderIntentTask(intent *db.Node, timeout time.Duration, tier string) strin
 			budgetNote += fmt.Sprintf("；墙钟安全上限 %d 分钟", mins)
 		}
 	}
-	return fmt.Sprintf("\n\n【你领到的意图（围绕本目标持续纵深推进，边发现边写回事实/发现；遇到平行无关新入口先落 fact 交规划者并发，切勿在拿到关键突破时半路停手）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）%s", string(intent.Payload), intent.ID, budgetNote)
+	var contract struct {
+		CoverageKey        string `json:"coverage_key"`
+		ExpectedObservable string `json:"expected_observable"`
+		StopCondition      string `json:"stop_condition"`
+	}
+	_ = json.Unmarshal(intent.Payload, &contract)
+	contractNote := ""
+	if ck := strings.TrimSpace(contract.CoverageKey); ck != "" {
+		contractNote += "\n覆盖键（coverage_key）：" + ck
+	}
+	if eo := strings.TrimSpace(contract.ExpectedObservable); eo != "" {
+		contractNote += "\n预期有效观测（expected_observable）：" + eo
+	}
+	if sc := strings.TrimSpace(contract.StopCondition); sc != "" {
+		contractNote += "\n有界停止条件（stop_condition）：" + sc + "（若确认本窄范围无果，调 record_dead_end 留界并收尾，勿死磕耗尽预算）"
+	}
+	return fmt.Sprintf("\n\n【你领到的意图（围绕本目标持续纵深推进，边发现边写回事实/发现；遇到平行无关新入口先落 fact 交规划者并发，切勿在拿到关键突破时半路停手）】：\n%s\n意图 id: %d（写回 record_fact / record_dead_end / report_finding 时传它）%s%s", string(intent.Payload), intent.ID, contractNote, budgetNote)
 }
 
 func intentHasExplicitRunSeconds(intent *db.Node) bool {

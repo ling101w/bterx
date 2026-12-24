@@ -575,6 +575,7 @@ func (s *Server) applyFindingVerificationResult(ctx context.Context, taskID int6
 		}
 		emitNote(fmt.Sprintf("[FindingVerifier] confirmed finding#%d (%s)", f.ID, res.Stage), res.Reason)
 		s.enqueueVerifiedFindingReport(f, taskID, task)
+		s.distillConfirmedFindingAsync(f, task)
 		if res.ChainOpportunity != "" && task != nil {
 			dedupKey := fmt.Sprintf("task:%d:finding:%d:prim:%s", taskID, f.ID, res.Primitive)
 			if _, loaded := s.verifierHints.LoadOrStore(dedupKey, struct{}{}); !loaded {
@@ -620,6 +621,31 @@ func (s *Server) enqueueVerifiedFindingReport(f *db.DBFinding, taskID int64, tas
 	msg := fmt.Sprintf("%s\n%s\n\n【本次由任务发现 finding 触发】\n独立漏洞 ID=%d；探索节点 ID=%d；类别=[%s/%s] %s",
 		verifiedReportMarker, reporterToolCallMessage, f.ID, *f.NodeID, f.VulnClass, f.Severity, f.Summary)
 	s.StartTriggeredRun("reporter", fmt.Sprintf("已确认漏洞报告 · finding#%d", f.ID), msg, taskID, true, desc, goal)
+}
+
+// distillConfirmedFindingAsync extracts a desensitized, INV-008 compliant
+// learned mechanism card into <kbDir>/learned/ at most once per confirmed finding.
+func (s *Server) distillConfirmedFindingAsync(f *db.DBFinding, task *Task) {
+	if s == nil || s.m == nil || f == nil || f.ID <= 0 {
+		return
+	}
+	if _, loaded := s.distilledFindings.LoadOrStore(f.ID, struct{}{}); loaded {
+		return
+	}
+	fCopy := *f
+	workDir := s.m.dir
+	var ts *db.ExplorationStore
+	if task != nil {
+		ts = task.Store
+	}
+	go func() {
+		res, err := agent.DistillConfirmedFindingCard(workDir, ts, &fCopy)
+		if err != nil {
+			log.Printf("[kb-distill] finding#%d skipped: %v", fCopy.ID, err)
+			return
+		}
+		log.Printf("[kb-distill] distilled confirmed finding#%d -> %s (facts=%d)", fCopy.ID, res.Path, res.FactCount)
+	}()
 }
 
 func inferPrimitiveFromFinding(f *db.DBFinding) string {

@@ -244,8 +244,10 @@ type Engine struct {
 	watchdogRestarts sync.Map // intentID (int64) -> int, automatic Watchdog recycle counter
 	leaseRenewals    sync.Map // intentID (int64) -> int, progress-based timeout lease renewal counter
 	hostCooldowns    sync.Map // taskID+"\x00"+host -> hostCooldownEntry, WAF/429 backoff per host
-	dreamerStates    sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
-	dreamerInFlight  sync.Map // taskID -> bool, single-flight guard for background Dreamer
+	dreamerStates      sync.Map // taskID -> dreamerTaskState, latest read-only Dreamer leads
+	dreamerInFlight    sync.Map // taskID -> bool, single-flight guard for background Dreamer
+	challengerStates   sync.Map // taskID -> challengerTaskState, barren-streak Blindspot Challenger cooldown
+	challengerInFlight sync.Map // taskID -> bool, single-flight guard for Blindspot Challenger
 	watchdogInterval     time.Duration
 	plannerRetryBackoffs []time.Duration // nil = default plannerErrorRetryBackoffs
 	onCoordinatorPaused  func(taskID string, consecutiveErrs int, reason string)
@@ -254,8 +256,9 @@ type Engine struct {
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
-	dreamerProvider      func() (llm.Provider, string)
-	autoVerifyEnabled    func() bool
+	dreamerProvider    func() (llm.Provider, string)
+	challengerProvider func() (llm.Provider, string)
+	autoVerifyEnabled  func() bool
 }
 
 type hostCooldownEntry struct {
@@ -491,6 +494,8 @@ func (e *Engine) StopTask(taskID string) {
 	e.lastQuotaReopen.Delete(taskID)
 	e.dreamerStates.Delete(taskID)
 	e.dreamerInFlight.Delete(taskID)
+	e.challengerStates.Delete(taskID)
+	e.challengerInFlight.Delete(taskID)
 	e.slotState.Range(func(key, _ any) bool {
 		keyText, ok := key.(string)
 		if ok && strings.HasPrefix(keyText, taskID+"/") {
@@ -2037,6 +2042,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.leaseRenewals.Delete(intent.ID)
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
+	e.maybeTriggerChallenger(ctx, t)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
 }

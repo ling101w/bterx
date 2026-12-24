@@ -78,6 +78,7 @@ type Node struct {
 	Owner         string          `json:"owner,omitempty"`
 	BlockedReason string          `json:"blocked_reason,omitempty"`
 	DeleteReason  string          `json:"delete_reason,omitempty"` // 仅意图假删除(state='deleted')时非空
+	UpdatedSeq    int64           `json:"updated_seq,omitempty"`   // monotonic exploration graph_seq on creation/mutation
 	Anchors       []int64         `json:"anchors,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
@@ -217,11 +218,15 @@ func (s *ExplorationStore) addNodeContext(ctx context.Context, kind string, payl
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='5s'`); err != nil {
 		return 0, err
 	}
+	seq, err := bumpGraphSeqTx(ctx, tx, s.expID)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
 	if err := tx.QueryRowContext(ctx, `
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
+INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, updated_seq)
+VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		s.expID, kind, string(raw), priority, state, origin, seq).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, a := range anchors {
@@ -284,18 +289,25 @@ func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	return err
 }
 
-// Link adds a typed exploration edge (idempotent).
+// Link adds a typed exploration edge (idempotent) and bumps graph_seq when inserted.
 func (s *ExplorationStore) Link(from int64, rel string, to int64) error {
-	_, err := s.db.Exec(`
+	res, err := s.db.Exec(`
 INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
 ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		_, _ = s.bumpGraphSeq()
+	}
+	return nil
 }
 
-// SetNodeState updates any node's state (never deletes). content_version bumps
-// so a folded member's state flip invalidates its digest's cached body (§5.3).
+// SetNodeState updates any node's state (never deletes). content_version and
+// updated_seq bump so folded digests and incremental planner deltas observe it.
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
+	seq, _ := s.bumpGraphSeq()
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1, updated_seq=GREATEST(updated_seq, $4) WHERE id=$2 AND exploration_id=$3`, state, id, s.expID, seq)
 	return err
 }
 
@@ -408,9 +420,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	seq, _ := s.bumpGraphSeq()
 	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, updated_seq=GREATEST(updated_seq, $5), completed_at = CASE WHEN $4 THEN now() ELSE NULL END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal, seq)
 	return err
 }
 
@@ -426,6 +439,11 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 		return false, err
 	}
 	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		if seq, serr := s.bumpGraphSeq(); serr == nil && seq > 0 {
+			_, _ = s.db.Exec(`UPDATE exploration_nodes SET updated_seq=GREATEST(updated_seq, $1) WHERE id=$2 AND exploration_id=$3`, seq, id, s.expID)
+		}
+	}
 	return n == 1, err
 }
 
@@ -755,12 +773,12 @@ func (u *TokenUsage) add(other TokenUsage) {
 	u.CacheWriteTokens += other.CacheWriteTokens
 }
 
-const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), created_at`
+const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), COALESCE(updated_seq,0), created_at`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
 	var payload []byte
-	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt); err != nil {
+	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.UpdatedSeq, &n.CreatedAt); err != nil {
 		return nil, err
 	}
 	n.Payload = json.RawMessage(payload)

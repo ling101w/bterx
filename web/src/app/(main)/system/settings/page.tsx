@@ -8,6 +8,7 @@ import {
   FlaskConicalIcon,
   KeyboardIcon,
   RadioTowerIcon,
+  RefreshCwIcon,
   SearchIcon,
   ServerIcon,
   SettingsIcon,
@@ -53,6 +54,8 @@ export default function SystemSettingsPage() {
   const [containerPids, setContainerPids] = React.useState("256");
   const [containerNetwork, setContainerNetwork] = React.useState("bridge");
   const [cveDbPath, setCveDbPath] = React.useState("");
+  const [kbDir, setKbDir] = React.useState("");
+  const [reindexingKB, setReindexingKB] = React.useState(false);
   const [savingRuntime, setSavingRuntime] = React.useState(false);
   const [browserScreenshot, setBrowserScreenshot] = React.useState(false);
   const [browserScreenshotTimestamp, setBrowserScreenshotTimestamp] = React.useState(false);
@@ -147,6 +150,7 @@ export default function SystemSettingsPage() {
     setContainerPids(String(s.runtime_info?.worker_container_pids ?? 256));
     setContainerNetwork(s.runtime_info?.worker_container_network || "bridge");
     setCveDbPath(s.cve_db_path ?? s.runtime_info?.cve_db_path_setting ?? "");
+    setKbDir(s.kb_dir ?? s.runtime_info?.kb_dir_setting ?? "");
     setBrowserScreenshot(!!s.browser_screenshot_enabled);
     setBrowserScreenshotTimestamp(!!s.browser_screenshot_timestamp_enabled);
     setOpsecEnabled(!!s.opsec_enabled);
@@ -336,6 +340,7 @@ export default function SystemSettingsPage() {
         worker_container_pids: pidsNum,
         worker_container_network: containerNetwork.trim() || "bridge",
         cve_db_path: cveDbPath.trim(),
+        kb_dir: kbDir.trim(),
       })
       .then((s) => {
         apply(s);
@@ -343,6 +348,19 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
       .finally(() => setSavingRuntime(false));
+  };
+
+  const reindexKnowledgeBase = () => {
+    setReindexingKB(true);
+    api
+      .reindexKnowledgeBase()
+      .then((res) => {
+        setRuntimeInfo((prev) => (prev ? { ...prev, kb_index: res.kb_index } : prev));
+        const total = res.rebuilt?.reduce((sum, item) => sum + (item.doc_count || 0), 0) ?? res.kb_index?.doc_count ?? 0;
+        toast.success(`知识库索引已重建：共索引 ${total.toLocaleString()} 篇文档（KNOWLEDGE_INDEX.txt）`);
+      })
+      .catch((e) => toast.error(`重建索引失败：${(e as Error).message}`))
+      .finally(() => setReindexingKB(false));
   };
 
   const toggleAutoVerifyFindings = (v: boolean) => {
@@ -837,7 +855,7 @@ export default function SystemSettingsPage() {
             {isSettingVisible("system", "基础认证 登录 用户名 密码") ? <BasicAuthCard /> : null}
 
             <Card
-              className={`${isSettingVisible("system", "运行环境 隔离 容器 docker pi runtime cve 索引 工具") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
+              className={`${isSettingVisible("system", "运行环境 隔离 容器 docker pi runtime cve 索引 知识库 kb 工具") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
             >
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
@@ -845,8 +863,9 @@ export default function SystemSettingsPage() {
                   运行环境与隔离配置
                 </CardTitle>
                 <CardDescription>
-                  配置 Worker 执行运行时、按任务轻型 Docker 容器隔离参数与宿主机共享离线 CVE 索引（
-                  <code>cve_lookup</code>）路径；保存后对后续新启动的 Worker/任务生效，无需重启。
+                  配置 Worker 执行运行时、按任务轻型 Docker 容器隔离参数、宿主机共享离线 CVE 索引（
+                  <code>cve_lookup</code>）与离线安全知识库（<code>kb_query</code>）路径；保存后对后续新启动的
+                  Worker/任务生效，无需重启。
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4 text-sm">
@@ -1026,6 +1045,79 @@ export default function SystemSettingsPage() {
                     disabled={!settingsLoaded || savingRuntime}
                     onChange={(e) => setCveDbPath(e.target.value)}
                     placeholder="自定义 cve-index.db 路径（留空=自动探测 knowledge/cve-index.db）"
+                  />
+                </div>
+
+                <div className="space-y-2 border-t pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <Label htmlFor="kb-dir-path" className="text-sm font-medium">
+                        离线安全知识库与索引（<code>kb_query</code>）
+                      </Label>
+                      {runtimeInfo?.kb_index?.ready ? (
+                        <p
+                          className="mt-0.5 truncate font-mono text-xs text-muted-foreground"
+                          title={(runtimeInfo.kb_index.dirs ?? []).join(", ")}
+                        >
+                          {`${(runtimeInfo.kb_index.doc_count ?? 0).toLocaleString()} 篇文档 · ${
+                            runtimeInfo.kb_index.bucket_count ?? 0
+                          } 个分区${
+                            (runtimeInfo.kb_index.index_files?.length ?? 0) > 0
+                              ? " · KNOWLEDGE_INDEX.txt 已建"
+                              : " · 实时扫描"
+                          }${
+                            runtimeInfo.kb_index.dirs?.length
+                              ? ` · ${runtimeInfo.kb_index.dirs.join(", ")}`
+                              : ""
+                          }`}
+                        </p>
+                      ) : (
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          未检测到离线知识库（运行 <code>./kb-sync</code> 稀疏同步公开参考库并生成{" "}
+                          <code>KNOWLEDGE_INDEX.txt</code>，或填写宿主机只读目录路径）
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs"
+                        disabled={!settingsLoaded || savingRuntime || reindexingKB}
+                        onClick={reindexKnowledgeBase}
+                      >
+                        <RefreshCwIcon className={`size-3 ${reindexingKB ? "animate-spin" : ""}`} />
+                        {reindexingKB ? "重建中…" : "重建索引"}
+                      </Button>
+                      <Badge
+                        variant="outline"
+                        className={
+                          runtimeInfo?.kb_index?.ready
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                            : ""
+                        }
+                      >
+                        {runtimeInfo?.kb_index?.ready ? "知识库已就绪" : "未挂载"}
+                      </Badge>
+                    </div>
+                  </div>
+                  {runtimeInfo?.kb_index?.top_buckets && runtimeInfo.kb_index.top_buckets.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {runtimeInfo.kb_index.top_buckets.slice(0, 6).map((b) => (
+                        <Badge key={b.name} variant="secondary" className="font-mono text-[11px] font-normal">
+                          {b.name} ({b.count})
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                  <Input
+                    id="kb-dir-path"
+                    className="h-8 font-mono text-xs"
+                    value={kbDir}
+                    disabled={!settingsLoaded || savingRuntime}
+                    onChange={(e) => setKbDir(e.target.value)}
+                    placeholder="自定义只读知识库目录（多目录用冒号或逗号分隔；留空=自动探测 knowledge/）"
                   />
                 </div>
 

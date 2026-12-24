@@ -891,7 +891,7 @@ func (b *piBridgeServer) hasWritebackTool() bool {
 	if b == nil {
 		return false
 	}
-	for _, name := range []string{"record_fact", "report_finding", "insert_assets"} {
+	for _, name := range []string{"record_fact", "record_dead_end", "report_finding", "insert_assets"} {
 		if b.tools[name] != nil {
 			return true
 		}
@@ -902,7 +902,7 @@ func (b *piBridgeServer) hasWritebackTool() bool {
 func isSettlementAllowedTool(toolName string, input json.RawMessage) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	switch name {
-	case "record_fact", "report_finding", "insert_assets", "save_material",
+	case "record_fact", "record_dead_end", "report_finding", "insert_assets", "save_material",
 		"record_intelligence", "update_workpad",
 		"list_facts", "list_findings", "finding_list", "list_assets", "node_detail",
 		"read":
@@ -1213,6 +1213,9 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 				}
 				outText += strings.Join(extraParts, "\n\n")
 			}
+		}
+		if b.pathMap != nil && req.Name == "kb_query" {
+			outText = b.pathMap.RewriteTextPathsToContainer(outText)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"is_error": res.IsError,
@@ -1866,6 +1869,13 @@ func (w *Worker) executeWithPiSummary(
 			return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi container prepare: %w", cErr)
 		}
 		pathMap = newContainerPathMap(hostTaskDir, defaultWorkerContainerWorkRoot)
+		containerCfg := w.containerMgr.Config()
+		if wd := strings.TrimSpace(containerCfg.WordlistsDir); wd != "" {
+			pathMap.AddReadOnlyMount(wd, defaultWorkerContainerWordlists)
+		}
+		for _, km := range resolveContainerKnowledgeMounts(containerCfg.KnowledgeDirs) {
+			pathMap.AddReadOnlyMount(km.hostDir, km.containerDir)
+		}
 		var rawSock [4]byte
 		if _, rErr := rand.Read(rawSock[:]); rErr != nil {
 			return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi bridge sock id: %w", rErr)
@@ -1934,6 +1944,9 @@ func (w *Worker) executeWithPiSummary(
 	if shellHints := extractShadowedBashHints(tools); shellHints != "" {
 		sysBody += shellHints
 	}
+	if useContainer && pathMap != nil {
+		sysBody = pathMap.RewriteTextPathsToContainer(sysBody)
+	}
 	sysPath := filepath.Join(agentDir, "system.md")
 	if err := os.WriteFile(sysPath, []byte(sysBody), 0o600); err != nil {
 		return harness.ReasonModelError, tsx.Writes(), "", err
@@ -1960,15 +1973,19 @@ func (w *Worker) executeWithPiSummary(
 			piContextFilesEnabled(),
 		)
 		wordlistsInContainer := ""
-		if w.containerMgr.Config().WordlistsDir != "" {
+		containerCfg := w.containerMgr.Config()
+		if containerCfg.WordlistsDir != "" {
 			wordlistsInContainer = defaultWorkerContainerWordlists
 		}
+		kbDirEnv, kbIndexEnv := containerKnowledgeEnv(resolveContainerKnowledgeMounts(containerCfg.KnowledgeDirs))
 		containerEnv := buildContainerPiEnv(
-			w.containerMgr.Config().ContainerProxy,
+			containerCfg.ContainerProxy,
 			effectiveBridgeURL,
 			bridge.token,
 			containerAgentDir,
 			wordlistsInContainer,
+			kbDirEnv,
+			kbIndexEnv,
 		)
 		dockerBin, execArgs := w.containerMgr.BuildExecArgs(containerName, containerRunDir, containerEnv, args)
 		cmd = exec.Command(dockerBin, execArgs...)

@@ -754,7 +754,7 @@ func buildLayeredChainView(
 		}
 		b := getBranch(n)
 		sm := truncateRunes(payloadStr(n.Payload, "summary"), 72)
-		if n.State == db.StateFactRetracted {
+		if n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded {
 			if len(b.Tombstones) < 3 {
 				var fp map[string]any
 				_ = json.Unmarshal(n.Payload, &fp)
@@ -762,7 +762,14 @@ func buildLayeredChainView(
 				if r, ok := fp["retraction"].(map[string]any); ok {
 					why, _ = r["reason"].(string)
 				}
-				line := fmt.Sprintf("#%d [retracted_fact] %s", n.ID, sm)
+				if why == "" {
+					why, _ = fp["superseded_reason"].(string)
+				}
+				tag := "retracted_fact"
+				if n.State == db.StateFactSuperseded {
+					tag = "superseded_fact"
+				}
+				line := fmt.Sprintf("#%d [%s] %s", n.ID, tag, sm)
 				if why != "" {
 					line += " (" + truncateRunes(why, 56) + ")"
 				}

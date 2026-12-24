@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,16 +25,18 @@ const (
 )
 
 // resolveKBDirs returns deduplicated, existing local read-only knowledge/skill
-// directories for kb_query. Order: ARTEX_KB_DIR env (colon/comma separated),
-// then <workDir>/knowledge, <workDir>/../knowledge, <workDir>/../skills.
+// directories for kb_query. Order: persisted UI override (KBDirsOverride),
+// ARTEX_KB_DIR env (colon/comma separated), then <workDir>/knowledge,
+// <workDir>/../knowledge, <workDir>/../skills.
 func resolveKBDirs(workDir string) []string {
 	var candidates []string
-	if env := strings.TrimSpace(os.Getenv("ARTEX_KB_DIR")); env != "" {
-		for _, part := range strings.FieldsFunc(env, func(r rune) bool { return r == os.PathListSeparator || r == ',' }) {
-			if p := strings.TrimSpace(part); p != "" {
-				candidates = append(candidates, p)
-			}
+	if KBDirsOverride != nil {
+		if custom := SplitKBDirList(KBDirsOverride()); len(custom) > 0 {
+			candidates = append(candidates, custom...)
 		}
+	}
+	if env := SplitKBDirList(os.Getenv("ARTEX_KB_DIR")); len(env) > 0 {
+		candidates = append(candidates, env...)
 	}
 	if wd := strings.TrimSpace(workDir); wd != "" {
 		candidates = append(candidates,
@@ -136,47 +137,14 @@ type kbSearchFilter struct {
 	Signals []string
 }
 
-// listKBFiles walks KB directories without reading file bodies, keeping
-// discovery fast (<10ms even across thousands of HackTricks/PATT markdown files).
+// listKBFiles enumerates KB documents across dirs. Directories containing a
+// pre-generated KNOWLEDGE_INDEX.txt load in <2ms via mtime-keyed cache without
+// walking thousands of files; directories without one fall back to WalkDir.
 func listKBFiles(dirs []string, category string) []kbFileEntry {
 	cat := strings.ToLower(strings.TrimSpace(category))
 	var entries []kbFileEntry
 	for _, root := range dirs {
-		rootBase := filepath.Base(root)
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if path != root && isSkippedKBDir(d.Name()) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !isKBDocExt(d.Name()) {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil || info.Size() <= 0 || info.Size() > kbQueryMaxFileSz {
-				return nil
-			}
-			rel, err := filepath.Rel(root, path)
-			if err != nil {
-				rel = d.Name()
-			}
-			rel = filepath.ToSlash(rel)
-			if cat != "" && !strings.Contains(strings.ToLower(rootBase+"/"+rel), cat) {
-				return nil
-			}
-			entries = append(entries, kbFileEntry{
-				Root:    rootBase,
-				RootDir: root,
-				AbsPath: path,
-				RelPath: rel,
-				Size:    info.Size(),
-			})
-			return nil
-		})
+		entries = append(entries, loadKBEntriesForDir(root, cat)...)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Root != entries[j].Root {
@@ -240,6 +208,7 @@ func rgContentMatches(ctx context.Context, rgBin string, dirs []string, tokens [
 			"--glob", "*.txt",
 			"--glob", "*.yaml",
 			"--glob", "*.yml",
+			"--glob", "!" + KnowledgeIndexFileName,
 			"--glob", "!**/wordlists/**",
 			"--glob", "!**/images/**",
 			"--glob", "!**/banners/**",
@@ -563,6 +532,9 @@ func formatKBListing(entries []kbFileEntry, dirs []string, wordlistsDir string, 
 				}
 			}
 		}
+	}
+	if idxFiles := detectKnowledgeIndexFiles(dirs); len(idxFiles) > 0 {
+		b.WriteString("\nKnowledge path index manifest(s): " + strings.Join(idxFiles, ", ") + "\n")
 	}
 	b.WriteString("\nNote: Offline cards are verification hints only (not facts, authorization, or acceptance proof); current observed evidence always takes precedence.")
 	b.WriteString("\nSearch with keywords via kb_query(query=\"...\"), then read matched files with read(path, offset, limit).")

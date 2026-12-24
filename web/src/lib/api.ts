@@ -1318,6 +1318,12 @@ export const api = {
   testCustomTool: (body: { kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>
     post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
   detectPython: () => post<{ python_interpreter: string }>("/settings/python/detect", {}),
+  reindexKnowledgeBase: () =>
+    post<{
+      ok: boolean;
+      rebuilt: Array<{ dir: string; index_path: string; doc_count: number }>;
+      kb_index: import("./types").KnowledgeIndexInfo;
+    }>("/settings/kb-reindex", {}),
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),

@@ -28,9 +28,10 @@ const (
 	defaultWorkerContainerNetwork    = "bridge"
 	defaultWorkerContainerWorkRoot   = "/work"
 	defaultWorkerContainerBridgeRoot = "/run/bterx-bridge"
-	defaultWorkerContainerBridgePort = 18789
-	defaultWorkerContainerWordlists  = "/opt/wordlists"
-	defaultWorkerContainerDockerBin  = "docker"
+	defaultWorkerContainerBridgePort    = 18789
+	defaultWorkerContainerWordlists     = "/opt/wordlists"
+	defaultWorkerContainerKnowledgeRoot = "/opt/knowledge"
+	defaultWorkerContainerDockerBin     = "docker"
 	workerContainerStartTimeout      = 25 * time.Second
 	workerContainerStopTimeout       = 10 * time.Second
 )
@@ -49,6 +50,7 @@ type WorkerContainerConfig struct {
 	Network             string
 	DockerBin           string
 	WordlistsDir        string
+	KnowledgeDirs       []string
 	ContainerProxy      string
 	BridgeForwarderPort int
 }
@@ -63,6 +65,7 @@ func WorkerContainerConfigFromEnv(workDir string) WorkerContainerConfig {
 		Network:             strings.TrimSpace(os.Getenv("ARTEX_WORKER_CONTAINER_NETWORK")),
 		DockerBin:           strings.TrimSpace(os.Getenv("ARTEX_DOCKER_BIN")),
 		WordlistsDir:        strings.TrimSpace(os.Getenv("ARTEX_WORKER_CONTAINER_WORDLISTS_DIR")),
+		KnowledgeDirs:       resolveKBDirs(workDir),
 		ContainerProxy:      strings.TrimSpace(os.Getenv("ARTEX_WORKER_CONTAINER_PROXY")),
 		BridgeForwarderPort: defaultWorkerContainerBridgePort,
 	}
@@ -375,8 +378,79 @@ func (m *TaskContainerManager) buildRunArgsWithConfig(cfg WorkerContainerConfig,
 			}
 		}
 	}
+	if kbMounts := resolveContainerKnowledgeMounts(cfg.KnowledgeDirs); len(kbMounts) > 0 {
+		for _, km := range kbMounts {
+			args = append(args, "-v", km.hostDir+":"+km.containerDir+":ro")
+		}
+		kbEnv, idxEnv := containerKnowledgeEnv(kbMounts)
+		if kbEnv != "" {
+			args = append(args, "-e", "ARTEX_KB_DIR="+kbEnv)
+		}
+		if idxEnv != "" {
+			args = append(args, "-e", "ARTEX_KNOWLEDGE_INDEX="+idxEnv)
+		}
+	}
 	args = append(args, cfg.Image)
 	return args
+}
+
+type containerMountPair struct {
+	hostDir      string
+	containerDir string
+}
+
+func resolveContainerKnowledgeMounts(dirs []string) []containerMountPair {
+	seenHost := make(map[string]bool, len(dirs))
+	usedNames := make(map[string]int, len(dirs))
+	var mounts []containerMountPair
+	for _, raw := range dirs {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = filepath.Clean(p)
+		}
+		if seenHost[abs] {
+			continue
+		}
+		st, err := os.Stat(abs)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		seenHost[abs] = true
+		base := strings.Trim(containerNameSanitizer.ReplaceAllString(strings.ToLower(filepath.Base(abs)), "-"), "-.")
+		if base == "" {
+			base = "kb"
+		}
+		usedNames[base]++
+		mountName := base
+		if usedNames[base] > 1 {
+			mountName = fmt.Sprintf("%s-%d", base, usedNames[base])
+		}
+		mounts = append(mounts, containerMountPair{
+			hostDir:      filepath.Clean(abs),
+			containerDir: defaultWorkerContainerKnowledgeRoot + "/" + mountName,
+		})
+	}
+	return mounts
+}
+
+func containerKnowledgeEnv(mounts []containerMountPair) (kbDirEnv, indexEnv string) {
+	if len(mounts) == 0 {
+		return "", ""
+	}
+	dirs := make([]string, 0, len(mounts))
+	var indexes []string
+	for _, m := range mounts {
+		dirs = append(dirs, m.containerDir)
+		idxHost := filepath.Join(m.hostDir, KnowledgeIndexFileName)
+		if st, err := os.Stat(idxHost); err == nil && !st.IsDir() {
+			indexes = append(indexes, m.containerDir+"/"+KnowledgeIndexFileName)
+		}
+	}
+	return strings.Join(dirs, ":"), strings.Join(indexes, ":")
 }
 
 // BuildExecArgs constructs the `docker exec -i` command arguments to run one Pi
@@ -450,11 +524,13 @@ func (m *TaskContainerManager) CloseAll(ctx context.Context) {
 }
 
 // containerPathMap translates paths bidirectionally between host task directory
-// and the container's /work mount point so host-side guard/PreToolUse checks
-// enforce identical confinement in container mode.
+// (and optional host-shared read-only mounts such as /opt/knowledge and /opt/wordlists)
+// and the container's mount points so host-side guard/PreToolUse checks enforce
+// identical confinement in container mode.
 type containerPathMap struct {
 	hostTaskDir   string // cleaned absolute host path
 	containerRoot string // e.g. "/work"
+	roMounts      []containerMountPair
 }
 
 func newContainerPathMap(hostTaskDir, containerRoot string) *containerPathMap {
@@ -472,43 +548,112 @@ func newContainerPathMap(hostTaskDir, containerRoot string) *containerPathMap {
 	}
 }
 
-// ToContainer converts a path inside hostTaskDir into its container mount path.
+// AddReadOnlyMount registers a read-only host<->container directory binding
+// (e.g., host knowledge pack -> /opt/knowledge/packs) for bidirectional mapping.
+func (pm *containerPathMap) AddReadOnlyMount(hostDir, containerDir string) {
+	if pm == nil || strings.TrimSpace(hostDir) == "" || strings.TrimSpace(containerDir) == "" {
+		return
+	}
+	absHost, err := filepath.Abs(hostDir)
+	if err != nil {
+		absHost = filepath.Clean(hostDir)
+	}
+	pm.roMounts = append(pm.roMounts, containerMountPair{
+		hostDir:      filepath.Clean(absHost),
+		containerDir: filepath.Clean(containerDir),
+	})
+}
+
+func mapPathPrefix(src, fromRoot, toRoot string) (string, bool) {
+	clean := filepath.Clean(src)
+	rel, err := filepath.Rel(fromRoot, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if rel == "." {
+		return toRoot, true
+	}
+	return toRoot + "/" + filepath.ToSlash(rel), true
+}
+
+func mapContainerPrefixToHost(containerPath, containerRoot, hostRoot string) (string, bool) {
+	clean := filepath.Clean(containerPath)
+	if clean == containerRoot {
+		return hostRoot, true
+	}
+	prefix := containerRoot + "/"
+	if !strings.HasPrefix(clean, prefix) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(clean, prefix)
+	joined := filepath.Clean(filepath.Join(hostRoot, filepath.FromSlash(rel)))
+	if checkRel, err := filepath.Rel(hostRoot, joined); err != nil || checkRel == ".." || strings.HasPrefix(checkRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return joined, true
+}
+
+// ToContainer converts a path inside hostTaskDir or any read-only mount into
+// its container mount path.
 func (pm *containerPathMap) ToContainer(hostPath string) string {
 	if pm == nil || strings.TrimSpace(hostPath) == "" {
 		return hostPath
 	}
-	clean := filepath.Clean(hostPath)
-	rel, err := filepath.Rel(pm.hostTaskDir, clean)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return hostPath
+	if mapped, ok := mapPathPrefix(hostPath, pm.hostTaskDir, pm.containerRoot); ok {
+		return mapped
 	}
-	if rel == "." {
-		return pm.containerRoot
+	for _, m := range pm.roMounts {
+		if mapped, ok := mapPathPrefix(hostPath, m.hostDir, m.containerDir); ok {
+			return mapped
+		}
 	}
-	return pm.containerRoot + "/" + filepath.ToSlash(rel)
+	return hostPath
 }
 
-// ToHost converts a path inside containerRoot into its corresponding host path.
-// Paths outside containerRoot are returned unchanged so host guard can reject them.
+// ToHost converts a path inside containerRoot or any read-only mount into its
+// corresponding host path. Paths outside mapped roots stay unchanged so host
+// guard can reject them.
 func (pm *containerPathMap) ToHost(containerPath string) string {
 	if pm == nil || strings.TrimSpace(containerPath) == "" {
 		return containerPath
 	}
-	clean := filepath.Clean(containerPath)
-	if clean == pm.containerRoot {
-		return pm.hostTaskDir
+	if mapped, ok := mapContainerPrefixToHost(containerPath, pm.containerRoot, pm.hostTaskDir); ok {
+		return mapped
 	}
-	prefix := pm.containerRoot + "/"
-	if !strings.HasPrefix(clean, prefix) {
-		return containerPath
+	for _, m := range pm.roMounts {
+		if mapped, ok := mapContainerPrefixToHost(containerPath, m.containerDir, m.hostDir); ok {
+			return mapped
+		}
 	}
-	rel := strings.TrimPrefix(clean, prefix)
-	joined := filepath.Clean(filepath.Join(pm.hostTaskDir, filepath.FromSlash(rel)))
-	// Reject traversal escaping hostTaskDir.
-	if checkRel, err := filepath.Rel(pm.hostTaskDir, joined); err != nil || checkRel == ".." || strings.HasPrefix(checkRel, ".."+string(filepath.Separator)) {
-		return containerPath
+	return containerPath
+}
+
+// RewriteTextPathsToContainer replaces mounted host directory prefixes in free
+// text (e.g. kb_query output or system hints) with their container mount paths,
+// longest host prefix first so nested directories rewrite accurately.
+func (pm *containerPathMap) RewriteTextPathsToContainer(text string) string {
+	if pm == nil || text == "" {
+		return text
 	}
-	return joined
+	pairs := make([]containerMountPair, 0, 1+len(pm.roMounts))
+	pairs = append(pairs, containerMountPair{hostDir: pm.hostTaskDir, containerDir: pm.containerRoot})
+	pairs = append(pairs, pm.roMounts...)
+	// Longest hostDir first prevents partial prefix collisions.
+	for i := 0; i < len(pairs); i++ {
+		for j := i + 1; j < len(pairs); j++ {
+			if len(pairs[j].hostDir) > len(pairs[i].hostDir) {
+				pairs[i], pairs[j] = pairs[j], pairs[i]
+			}
+		}
+	}
+	out := text
+	for _, p := range pairs {
+		if p.hostDir == "" || p.hostDir == p.containerDir {
+			continue
+		}
+		out = strings.ReplaceAll(out, p.hostDir, p.containerDir)
+	}
+	return out
 }
 
 var pathJSONKeys = map[string]bool{
@@ -568,7 +713,7 @@ func rewriteJSONPathFields(raw json.RawMessage, fn func(string) string) json.Raw
 
 // buildContainerPiEnv creates a minimal, clean environment for `docker exec`
 // inside the worker container so host secrets/credentials never leak into it.
-func buildContainerPiEnv(containerProxy, bridgeURL, bridgeToken, agentDir, wordlistsDir string) []string {
+func buildContainerPiEnv(containerProxy, bridgeURL, bridgeToken, agentDir, wordlistsDir, knowledgeDirEnv, knowledgeIndexEnv string) []string {
 	env := []string{
 		"PI_CODING_AGENT_DIR=" + agentDir,
 		"PI_OFFLINE=1",
@@ -580,6 +725,12 @@ func buildContainerPiEnv(containerProxy, bridgeURL, bridgeToken, agentDir, wordl
 	}
 	if strings.TrimSpace(wordlistsDir) != "" {
 		env = append(env, "ARTEX_WORDLISTS_DIR="+wordlistsDir)
+	}
+	if strings.TrimSpace(knowledgeDirEnv) != "" {
+		env = append(env, "ARTEX_KB_DIR="+knowledgeDirEnv)
+	}
+	if strings.TrimSpace(knowledgeIndexEnv) != "" {
+		env = append(env, "ARTEX_KNOWLEDGE_INDEX="+knowledgeIndexEnv)
 	}
 	if p := strings.TrimSpace(containerProxy); p != "" {
 		env = append(env,

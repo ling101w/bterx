@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -112,10 +113,15 @@ WHERE id=$1 AND exploration_id=$2 FOR UPDATE`, factID, s.expID).Scan(&kind, &cur
 		return nil, err
 	}
 
+	seq, err := bumpGraphSeqTx(context.Background(), tx, s.expID)
+	if err != nil {
+		return nil, err
+	}
+
 	node, err := scanNode(tx.QueryRow(`UPDATE exploration_nodes
-SET state=$1, payload=$2, content_version=content_version+1
+SET state=$1, payload=$2, content_version=content_version+1, updated_seq=GREATEST(updated_seq, $5)
 WHERE id=$3 AND exploration_id=$4
-RETURNING `+nodeCols, state, string(updatedPayload), factID, s.expID))
+RETURNING `+nodeCols, state, string(updatedPayload), factID, s.expID, seq))
 	if err != nil {
 		return nil, err
 	}

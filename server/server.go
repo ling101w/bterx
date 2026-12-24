@@ -146,7 +146,8 @@ type Server struct {
 	verifierWG       sync.WaitGroup
 	verifierSem      chan struct{}
 	verifierInFlight sync.Map // finding_id (int64) -> struct{}
-	verifierHints    sync.Map // dedup key -> struct{}
+	verifierHints     sync.Map // dedup key -> struct{}
+	distilledFindings sync.Map // findingID -> struct{} (dedup dynamic KB card distillation)
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -215,6 +216,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	})
 	s.engine.SetSameFamilyProfileResolver(s.sameFamilyHealthyProfile)
 	s.engine.SetDreamerProvider(s.subtaskFastProvider)
+	s.engine.SetChallengerProvider(s.subtaskFastProvider)
 	s.engine.SetAutoVerifyFindingsResolver(s.autoVerifyFindingsEnabled)
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
@@ -283,6 +285,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		agent.WorkerFullMITMCaptureEnabled = m.WorkerFullMITMCaptureEnabled
 		agent.WorkerRuntimeOverride = m.WorkerRuntimeSetting
 		agent.AdvisoryDBPathOverride = m.CVEDBPathSetting
+		agent.KBDirsOverride = m.KBDirSetting
+		if s.workerContainers != nil {
+			cCfg := s.workerContainers.Config()
+			cCfg.KnowledgeDirs = agent.ResolveKBDirsForWorkDir(m.dir)
+			_ = s.workerContainers.UpdateConfig(cCfg)
+		}
 		domainReg := buildDomainReg(m.Assets(), m.Traffic())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
@@ -1121,6 +1129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tools/custom/{key}", s.pgUpdateCustomTool)
 	mux.HandleFunc("DELETE /api/tools/custom/{key}", s.pgDeleteCustomTool)
 	mux.HandleFunc("POST /api/settings/python/detect", s.pgDetectPython)
+	mux.HandleFunc("POST /api/settings/kb-reindex", s.reindexKnowledgeBase)
 	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
 	// MCP CRUD
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)
@@ -2709,6 +2718,15 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		if !notified && from != *body.Status {
 			log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, *body.Status)
 		}
+		if *body.Status == db.FindingConfirmed && from != db.FindingConfirmed {
+			if f, ferr := s.m.pg.GetFinding(id); ferr == nil && f != nil {
+				var task *Task
+				if f.TaskID != nil && *f.TaskID > 0 {
+					task = s.m.ResolveTask(strconv.FormatInt(*f.TaskID, 10))
+				}
+				s.distillConfirmedFindingAsync(f, task)
+			}
+		}
 	}
 	if body.Severity != nil {
 		if !db.ValidSeverity(*body.Severity) {
@@ -3814,7 +3832,8 @@ func (s *Server) settingsPayload() map[string]any {
 		// 运行环境与隔离配置（支持设置页热修改，对后续新建 Worker/任务生效）。
 		"worker_runtime": s.m.WorkerRuntimeSetting(),
 		"cve_db_path":    s.m.CVEDBPathSetting(),
-		// 运行态摘要：供系统设置页展示生效中的 Worker 执行模式、容器隔离与离线 CVE 索引状态。
+		"kb_dir":         s.m.KBDirSetting(),
+		// 运行态摘要：供系统设置页展示生效中的 Worker 执行模式、容器隔离与离线索引状态。
 		"runtime_info": s.runtimeInfoPayload(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
@@ -3841,8 +3860,25 @@ func (s *Server) runtimeInfoPayload() map[string]any {
 		"docker_available":         agent.DockerBinaryAvailable(containerCfg.DockerBin),
 		"cve_index":                agent.ResolveAdvisoryIndexInfo(s.m.dir),
 		"cve_db_path_setting":      s.m.CVEDBPathSetting(),
+		"kb_index":                 agent.ResolveKnowledgeIndexInfo(s.m.dir),
+		"kb_dir_setting":           s.m.KBDirSetting(),
 		"auto_verify_env_override": strings.TrimSpace(os.Getenv("ARTEX_AUTO_VERIFY_FINDINGS")) != "",
 	}
+}
+
+// reindexKnowledgeBase regenerates KNOWLEDGE_INDEX.txt manifests for all active
+// host-shared read-only knowledge directories and returns fresh index metadata.
+func (s *Server) reindexKnowledgeBase(w http.ResponseWriter, _ *http.Request) {
+	results, err := agent.RebuildKnowledgeIndexes(s.m.dir)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"rebuilt":  results,
+		"kb_index": agent.ResolveKnowledgeIndexInfo(s.m.dir),
+	})
 }
 
 // notifyPublicBaseURL 读推送回链用的外部地址。
@@ -3941,6 +3977,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WorkerContainerPids    *int    `json:"worker_container_pids"`
 		WorkerContainerNetwork *string `json:"worker_container_network"`
 		CVEDBPath              *string `json:"cve_db_path"`
+		KBDir                  *string `json:"kb_dir"`
 		// 异步 Finding Verifier 开关(默认关 false);开启后 report_finding 先进两段式筛查,仅 confirmed 触发 Reporter。
 		AutoVerifyFindings *bool `json:"auto_verify_findings"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
@@ -4008,6 +4045,26 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := s.m.SetCVEDBPathSetting(p); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+	}
+	if req.KBDir != nil {
+		rawKB := strings.TrimSpace(*req.KBDir)
+		for _, dir := range agent.SplitKBDirList(rawKB) {
+			st, statErr := os.Stat(dir)
+			if statErr != nil || !st.IsDir() {
+				writeErr(w, 400, fmt.Sprintf("指定的离线知识库目录不存在或不是目录：%s", dir))
+				return
+			}
+		}
+		if err := s.m.SetKBDirSetting(rawKB); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		agent.InvalidateKBIndexCache("")
+		if s.workerContainers != nil {
+			cCfg := s.workerContainers.Config()
+			cCfg.KnowledgeDirs = agent.ResolveKBDirsForWorkDir(s.m.dir)
+			_ = s.workerContainers.UpdateConfig(cCfg)
 		}
 	}
 	if req.WorkerContainerEnabled != nil || req.WorkerContainerImage != nil || req.WorkerContainerMemory != nil ||

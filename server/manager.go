@@ -349,6 +349,8 @@ const (
 	settingWorkerContainerCfg = "worker_container_config"
 	// 宿主机共享离线 CVE 索引文件路径覆盖（""=自动探测 ARTEX_CVE_DB / knowledge/cve-index.db）。
 	settingCVEDBPath = "cve_db_path"
+	// 宿主机共享离线知识库目录覆盖（支持冒号或逗号分隔多目录；""=跟随 ARTEX_KB_DIR / 自动探测）。
+	settingKBDir = "kb_dir"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend calls DeepSeek's independent web-search API.
@@ -821,10 +823,29 @@ func (m *Manager) SetCVEDBPathSetting(p string) error {
 	return m.pg.SetSetting(settingCVEDBPath, strings.TrimSpace(p))
 }
 
+// KBDirSetting returns the UI-persisted read-only offline knowledge directory
+// list override (colon/comma separated; empty = ARTEX_KB_DIR / auto-detect).
+func (m *Manager) KBDirSetting() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	v, ok, err := m.pg.GetSetting(settingKBDir)
+	if err != nil || !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// SetKBDirSetting persists the optional offline knowledge directory override.
+func (m *Manager) SetKBDirSetting(p string) error {
+	return m.pg.SetSetting(settingKBDir, strings.TrimSpace(p))
+}
+
 // LoadEffectiveWorkerContainerConfig starts from environment defaults and overlays
 // any UI-persisted worker_container_config setting from PostgreSQL.
 func (m *Manager) LoadEffectiveWorkerContainerConfig() agent.WorkerContainerConfig {
 	cfg := agent.WorkerContainerConfigFromEnv(m.dir)
+	cfg.KnowledgeDirs = agent.ResolveKBDirsForWorkDir(m.dir)
 	if m == nil || m.pg == nil {
 		return cfg
 	}

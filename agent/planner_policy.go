@@ -18,13 +18,14 @@ import (
 // worker-steering tools. This also closes SDK-injected command/network paths.
 var plannerToolNames = map[string]bool{
 	"graph_overview": true, "list_findings": true, "list_facts": true, "node_detail": true,
+	QueryGraphHistoryToolName: true, PeekIntentEvidenceToolName: true,
 	"expand_digest": true, "get_worker_trace": true,
 	"search_all_worker_traces": true, "list_goals": true,
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
 	"steer_work": true, "list_assets": true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction, asset-scoped intel, redacted materials list, bounded deadline extension).
-	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction/challenge, asset-scoped intel, redacted materials list, bounded deadline extension).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, ChallengeFactToolName: true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
 }
 
 // ChainReviewerKey is retained solely so legacy chain_reviewer hints, triggers,
@@ -40,7 +41,7 @@ func PlannerToolAuthority(name string) string {
 	switch name {
 	case "steer_work", "kill_work", "add_intent", EscalateWorkToolName:
 		return AuthorityExecutionControl
-	case "retract_fact":
+	case "retract_fact", ChallengeFactToolName:
 		return AuthorityEvidenceRevision
 	case "prove_goal", "goal_met":
 		return AuthorityGoalVerification
@@ -60,6 +61,7 @@ func plannerToolAllowed(name string, final bool) bool {
 	}
 	switch name {
 	case "graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
+		QueryGraphHistoryToolName, PeekIntentEvidenceToolName,
 		"get_worker_trace", ListMaterialsToolName,
 		"search_all_worker_traces", "list_goals",
 		"prove_goal", "goal_met", "planner_decision":
@@ -70,6 +72,7 @@ func plannerToolAllowed(name string, final bool) bool {
 
 var plannerCachedReads = map[string]bool{
 	"list_facts": true, "list_goals": true, "expand_digest": true,
+	QueryGraphHistoryToolName: true, PeekIntentEvidenceToolName: true,
 	"get_worker_trace": true, "search_all_worker_traces": true,
 }
 
@@ -382,6 +385,19 @@ func compactOverview(view map[string]any, maxReviewHints int) map[string]any {
 	if list, ok := view["finding_list"].([]map[string]any); ok {
 		trimmed, _ := contractNodeSummaries(list, len(list), contractedFindingRunes)
 		copyView["finding_list"] = trimmed
+	}
+	if list, ok := view["dead_ends"].([]map[string]any); ok {
+		if len(list) > 12 {
+			copyView["dead_ends"] = list[:12]
+			copyView["dead_ends_omitted"] = len(list) - 12
+		}
+	}
+	if list, ok := view["delta_since_last_decision"].([]map[string]any); ok {
+		trimmed, omitted := contractNodeSummaries(list, 20, contractedStoppedRune)
+		copyView["delta_since_last_decision"] = trimmed
+		if omitted > 0 {
+			copyView["delta_omitted"] = omitted
+		}
 	}
 	if taskMap, ok := view["task"].(map[string]any); ok {
 		tcopy := cloneMap(taskMap)

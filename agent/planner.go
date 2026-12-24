@@ -436,6 +436,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
+	startGraphSeq, _ := ts.GraphSeq()
 	situational := renderGraphOverview(plannerCompactOverview(tsx.graphOverviewData()))
 	if !policy.final {
 		situational = renderTriggers(ts, triggers) + situational
@@ -563,6 +564,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		})
 	if !tc.Final && err == nil {
 		_, _ = PersistPlannerMemoFromReply(taskDir, finalText)
+		if startGraphSeq > 0 {
+			_ = ts.SetLastDecidedSeq(startGraphSeq)
+		}
 	}
 	tsx.goalMu.Lock()
 	defer tsx.goalMu.Unlock()

@@ -663,6 +663,9 @@ func workerAvailableCLIHint(workDir string, inContainer bool) string {
 		parts = append(parts, "精简词典目录: "+wordlists)
 	}
 	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST路由/GraphQL/泄露线索提取)"
+	if ResolveKnowledgeIndexInfo(workDir).Ready {
+		builtinDesc += ", kb_query(离线知识库检索)"
+	}
 	if ResolveAdvisoryIndexInfo(workDir).Ready {
 		builtinDesc += ", cve_lookup(离线组件版本检索)"
 	}
