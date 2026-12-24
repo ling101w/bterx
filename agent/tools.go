@@ -62,6 +62,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
+	artifactReg     *ArtifactRegistry
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
@@ -76,7 +77,7 @@ type ToolSet struct {
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
-	ownerNode int64
+	ownerNode           int64
 	goalMu              sync.Mutex // serializes the result of concurrent proof/goal tools
 	GoalProven          bool       // true when prove_goal succeeded for at least one goal in this run
 	GoalMet             bool
@@ -90,8 +91,8 @@ type ToolSet struct {
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
-	steerWork        func(intentID int64, msg string) error
-	escalateWork     func(intentID, targetProfileID int64, reason string) error
+	steerWork    func(intentID int64, msg string) error
+	escalateWork func(intentID, targetProfileID int64, reason string) error
 	// Commander callbacks wired by Planner for active model tiering and live
 	// runtime anomaly visibility. nil = unavailable / no-op.
 	listProfiles     func() []PlannerLLMProfile
@@ -1028,8 +1029,8 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		hidden := hiddenMembersFor(ts)
 		budget := overviewTextBudget{remaining: perSourceTextBudget}
 		item := map[string]any{
-			"source_task_id":                  source.Task.TaskID,
-			"inherited":                       true,
+			"source_task_id":                   source.Task.TaskID,
+			"inherited":                        true,
 			"negative_conclusions_recheckable": true,
 			"task": map[string]any{
 				"description": budget.take(source.Task.Description, 800),
@@ -1378,20 +1379,20 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary          string            `json:"summary"`
-	AssetIDs         []json.RawMessage `json:"asset_ids"`
-	ParentIDs        []json.RawMessage `json:"parent_ids"`
-	Priority         int               `json:"priority"`
-	PinnedProfileID  json.RawMessage   `json:"pinned_profile_id"`
-	ModelReason      string            `json:"model_reason"`
-	BudgetTier       string            `json:"budget_tier"`
-	RunSeconds       json.RawMessage   `json:"run_seconds"`
-	Lane             string            `json:"lane"`
-	HostLock         *bool             `json:"host_lock"`
-	TargetHost       string            `json:"target_host"`
-	ToolBudget       json.RawMessage   `json:"tool_budget"`
-	CheckInMinutes   json.RawMessage   `json:"check_in_minutes"`
-	IdempotencyKey   string            `json:"idempotency_key"`
+	Summary         string            `json:"summary"`
+	AssetIDs        []json.RawMessage `json:"asset_ids"`
+	ParentIDs       []json.RawMessage `json:"parent_ids"`
+	Priority        int               `json:"priority"`
+	PinnedProfileID json.RawMessage   `json:"pinned_profile_id"`
+	ModelReason     string            `json:"model_reason"`
+	BudgetTier      string            `json:"budget_tier"`
+	RunSeconds      json.RawMessage   `json:"run_seconds"`
+	Lane            string            `json:"lane"`
+	HostLock        *bool             `json:"host_lock"`
+	TargetHost      string            `json:"target_host"`
+	ToolBudget      json.RawMessage   `json:"tool_budget"`
+	CheckInMinutes  json.RawMessage   `json:"check_in_minutes"`
+	IdempotencyKey  string            `json:"idempotency_key"`
 }
 
 // intentDedupSignature computes a stable deduplication signature for active
@@ -1798,19 +1799,24 @@ func (t *ToolSet) verifyPoCTool() actool.CoreTool {
 		})
 }
 
+func (t *ToolSet) SetArtifactRegistry(r *ArtifactRegistry) { t.artifactReg = r }
+func (t *ToolSet) ArtifactRegistry() *ArtifactRegistry     { return t.artifactReg }
+
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "登记已实锤漏洞并优先入库（下游 Agent 接手流量补绑与成文）。任务内传 intent_id；多子域/别名指向同一源站 IP 或共享后端的同根因漏洞应合并为 1 条并列出受影响主机，勿按主机名拆报。返回 finding_id 与 finding_node_id。", obj(map[string]any{
+	return writeTool("report_finding", "登记已实锤漏洞并优先入库（下游 Agent 接手流量补绑与成文）。任务内传 intent_id；须带本轮工具输出的 artifact_ids 或 traffic_refs（宿主机强校验防编造）；多子域/别名指向同一源站 IP 或共享后端的同根因漏洞应合并为 1 条并列出受影响主机。返回 finding_id 与 finding_node_id。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("可复现证据/PoC"),
-		"evidence_hint_id": idp("可选：本任务关联提示节点 id"),
-		"traffic_refs": map[string]any{"type": "array", "description": "可选：已有流量引用(缺省不阻塞入库)",
-			"items": obj(map[string]any{"traffic_id": str("流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("支撑说明")}, "traffic_id")},
+		"artifact_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本轮工具artifact_id"},
+		"evidence_hint_id": idp("可选：关联提示节点id"),
+		"traffic_refs": map[string]any{"type": "array", "description": "可选：流量引用",
+			"items": obj(map[string]any{"traffic_id": str("流量ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("说明")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
+			ArtifactIDs                                  []string          `json:"artifact_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
 		}
@@ -1830,9 +1836,26 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
+		var verifiedArtifacts []ArtifactRecord
+		if len(a.ArtifactIDs) > 0 {
+			verifiedArtifacts, err = t.artifactReg.VerifyIDs(a.ArtifactIDs)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+		} else if len(refs) == 0 && t.artifactReg != nil && t.artifactReg.HasSuccessful() {
+			return actool.Errorf(fmt.Sprintf("report_finding 必须引用至少一条本轮宿主机真实落盘的 artifact_ids 或 traffic_refs（防编造证据）。本轮最近可用 artifact_ids：[%s]；请核对后带 artifact_ids 或 traffic_refs 重新提交。", t.artifactReg.RecentSummary(5))), nil
+		}
+		evidenceText := a.Evidence
+		if note := formatVerifiedArtifactsNote(verifiedArtifacts); note != "" {
+			if strings.TrimSpace(evidenceText) != "" {
+				evidenceText = strings.TrimRight(evidenceText, "\n") + "\n" + note
+			} else {
+				evidenceText = note
+			}
+		}
 		// Priority: persist finding immediately so Worker never loses valid discoveries.
 		// Downstream reporter/retester agents handle traffic binding, verification, and reporting.
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: evidenceText, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1859,13 +1882,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
 			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
 		}
-		sameOriginHint := t.detectSameOriginFindingHint(recorded.NodeID, a.VulnClass, a.Summary, a.Evidence)
+		sameOriginHint := t.detectSameOriginFindingHint(recorded.NodeID, a.VulnClass, a.Summary, evidenceText)
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus         string `json:"evidence_status"`
-			EvidenceNote           string `json:"evidence_note,omitempty"`
-			PossibleSameOriginHint string `json:"possible_same_origin_hint,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", PossibleSameOriginHint: sameOriginHint}
+			EvidenceStatus         string           `json:"evidence_status"`
+			EvidenceNote           string           `json:"evidence_note,omitempty"`
+			VerifiedArtifacts      []ArtifactRecord `json:"verified_artifacts,omitempty"`
+			PossibleSameOriginHint string           `json:"possible_same_origin_hint,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", VerifiedArtifacts: verifiedArtifacts, PossibleSameOriginHint: sameOriginHint}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -1890,6 +1914,8 @@ type factItem struct {
 	Detail             string                 `json:"detail"`
 	Evidence           string                 `json:"evidence"`             // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
 	EvidenceActivityID json.RawMessage        `json:"evidence_activity_id"` // 可选：关联本任务的真实执行记录 ID，供 Supervisor/Planner 下钻原文
+	ArtifactIDs        []string               `json:"artifact_ids"`         // 可选：本轮工具输出宿主机签发的不可伪造 artifact_id（强校验）
+	TrafficIDs         []string               `json:"traffic_ids"`          // 可选：宿主机抓包库真实 traffic_id（强校验）
 	Confidence         string                 `json:"confidence"`           // observed（直接看到）| inferred（据现象推断）
 	AssetNote          bool                   `json:"asset_note"`           // 可选：标记为同资产实时共享的特征/踩坑备注，自动推送给后续同资产 Worker
 	IntentID           json.RawMessage        `json:"intent_id"`
@@ -1938,7 +1964,7 @@ func classifyFactInitialState(it factItem, verifiedAct *db.Activity) (state, dow
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
 // 批量时的默认意图（本条未给 intent_id 时用）。
-func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent int64) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
 	}
@@ -1967,6 +1993,34 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		verifiedAct = act
 		payload["evidence_activity_id"] = actID
 	}
+	var hasVerifiedArtifact bool
+	if len(it.ArtifactIDs) > 0 {
+		recs, err := t.artifactReg.VerifyIDs(it.ArtifactIDs)
+		if err != nil {
+			return 0, err
+		}
+		if len(recs) > 0 {
+			payload["verified_artifacts"] = recs
+			for _, rec := range recs {
+				if !rec.IsError {
+					hasVerifiedArtifact = true
+					break
+				}
+			}
+		}
+	}
+	var hasVerifiedTraffic bool
+	if cleanedTraffic := normalizeArtifactIDs(it.TrafficIDs); len(cleanedTraffic) > 0 {
+		tv, ok := t.findingRecorder.(TrafficIDVerifier)
+		if !ok || tv == nil {
+			return 0, fmt.Errorf("流量证据存储不可用，无法校验 traffic_ids")
+		}
+		if err := tv.VerifyTrafficIDs(ctx, cleanedTraffic); err != nil {
+			return 0, fmt.Errorf("校验 traffic_ids 失败: %w", err)
+		}
+		payload["verified_traffic_ids"] = cleanedTraffic
+		hasVerifiedTraffic = true
+	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent
@@ -1978,6 +2032,20 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	state, downgradeReason := classifyFactInitialState(it, verifiedAct)
+	if state == db.StateFactUnverified && (hasVerifiedArtifact || hasVerifiedTraffic) {
+		state = db.StateFactConfirmed
+		downgradeReason = ""
+	}
+	switch {
+	case hasVerifiedArtifact:
+		payload["evidence_provenance"] = "artifact_verified"
+	case hasVerifiedTraffic:
+		payload["evidence_provenance"] = "traffic_verified"
+	case verifiedAct != nil && !verifiedAct.IsError:
+		payload["evidence_provenance"] = "activity_verified"
+	case strings.TrimSpace(it.Evidence) != "":
+		payload["evidence_provenance"] = "text_only"
+	}
 	if downgradeReason != "" {
 		payload["downgrade_reason"] = downgradeReason
 	}
@@ -1995,13 +2063,15 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 
 func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpTool("record_fact", "将探索事实/结论写入探索图并关联 intent_id（正向观察或客观失败边界）。\n"+
-		"规则：同一轮多个观察合并为一条事实（summary 一句概括 + detail 放细节，仅彼此独立结论用 facts 数组）；附一行简洁 evidence（observed 缺少 evidence 会自动降级为 unverified）与 confidence（observed|inferred）；未命中/失败只写窄范围失败边界，禁写绝对否定；可复用资产特征/WAF 踩坑设 asset_note=true 并传 asset_ids。",
+		"规则：同一轮多个观察合并为一条事实（summary 一句概括 + detail 放细节，仅彼此独立结论用 facts 数组）；附一行简洁 evidence（可带本轮工具输出的 artifact_ids 或 traffic_ids 强校验引用，observed 缺少 evidence 会自动降级为 unverified）与 confidence（observed|inferred）；未命中/失败只写窄范围失败边界，禁写绝对否定；可复用资产特征/WAF 踩坑设 asset_note=true 并传 asset_ids。",
 		obj(map[string]any{
-			"facts":                map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/evidence_activity_id/confidence/asset_note/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"facts":                map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/artifact_ids/traffic_ids/evidence_activity_id/confidence/asset_note/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":              str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
 			"intent_id":            idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
 			"detail":               str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
 			"evidence":             str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
+			"artifact_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本轮工具输出宿主机签发的 artifact_id（强校验，严禁编造）"},
+			"traffic_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：宿主机抓包库真实 traffic_id（强校验，严禁编造）"},
 			"evidence_activity_id": idp("可选：支撑本事实的本任务真实执行记录 id，便于 Supervisor/Planner 一键下钻原始输出"),
 			"confidence":           str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 			"asset_note":           map[string]any{"type": "boolean", "description": "可选：若本条为同资产可复用的特征/踩坑（如 WAF、软 200 鉴权失败、特殊入口规范），设为 true 并传 asset_ids，后续同资产 Worker 将自动注入。"},
@@ -2023,7 +2093,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
 			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
+				id, err := t.recordOneFact(ctx, it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue

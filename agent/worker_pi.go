@@ -511,92 +511,103 @@ export default async function (pi) {
     }
   });
 
-  // Anti-decay + audit hook: forward PostToolUse audit and spill large
-  // tool_result payloads (>24KB) to .tool-results/ so long outputs never flood
-  // context while keeping full data greppable on disk.
+  // Anti-decay + audit + artifact provenance hook: spill large tool_result
+  // payloads (>24KB) to .tool-results/, register an unforgeable host artifact_id
+  // via /hook/post-tool, and stamp every tool result with clock + artifact_id.
   const maxInline = Number(process.env.BTERX_PI_MAX_INLINE_CHARS || DEFAULT_MAX_INLINE_CHARS) || DEFAULT_MAX_INLINE_CHARS;
   pi.on("tool_result", async (event) => {
     try {
       if (!event) return;
       const serialized = serializeToolContent(event.content);
+      let spillRelPath = "";
+      let truncatedMsg = "";
+      if (!shouldSkipSpill(event.toolName, event.input) && serialized.hasContent && serialized.text.length > maxInline) {
+        const outDir = join(process.cwd(), ".tool-results");
+        await mkdir(outDir, { recursive: true });
+        const fileName = Date.now() + "-" + sanitizeFileSegment(event.toolName) + "-" + sanitizeFileSegment(event.toolCallId) + ".md";
+        const absPath = join(outDir, fileName);
+        spillRelPath = ".tool-results/" + fileName;
+
+        const body = [
+          "# Tool Result Spill",
+          "",
+          "- time: " + new Date().toISOString(),
+          "- tool: " + String(event.toolName || ""),
+          "- toolCallId: " + String(event.toolCallId || ""),
+          "- originalChars: " + serialized.text.length,
+          "",
+          "## Input",
+          "~~~json",
+          JSON.stringify(event.input ?? {}, null, 2),
+          "~~~",
+          "",
+          "## Full Content",
+          "~~~text",
+          serialized.text,
+          "~~~",
+          "",
+        ].join("\n");
+        await writeFile(absPath, body, "utf8");
+
+        const head = serialized.text.slice(0, HEAD_PREVIEW_CHARS);
+        const tail = serialized.text.length > HEAD_PREVIEW_CHARS + TAIL_PREVIEW_CHARS
+          ? serialized.text.slice(-TAIL_PREVIEW_CHARS)
+          : "";
+        truncatedMsg = [
+          "Tool result too large (" + serialized.text.length + " chars); spilled to: " + spillRelPath,
+          "Do NOT dump the entire file back into context. Use grep/find to locate relevant lines, then read with offset/limit.",
+          "",
+          "--- Head Preview ---",
+          head + (serialized.text.length > HEAD_PREVIEW_CHARS ? "..." : ""),
+          ...(tail ? ["", "--- Tail Preview ---", "..." + tail] : []),
+        ].join("\n");
+      }
+
+      let artifactId = "";
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 3000);
         try {
-          await fetch(baseUrl + "/hook/post-tool", {
+          const postResp = await fetch(baseUrl + "/hook/post-tool", {
             method: "POST",
             headers,
             body: JSON.stringify({
               tool_name: String(event.toolName || ""),
               input: event.input ?? {},
-              result: serialized.text.slice(0, 8192),
+              result: serialized.text.slice(0, 65536),
+              spill_path: spillRelPath,
               is_error: Boolean(event.isError),
             }),
             signal: controller.signal,
           });
+          if (postResp.ok) {
+            const postData = await postResp.json().catch(() => null);
+            if (postData && typeof postData.artifact_id === "string" && postData.artifact_id) {
+              artifactId = postData.artifact_id;
+            }
+          }
         } finally {
           clearTimeout(timer);
         }
       } catch {
         // PostToolUse audit is best-effort; never fail the tool result.
       }
+
       const clockStamp = nowClockStamp();
-      if (shouldSkipSpill(event.toolName, event.input)) {
-        if (!serialized.hasContent) return;
-        return { content: appendClockToContent(event.content, clockStamp) };
+      const stamp = artifactId ? (clockStamp + " · [artifact: " + artifactId + "]") : clockStamp;
+      if (!serialized.hasContent) return;
+      if (!spillRelPath) {
+        return { content: appendClockToContent(event.content, stamp) };
       }
-      if (!serialized.hasContent || serialized.text.length <= maxInline) {
-        if (!serialized.hasContent) return;
-        return { content: appendClockToContent(event.content, clockStamp) };
-      }
-
-      const outDir = join(process.cwd(), ".tool-results");
-      await mkdir(outDir, { recursive: true });
-      const fileName = Date.now() + "-" + sanitizeFileSegment(event.toolName) + "-" + sanitizeFileSegment(event.toolCallId) + ".md";
-      const absPath = join(outDir, fileName);
-      const relPath = ".tool-results/" + fileName;
-
-      const body = [
-        "# Tool Result Spill",
-        "",
-        "- time: " + new Date().toISOString(),
-        "- tool: " + String(event.toolName || ""),
-        "- toolCallId: " + String(event.toolCallId || ""),
-        "- originalChars: " + serialized.text.length,
-        "",
-        "## Input",
-        "~~~json",
-        JSON.stringify(event.input ?? {}, null, 2),
-        "~~~",
-        "",
-        "## Full Content",
-        "~~~text",
-        serialized.text,
-        "~~~",
-        "",
-      ].join("\n");
-      await writeFile(absPath, body, "utf8");
-
-      const head = serialized.text.slice(0, HEAD_PREVIEW_CHARS);
-      const tail = serialized.text.length > HEAD_PREVIEW_CHARS + TAIL_PREVIEW_CHARS
-        ? serialized.text.slice(-TAIL_PREVIEW_CHARS)
-        : "";
-      const truncatedMsg = [
-        "Tool result too large (" + serialized.text.length + " chars); spilled to: " + relPath,
-        "Do NOT dump the entire file back into context. Use grep/find to locate relevant lines, then read with offset/limit.",
-        "",
-        "--- Head Preview ---",
-        head + (serialized.text.length > HEAD_PREVIEW_CHARS ? "..." : ""),
-        ...(tail ? ["", "--- Tail Preview ---", "..." + tail] : []),
-      ].join("\n");
 
       return {
-        content: [{ type: "text", text: truncatedMsg + "\n" + clockStamp }],
+        content: [{ type: "text", text: truncatedMsg + "\n" + stamp }],
         details: {
           type: "large_tool_result_spill",
           truncated: true,
           originalChars: serialized.text.length,
-          path: relPath,
+          path: spillRelPath,
+          ...(artifactId ? { artifactId } : {}),
         },
       };
     } catch {
@@ -671,20 +682,25 @@ type piBridgeServer struct {
 
 	pendingMu     sync.Mutex
 	pendingWrites map[string]piPendingWrite
+
+	artifacts   *ArtifactRegistry
+	approvalMu  sync.RWMutex
+	approvalObs intercept.ApprovalWaitObserver
 }
 
 // Pi Worker settlement & writeback-guard defaults (package vars so unit tests
-// can exercise wall-clock lead, grace, in-flight drain, and zero-writeback
-// follow-up cleanly).
+// can exercise wall-clock lead, grace, in-flight drain, approval-pause credit,
+// and zero-writeback follow-up cleanly).
 // Grace is sized for reasoning models (e.g. glm-5.4 / deepseek-reasoner) whose
 // structured writeback turn can take 45-90s; in-flight non-writeback commands
 // are drained briefly and aborted so they never eat the settlement window.
 var (
-	piSettleGraceDuration   = 180 * time.Second
-	piSettleLeadDuration    = 120 * time.Second
-	piSettleLeadMinBudget   = 240 * time.Second
-	piSettleInFlightDrain   = 15 * time.Second
-	piZeroWritebackMinTools = 3
+	piSettleGraceDuration    = 180 * time.Second
+	piSettleLeadDuration     = 120 * time.Second
+	piSettleLeadMinBudget    = 240 * time.Second
+	piSettleInFlightDrain    = 15 * time.Second
+	piMaxApprovalPauseCredit = 30 * time.Minute
+	piZeroWritebackMinTools  = 3
 )
 
 func piWallClockBudgets(maxDur time.Duration) (softBudget, hardGrace time.Duration) {
@@ -707,6 +723,32 @@ func zeroWritebackFollowUpPrompt(intentID int64) string {
 			"若有已证实漏洞则同步调用 report_finding。落库完成后用一句话总结即可结束。",
 		intentID,
 	)
+}
+
+func (b *piBridgeServer) SetArtifactRegistry(reg *ArtifactRegistry) {
+	if b == nil {
+		return
+	}
+	b.artifacts = reg
+}
+
+func (b *piBridgeServer) SetApprovalWaitObserver(obs intercept.ApprovalWaitObserver) {
+	if b == nil {
+		return
+	}
+	b.approvalMu.Lock()
+	b.approvalObs = obs
+	b.approvalMu.Unlock()
+}
+
+func (b *piBridgeServer) approvalWaitObserver() intercept.ApprovalWaitObserver {
+	if b == nil {
+		return intercept.ApprovalWaitObserver{}
+	}
+	b.approvalMu.RLock()
+	obs := b.approvalObs
+	b.approvalMu.RUnlock()
+	return obs
 }
 
 func (b *piBridgeServer) SetSettling(reason string) {
@@ -1006,6 +1048,9 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		if pending := b.pendingWritesSnapshot(); len(pending) > 0 {
 			callCtx = intercept.WithPendingScripts(callCtx, pending)
 		}
+		if obs := b.approvalWaitObserver(); obs.OnStart != nil || obs.OnEnd != nil {
+			callCtx = intercept.WithApprovalWaitObserver(callCtx, obs)
+		}
 		var settleCh <-chan struct{}
 		if !isSettlementAllowedTool(req.ToolName, inputBytes) {
 			settleCh = b.settleCh
@@ -1052,10 +1097,11 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			return
 		}
 		var req struct {
-			ToolName string          `json:"tool_name"`
-			Input    json.RawMessage `json:"input"`
-			Result   string          `json:"result"`
-			IsError  bool            `json:"is_error"`
+			ToolName  string          `json:"tool_name"`
+			Input     json.RawMessage `json:"input"`
+			Result    string          `json:"result"`
+			SpillPath string          `json:"spill_path"`
+			IsError   bool            `json:"is_error"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
@@ -1071,11 +1117,18 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		if p, _, _, ok := extractPiWritePayload(req.ToolName, inputBytes, b.toolCtx.WorkingDir); ok {
 			b.deletePendingWrite(p)
 		}
+		canonicalTool := canonicalPiHookToolName(req.ToolName)
 		if b.hooks != nil {
-			b.hooks.PostToolUse(runCtx, canonicalPiHookToolName(req.ToolName), inputBytes, []byte(req.Result), req.IsError)
+			b.hooks.PostToolUse(runCtx, canonicalTool, inputBytes, []byte(req.Result), req.IsError)
+		}
+		resp := map[string]any{"ok": true}
+		if b.artifacts != nil {
+			if rec, ok := b.artifacts.Register(req.ToolName, req.Result, req.SpillPath, req.IsError); ok && rec.ID != "" {
+				resp["artifact_id"] = rec.ID
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/tools", func(w http.ResponseWriter, r *http.Request) {
 		if !b.authorized(r) {
@@ -1834,6 +1887,9 @@ func (w *Worker) executeWithPiSummary(
 		return harness.ReasonModelError, tsx.Writes(), "", fmt.Errorf("pi bridge start: %w", err)
 	}
 	defer bridge.Close()
+	if tsx != nil {
+		bridge.SetArtifactRegistry(tsx.ArtifactRegistry())
+	}
 
 	// Route pi's LLM HTTP calls through the Go-managed local proxy when wired:
 	// real API keys never touch models.json on disk, and every turn inherits Go's
@@ -2000,10 +2056,42 @@ func (w *Worker) executeWithPiSummary(
 	}
 
 	doneCh := make(chan struct{})
-	defer close(doneCh)
+	watcherDone := make(chan struct{})
+	defer func() {
+		close(doneCh)
+		<-watcherDone
+	}()
+	var emitMu sync.Mutex
+	origEmit := emitWrap
+	emitWrap = func(a db.Activity) {
+		if origEmit == nil {
+			return
+		}
+		emitMu.Lock()
+		origEmit(a)
+		emitMu.Unlock()
+	}
 	armHardKillCh := make(chan time.Duration, 4)
 	inFlightClearCh := make(chan struct{}, 1)
 	inFlightBusyCh := make(chan struct{}, 1)
+	approvalStartCh := make(chan struct{}, 8)
+	approvalEndCh := make(chan time.Duration, 8)
+	bridge.SetApprovalWaitObserver(intercept.ApprovalWaitObserver{
+		OnStart: func() {
+			select {
+			case approvalStartCh <- struct{}{}:
+			case <-doneCh:
+			default:
+			}
+		},
+		OnEnd: func(waited time.Duration) {
+			select {
+			case approvalEndCh <- waited:
+			case <-doneCh:
+			default:
+			}
+		},
+	})
 
 	var (
 		stateMu                  sync.Mutex
@@ -2022,22 +2110,30 @@ func (w *Worker) executeWithPiSummary(
 		return msg
 	}
 
-	// Watcher: context cancellation, wall-clock settlement grace (draining or
-	// aborting long in-flight commands so they never consume the writeback
-	// window), and live steer_work polling.
+	// Watcher: context cancellation, wall-clock settlement grace (pausing the
+	// soft budget clock during human-approval waits, and draining/aborting long
+	// in-flight commands so they never consume the writeback window), and live
+	// steer_work polling.
 	softBudget, hardGrace := piWallClockBudgets(maxDur)
 	go func() {
+		defer close(watcherDone)
 		var budgetCh <-chan time.Time
 		var budgetTimer *time.Timer
+		budgetRemaining := softBudget
+		budgetStartedAt := time.Now()
 		if softBudget > 0 {
 			budgetTimer = time.NewTimer(softBudget)
-			defer budgetTimer.Stop()
 			budgetCh = budgetTimer.C
 		}
 		var hardKillCh <-chan time.Time
 		var hardKillTimer *time.Timer
 		var drainCh <-chan time.Time
 		var drainTimer *time.Timer
+		var pauseCapCh <-chan time.Time
+		var pauseCapTimer *time.Timer
+		approvalPaused := 0
+		var pauseStartedAt time.Time
+		var totalApprovalCredit time.Duration
 		resetHardKill := func(d time.Duration) {
 			if d <= 0 {
 				return
@@ -2049,6 +2145,11 @@ func (w *Worker) executeWithPiSummary(
 			hardKillCh = hardKillTimer.C
 		}
 		stopTimers := func() {
+			if budgetTimer != nil {
+				budgetTimer.Stop()
+				budgetTimer = nil
+				budgetCh = nil
+			}
 			if hardKillTimer != nil {
 				hardKillTimer.Stop()
 				hardKillTimer = nil
@@ -2058,6 +2159,11 @@ func (w *Worker) executeWithPiSummary(
 				drainTimer.Stop()
 				drainTimer = nil
 				drainCh = nil
+			}
+			if pauseCapTimer != nil {
+				pauseCapTimer.Stop()
+				pauseCapTimer = nil
+				pauseCapCh = nil
 			}
 		}
 		defer stopTimers()
@@ -2090,7 +2196,100 @@ func (w *Worker) executeWithPiSummary(
 					killGroup()
 				}
 				return
+			case <-approvalStartCh:
+				if softBudget <= 0 || piMaxApprovalPauseCredit <= 0 {
+					continue
+				}
+				stateMu.Lock()
+				alreadySettling := timedOut
+				stateMu.Unlock()
+				if alreadySettling {
+					continue
+				}
+				if approvalPaused == 0 {
+					if budgetTimer == nil {
+						continue
+					}
+					remCredit := piMaxApprovalPauseCredit - totalApprovalCredit
+					if remCredit <= 0 {
+						continue
+					}
+					elapsed := time.Since(budgetStartedAt)
+					budgetRemaining -= elapsed
+					if budgetRemaining < 0 {
+						budgetRemaining = 0
+					}
+					budgetTimer.Stop()
+					budgetTimer = nil
+					budgetCh = nil
+					pauseStartedAt = time.Now()
+					pauseCapTimer = time.NewTimer(remCredit)
+					pauseCapCh = pauseCapTimer.C
+					log.Printf("[pi-worker %s] 进入人工审批等待，已冻结墙钟预算（剩余 %v）", name, budgetRemaining.Round(time.Second))
+				}
+				approvalPaused++
+			case <-approvalEndCh:
+				if approvalPaused <= 0 {
+					continue
+				}
+				approvalPaused--
+				if approvalPaused > 0 {
+					continue
+				}
+				if pauseCapTimer != nil {
+					pauseCapTimer.Stop()
+					pauseCapTimer = nil
+					pauseCapCh = nil
+				}
+				frozen := time.Since(pauseStartedAt)
+				if frozen < 0 {
+					frozen = 0
+				}
+				totalApprovalCredit += frozen
+				stateMu.Lock()
+				alreadySettling := timedOut
+				stateMu.Unlock()
+				if !alreadySettling && softBudget > 0 {
+					resumeDur := budgetRemaining
+					if resumeDur < time.Millisecond {
+						resumeDur = time.Millisecond
+					}
+					budgetTimer = time.NewTimer(resumeDur)
+					budgetCh = budgetTimer.C
+					budgetStartedAt = time.Now()
+					if frozen >= 500*time.Millisecond {
+						note := fmt.Sprintf("[BudgetPause] 人工审批等待 %v 已从墙钟预算扣除（剩余 %v，累计冻结 %v）", frozen.Round(100*time.Millisecond), budgetRemaining.Round(time.Second), totalApprovalCredit.Round(100*time.Millisecond))
+						log.Printf("[pi-worker %s] %s", name, note)
+						emitWrap(db.Activity{Kind: "text", Summary: note, Detail: note})
+					}
+				}
+			case <-pauseCapCh:
+				pauseCapTimer = nil
+				pauseCapCh = nil
+				if approvalPaused > 0 {
+					totalApprovalCredit = piMaxApprovalPauseCredit
+					approvalPaused = 0
+					stateMu.Lock()
+					alreadySettling := timedOut
+					stateMu.Unlock()
+					if !alreadySettling && softBudget > 0 {
+						resumeDur := budgetRemaining
+						if resumeDur < time.Millisecond {
+							resumeDur = time.Millisecond
+						}
+						budgetTimer = time.NewTimer(resumeDur)
+						budgetCh = budgetTimer.C
+						budgetStartedAt = time.Now()
+						log.Printf("[pi-worker %s] 人工审批冻结达上限 %v，恢复墙钟计时（剩余 %v）", name, piMaxApprovalPauseCredit, budgetRemaining.Round(time.Second))
+					}
+				}
 			case <-budgetCh:
+				if pauseCapTimer != nil {
+					pauseCapTimer.Stop()
+					pauseCapTimer = nil
+					pauseCapCh = nil
+				}
+				approvalPaused = 0
 				stateMu.Lock()
 				timedOut = true
 				inFlight := activeNonWritebackTools
@@ -2108,6 +2307,7 @@ func (w *Worker) executeWithPiSummary(
 				} else {
 					resetHardKill(grace)
 				}
+				budgetTimer = nil
 				budgetCh = nil
 			case <-inFlightBusyCh:
 				if drainTimer == nil && piSettleInFlightDrain > 0 {

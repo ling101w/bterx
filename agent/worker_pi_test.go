@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1545,5 +1546,148 @@ func TestInstallCaptureWrapperCreatesDirectHelperAndEnv(t *testing.T) {
 	joined := strings.Join(env, "\n")
 	if !strings.Contains(joined, "ARTEX_DIRECT_RECORD_PROXY=http://direct@127.0.0.1:8788") {
 		t.Fatalf("workerBashEnv missing ARTEX_DIRECT_RECORD_PROXY: %s", joined)
+	}
+}
+
+func TestPiBridgePostToolMintsArtifactIDAndVerifiesProvenance(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDir := t.TempDir()
+	reg := NewArtifactRegistry(runDir)
+	srv, err := startPiBridgeServer(ctx, nil, runDir)
+	if err != nil {
+		t.Fatalf("startPiBridgeServer: %v", err)
+	}
+	defer srv.Close()
+	srv.SetArtifactRegistry(reg)
+
+	payload := `{"tool_name":"bash","input":{"command":"curl -i https://example.test"},"result":"HTTP/1.1 200 OK\nsecret-proof","is_error":false}`
+	req, _ := http.NewRequest(http.MethodPost, srv.url+"/hook/post-tool", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+srv.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /hook/post-tool: %v", err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	artID, _ := out["artifact_id"].(string)
+	if !strings.HasPrefix(artID, "art-0001-") {
+		t.Fatalf("expected host-minted artifact_id, got %v", out)
+	}
+	if _, err := reg.VerifyIDs([]string{artID}); err != nil {
+		t.Fatalf("expected minted artifact_id to verify: %v", err)
+	}
+	if _, err := reg.VerifyIDs([]string{"art-0001-00000000"}); err == nil {
+		t.Fatalf("expected forged artifact_id to fail verification")
+	}
+}
+
+func TestExecuteWithPiApprovalWaitFreezesWallClockBudget(t *testing.T) {
+	origGrace, origLead, origMin, origCap := piSettleGraceDuration, piSettleLeadDuration, piSettleLeadMinBudget, piMaxApprovalPauseCredit
+	piSettleGraceDuration = 3 * time.Second
+	piSettleLeadDuration = 100 * time.Millisecond
+	piSettleLeadMinBudget = 200 * time.Millisecond
+	piMaxApprovalPauseCredit = 5 * time.Second
+	t.Cleanup(func() {
+		piSettleGraceDuration = origGrace
+		piSettleLeadDuration = origLead
+		piSettleLeadMinBudget = origMin
+		piMaxApprovalPauseCredit = origCap
+	})
+
+	workDir := t.TempDir()
+	runDir := filepath.Join(workDir, "tasks", "t1", "i22")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePi := filepath.Join(workDir, "fake-pi-approval-pause")
+	script := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+bridge = os.environ["BTERX_BRIDGE_URL"]
+token = os.environ["BTERX_BRIDGE_TOKEN"]
+
+def post(path, obj):
+    req = urllib.request.Request(
+        bridge + path,
+        data=json.dumps(obj).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    t = cmd.get("type")
+    if t in ("set_auto_compaction", "set_auto_retry"):
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": t, "success": True}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        # Call pre-tool which triggers a 900ms simulated human approval wait (> softBudget 650ms).
+        hook_res = post("/hook/pre-tool", {"tool_name": "bash", "input": {"command": "echo approved"}})
+        assert hook_res.get("block") is False, f"expected approval allow, got {hook_res}"
+        print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "审批通过后正常完成"}]}}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        break
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PI_BIN", fakePi)
+
+	hooks := &testPiHooks{
+		pre: func(callCtx context.Context, toolName string, _ []byte) (bool, string, []byte) {
+			// Simulate HandleAsk blocking 900ms for a human approval decision.
+			intercept.ObserveApprovalWait(callCtx, func() {
+				select {
+				case <-time.After(900 * time.Millisecond):
+				case <-callCtx.Done():
+				}
+			})
+			return false, "", nil
+		},
+	}
+
+	w := NewWorker(nil, "glm-5.4", workDir, nil, 0, 0)
+	w.SetConfigResolver(func() (Config, string, bool) {
+		return Config{
+			Format:  llm.FormatOpenAI,
+			BaseURL: "https://upstream.example/v1",
+			APIKey:  "sk-test",
+			Model:   "glm-5.4",
+		}, "glm", true
+	})
+
+	tsx := NewToolSet(nil, "work#1")
+	intent := &db.Node{ID: 22, Payload: json.RawMessage(`{"summary":"test approval pause wall clock"}`)}
+	var sawBudgetPause atomic.Bool
+	reason, _, summary, err := w.executeWithPiSummary(
+		context.Background(), "work#1", 42, nil, intent, tsx,
+		nil, hooks, func(a db.Activity) {
+			if strings.Contains(a.Summary, "[BudgetPause]") {
+				sawBudgetPause.Store(true)
+			}
+		},
+		runDir, "exp1-worker-i22", "", "", "", "", "sys", "go", 900*time.Millisecond, settleWrapUpPrompt,
+	)
+	if err != nil || reason != harness.ReasonCompleted {
+		t.Fatalf("expected ReasonCompleted (budget frozen during 900ms approval wait), got reason=%q err=%v", reason, err)
+	}
+	if !sawBudgetPause.Load() {
+		t.Fatalf("expected [BudgetPause] activity after approval wait")
+	}
+	if summary != "审批通过后正常完成" {
+		t.Fatalf("unexpected finalText: %q", summary)
 	}
 }

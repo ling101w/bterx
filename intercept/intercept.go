@@ -47,9 +47,46 @@ func ConvIDFromContext(ctx context.Context) int64 {
 type taskCtxKey int
 
 const (
-	taskInfoCtxKey taskCtxKey = 1
-	taskEmitCtxKey taskCtxKey = 2
+	taskInfoCtxKey          taskCtxKey = 1
+	taskEmitCtxKey          taskCtxKey = 2
+	approvalWaitObserverKey taskCtxKey = 3
 )
+
+// ApprovalWaitObserver notifies callers (such as a Worker's wall-clock budget
+// watcher) when HandleAsk begins and finishes blocking for a human approval
+// decision, so human review latency can be excluded from the worker's active
+// lease clock.
+type ApprovalWaitObserver struct {
+	OnStart func()
+	OnEnd   func(waited time.Duration)
+}
+
+// WithApprovalWaitObserver attaches a human-approval wait observer to ctx.
+func WithApprovalWaitObserver(ctx context.Context, obs ApprovalWaitObserver) context.Context {
+	if obs.OnStart == nil && obs.OnEnd == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, approvalWaitObserverKey, obs)
+}
+
+func approvalWaitObserverFromCtx(ctx context.Context) ApprovalWaitObserver {
+	v, _ := ctx.Value(approvalWaitObserverKey).(ApprovalWaitObserver)
+	return v
+}
+
+// ObserveApprovalWait wraps a blocking human-approval wait so any registered
+// ApprovalWaitObserver in ctx is notified when waiting starts and ends.
+func ObserveApprovalWait(ctx context.Context, fn func()) {
+	obs := approvalWaitObserverFromCtx(ctx)
+	waitStart := time.Now()
+	if obs.OnStart != nil {
+		obs.OnStart()
+	}
+	if obs.OnEnd != nil {
+		defer func() { obs.OnEnd(time.Since(waitStart)) }()
+	}
+	fn()
+}
 
 type taskCtxInfo struct{ taskID, agentName string }
 
@@ -694,47 +731,52 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		taskEmit(activity)
 	}
 
-	if !dec.TimeoutEnabled {
-		// No timeout: wait indefinitely until user decides or worker stops.
+	var allowed bool
+	ObserveApprovalWait(ctx, func() {
+		if !dec.TimeoutEnabled {
+			// No timeout: wait indefinitely until user decides or worker stops.
+			select {
+			case allowed = <-ch:
+				return
+			case <-ctx.Done():
+				_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
+				_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+				allowed = false
+				return
+			}
+		}
+
+		secs := dec.TimeoutSeconds
+		if secs <= 0 {
+			secs = 60
+		}
+		timer := time.NewTimer(time.Duration(secs) * time.Second)
+		defer timer.Stop()
 		select {
-		case allowed := <-ch:
-			return allowed
+		case allowed = <-ch:
+			return
+		case <-timer.C:
+			allowed = dec.TimeoutAction == "allow"
+			action := "deny"
+			if allowed {
+				action = "allow"
+			}
+			resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+			if err != nil {
+				allowed = false
+				return
+			}
+			if !resolved {
+				detail, err := i.db.GetInterceptDetail(pendingID)
+				allowed = err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
+			}
 		case <-ctx.Done():
 			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
 			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
-			return false
+			allowed = false
 		}
-	}
-
-	secs := dec.TimeoutSeconds
-	if secs <= 0 {
-		secs = 60
-	}
-	timer := time.NewTimer(time.Duration(secs) * time.Second)
-	defer timer.Stop()
-	select {
-	case allowed := <-ch:
-		return allowed
-	case <-timer.C:
-		allowed := dec.TimeoutAction == "allow"
-		action := "deny"
-		if allowed {
-			action = "allow"
-		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
-		if err != nil {
-			return false
-		}
-		if !resolved {
-			detail, err := i.db.GetInterceptDetail(pendingID)
-			return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
-		}
-		return allowed
-	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
-		return false
-	}
+	})
+	return allowed
 }
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")

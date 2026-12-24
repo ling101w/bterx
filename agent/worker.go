@@ -512,7 +512,7 @@ const workerDefaultTmpl = `你是授权安全测试系统的执行者（Worker�
 ## 边发现边写回（写进图才算数，勿攒到步数耗尽）
 - **` + "`insert_assets`" + `（资产图）**：只登记子域/服务/接口/指纹/凭据等资产本体。
 - **` + "`record_fact`" + `（探索图，传 ` + "`intent_id`" + `）**：尽早落首条并持续增量写回；**多个观察合并成一条事实**（` + "`summary`" + ` 一句概括 + ` + "`detail`" + ` 写细节，仅彼此独立时用 ` + "`facts`" + ` 数组），只写增量与真实看到的结果，附一行 ` + "`evidence`" + ` 并标 ` + "`confidence`" + `（` + "`observed`" + `/` + "`inferred`" + `）。**反假阴性红线**：失败或未命中时严禁写“此路不通/已穷尽/不存在/勿再试”，必须客观写明窄范围失败边界（“已试 X、观察到 Y、未达成 Z”）。
-- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），**同主机同端点同成因、或多个域名别名（如 ` + "`ns1..ns6`" + `）指向同一源站 IP/共享后端的同根因漏洞，必须合并登记为 1 条并在摘要列出受影响主机清单，严禁按主机名拆成多条重复报洞**（仅打通新成因或更高危利用链时另报）。
+- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）；每次工具输出末尾附有宿主机签发的 ` + "`[artifact: art-...]`" + `，上报漏洞时须通过 ` + "`artifact_ids`" + `（和/或 ` + "`traffic_refs`" + `）引用本轮真实产物 ID（宿主机强校验，严禁编造）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），**同主机同端点同成因、或多个域名别名（如 ` + "`ns1..ns6`" + `）指向同一源站 IP/共享后端的同根因漏洞，必须合并登记为 1 条并在摘要列出受影响主机清单，严禁按主机名拆成多条重复报洞**（仅打通新成因或更高危利用链时另报）。
 
 完成后用一句话总结关键动作与写回结果。`
 
@@ -790,6 +790,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	tsx.SetWorkpadRunDir(runDir)
+	tsx.SetArtifactRegistry(NewArtifactRegistry(runDir))
 	workpad, _ := LoadWorkpad(runDir)
 	usePi := piWorkerEnabled() && w.cfgResolver != nil
 	terminalOnlyHandoff, escalateReason := intentTerminalOnlyHandoff(intent)

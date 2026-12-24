@@ -331,3 +331,16 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 		t.Fatal("accepted tampered snapshot")
 	}
 }
+
+func TestStoreVerifyTrafficIDs(t *testing.T) {
+	s, _, _ := evidenceFixture(t)
+	ctx := context.Background()
+	seedExchange(t, s, "real-ex-1", []byte("real captured response"), false)
+
+	if err := s.VerifyTrafficIDs(ctx, []string{"real-ex-1"}); err != nil {
+		t.Fatalf("expected existing traffic_id to verify, got %v", err)
+	}
+	if err := s.VerifyTrafficIDs(ctx, []string{"forged-ex-999"}); err == nil {
+		t.Fatal("expected forged traffic_id to be rejected")
+	}
+}

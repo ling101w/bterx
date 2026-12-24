@@ -194,6 +194,30 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 	return
 }
 
+// VerifyTrafficIDs checks that every supplied traffic ID actually exists in the
+// host traffic capture index (rejecting fabricated or missing IDs).
+func (s *Store) VerifyTrafficIDs(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if s == nil || s.Traffic == nil {
+		return errors.New("流量证据索引不可用，无法校验 traffic_ids")
+	}
+	cleaned := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return errors.New("traffic_id 不能为空")
+		}
+		if !seen[id] {
+			seen[id] = true
+			cleaned = append(cleaned, id)
+		}
+	}
+	return s.Traffic.ReadEvidence(ctx, cleaned, func(traffic.EvidenceExchange) error { return nil })
+}
+
 func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef) (out *db.FindingTraffic, err error) {
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
