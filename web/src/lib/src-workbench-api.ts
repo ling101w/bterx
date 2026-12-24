@@ -212,28 +212,6 @@ export interface ProjectMemory {
   reference_only: boolean;
 }
 
-export interface WorkbenchSuggestion {
-  id: number;
-  task_id: number;
-  kind: string;
-  title: string;
-  rationale?: string;
-  state: string;
-  applied_ref: string;
-  revision: number;
-  updated_at: string;
-}
-
-export interface WorkbenchTodo {
-  id: number;
-  task_id: number;
-  title: string;
-  status: string;
-  priority: string;
-  owner: string;
-  updated_at: string;
-}
-
 export interface ConnectorManifest {
   id: string;
   name: string;
@@ -396,7 +374,7 @@ export const srcWorkbenchApi = {
       body: JSON.stringify(body),
     }),
 
-  // Coverage, Objects, Memory, Suggestions, Todos, Monitors
+  // Coverage, Objects, Memory, Monitors
   coverageAudit: (taskId: string) => http<CoverageAuditReport>(`/tasks/${taskId}/coverage/audit`),
   saveCoverageItem: (taskId: string, body: Record<string, unknown>) =>
     http<CoverageItem>(`/tasks/${taskId}/coverage/items`, {
@@ -426,23 +404,6 @@ export const srcWorkbenchApi = {
     ),
   saveProjectMemory: (body: Record<string, unknown>) =>
     http<ProjectMemory>(`/project-memory`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  listSuggestions: (taskId: string) => http<{ suggestions: WorkbenchSuggestion[] }>(`/tasks/${taskId}/suggestions`),
-  createSuggestion: (taskId: string, body: Record<string, unknown>) =>
-    http<WorkbenchSuggestion>(`/tasks/${taskId}/suggestions`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  resolveSuggestion: (taskId: string, sid: number, body: Record<string, unknown>) =>
-    http<WorkbenchSuggestion>(`/tasks/${taskId}/suggestions/${sid}/resolve`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  listTodos: (taskId: string) => http<{ todos: WorkbenchTodo[] }>(`/tasks/${taskId}/todos`),
-  saveTodo: (taskId: string, body: Record<string, unknown>) =>
-    http<WorkbenchTodo>(`/tasks/${taskId}/todos`, {
       method: "POST",
       body: JSON.stringify(body),
     }),

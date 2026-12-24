@@ -1867,34 +1867,6 @@ CREATE TABLE IF NOT EXISTS finding_platform_feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_finding_platform_feedback_finding ON finding_platform_feedback(finding_id, id DESC);
 
-CREATE TABLE IF NOT EXISTS workbench_suggestions (
-    id          BIGSERIAL PRIMARY KEY,
-    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    turn_id     TEXT NOT NULL DEFAULT '',
-    kind        TEXT NOT NULL,
-    title       TEXT NOT NULL,
-    rationale   TEXT NOT NULL DEFAULT '',
-    payload     JSONB NOT NULL DEFAULT '{}',
-    state       TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','accepted','dismissed')),
-    revision    BIGINT NOT NULL DEFAULT 1,
-    applied_ref TEXT NOT NULL DEFAULT '',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_workbench_suggestions_task ON workbench_suggestions(task_id, state, id DESC);
-
-CREATE TABLE IF NOT EXISTS workbench_todos (
-    id         BIGSERIAL PRIMARY KEY,
-    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    title      TEXT NOT NULL,
-    status     TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','done','blocked')),
-    priority   TEXT NOT NULL DEFAULT 'medium',
-    owner      TEXT NOT NULL DEFAULT '',
-    linked_ref TEXT NOT NULL DEFAULT '',
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_workbench_todos_task ON workbench_todos(task_id, status, id DESC);
-
 CREATE TABLE IF NOT EXISTS asset_monitors (
     id                 BIGSERIAL PRIMARY KEY,
     task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

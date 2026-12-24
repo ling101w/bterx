@@ -44,7 +44,6 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	s.archiveWG.Wait()
 	s.cleanupWG.Wait()
 	s.proxyPoolWG.Wait()
-	s.credentialWG.Wait()
 	// The archive test below replaces the cancelled service context. Wait for
 	// the side-question snapshot writer too before reusing this fixture.
 	<-s.side.done

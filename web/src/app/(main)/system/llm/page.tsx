@@ -504,7 +504,6 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
-                  <SelectItem value="jev">Jev / System One（仅拦截判定）</SelectItem>
                 </SelectContent>
               </Select>
             </div>

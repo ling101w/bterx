@@ -43,7 +43,7 @@ type HandoffBundle struct {
 var handoffTopoOrder = []string{
 	"assets", "project_memories", "coverage_items", "target_blockers",
 	"findings", "finding_report_versions", "finding_submissions", "finding_platform_feedback",
-	"object_experiments", "workbench_suggestions", "workbench_todos",
+	"object_experiments",
 }
 
 // ExportHandoffArchive creates a zstd-compressed, secret-stripped, topologically

@@ -2,47 +2,11 @@ package agent
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
-
-func TestMatchPitfallCardsBuiltinsAndCustomDir(t *testing.T) {
-	dir := t.TempDir()
-	customJSON := `{"id":"custom-k8s","title":"自定义网关特征","match_techs":["envoy"],"match_keywords":["x-envoy"],"guidance":"检查 X-Envoy 响应头区分网关拦截。"}`
-	if err := os.WriteFile(filepath.Join(dir, "envoy.json"), []byte(customJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	assets := []*db.Asset{
-		{
-			ID:           10,
-			URL:          "https://app.example.com/api/v1/user",
-			Technologies: []string{"Vue", "Spring Boot", "Envoy"},
-		},
-	}
-	cards := MatchPitfallCards(assets, "检查鉴权与未授权访问", dir, 3)
-	if len(cards) != 3 {
-		t.Fatalf("expected 3 matched cards, got %d: %+v", len(cards), cards)
-	}
-	rendered := RenderPitfallCardsBlock(cards)
-	if !strings.Contains(rendered, "核验与避坑提示卡") || !strings.Contains(rendered, "当前实测证据优先") || !strings.Contains(rendered, "来源:") || !strings.Contains(rendered, "失效:") {
-		t.Fatalf("unexpected rendered pitfall block: %s", rendered)
-	}
-	// Verify custom card matches when specifically targeted.
-	envoyCards := MatchPitfallCards([]*db.Asset{{Technologies: []string{"Envoy"}}}, "", dir, 2)
-	foundCustom := false
-	for _, c := range envoyCards {
-		if c.ID == "custom-k8s" {
-			foundCustom = true
-		}
-	}
-	if !foundCustom {
-		t.Fatalf("expected custom-k8s card to match Envoy asset, got %+v", envoyCards)
-	}
-}
 
 func TestRenderAssetNotesBlock(t *testing.T) {
 	p1, _ := json.Marshal(map[string]any{"summary": "存在 Cloudflare WAF，触发规则返回 403", "detail": "单 IP 超过 20req/s 触发拦截", "asset_note": true})

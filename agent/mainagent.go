@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -144,7 +143,6 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
-	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	sysPrompt := mainAgentSystem(goal, m.workDir, mainDir)
 	if m.srcContextFn != nil {
 		if snap := strings.TrimSpace(m.srcContextFn(ctx)); snap != "" {

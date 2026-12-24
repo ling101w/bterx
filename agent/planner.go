@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -463,8 +462,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		situational += fmt.Sprintf("\n\n【任务剩余时间】：约 %d 秒（%.1f 分钟，截止于 %s）。仅当在跑 Worker 已进入明确突破/提取收尾且剩余时间紧迫时，可调用 extend_task_deadline 申请有限续时（有累计上限，勿无进展空耗）。",
 			rem, float64(rem)/60.0, time.Unix(tc.DeadlineUnix, 0).Format("15:04:05"))
 	}
-	// 本任务的工作目录已在上方建好，直接注入审计上下文。
-	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	if !tc.Final {
 		sysBody += plannerDispatchInstruction + plannerCommanderInstruction

@@ -22,7 +22,6 @@ var IntelligenceRecord func(context.Context, int64, int64, string, db.Intelligen
 var IntelligenceList func(context.Context, db.IntelligenceFilter) (*db.IntelligencePage, error)
 var IntelligenceGet func(context.Context, int64, int64) (*db.Intelligence, error)
 var MaterialSave func(context.Context, int64, int64, string, db.IntelligenceInput) (int64, error)
-var CredentialRecorded func()
 var CredentialMaterialBridge func(ctx context.Context, taskID, intelID int64, summary, content string)
 
 func intelligenceEnabled() bool { return IntelligenceEnabled != nil && IntelligenceEnabled() }

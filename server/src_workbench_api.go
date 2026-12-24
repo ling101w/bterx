@@ -58,11 +58,6 @@ func (s *Server) registerV28SRCWorkbenchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tasks/{id}/object-experiments/restore", s.v28RestoreObjectExperiment)
 	mux.HandleFunc("GET /api/project-memory", s.v28GetProjectMemory)
 	mux.HandleFunc("POST /api/project-memory", s.v28SaveProjectMemory)
-	mux.HandleFunc("GET /api/tasks/{id}/suggestions", s.v28ListSuggestions)
-	mux.HandleFunc("POST /api/tasks/{id}/suggestions", s.v28CreateSuggestion)
-	mux.HandleFunc("POST /api/tasks/{id}/suggestions/{sid}/resolve", s.v28ResolveSuggestion)
-	mux.HandleFunc("GET /api/tasks/{id}/todos", s.v28ListTodos)
-	mux.HandleFunc("POST /api/tasks/{id}/todos", s.v28SaveTodo)
 
 	// 5. Enterprise SRC Reporting (CVSS, Lint, 6 Templates, Versions, Diff, Feedback, DOCX/HAR/Raw/Handoff)
 	mux.HandleFunc("GET /api/report/templates", s.v28ListReportTemplates)
@@ -910,103 +905,6 @@ func (s *Server) v28SaveProjectMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, mem)
 }
 
-func (s *Server) v28ListSuggestions(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	list, err := s.m.pg.ListWorkbenchSuggestions(r.Context(), taskID, r.URL.Query().Get("state"))
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"suggestions": list})
-}
-
-func (s *Server) v28CreateSuggestion(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var sug db.WorkbenchSuggestion
-	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&sug); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	sug.TaskID = taskID
-	if err := s.m.pg.CreateWorkbenchSuggestion(r.Context(), &sug); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	s.emitWorkbenchDomainChanged(taskID, "suggestions")
-	writeJSON(w, 200, sug)
-}
-
-func (s *Server) v28ResolveSuggestion(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	sid, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("sid")), 10, 64)
-	if err != nil || sid <= 0 {
-		writeErr(w, 400, "invalid suggestion id")
-		return
-	}
-	var req struct {
-		Decision     string `json:"decision"`
-		AppliedRef   string `json:"applied_ref"`
-		BaseRevision int64  `json:"base_revision"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	out, err := s.m.pg.ResolveWorkbenchSuggestion(r.Context(), sid, req.Decision, req.AppliedRef, req.BaseRevision)
-	if err != nil {
-		writeErr(w, 409, err.Error())
-		return
-	}
-	s.emitWorkbenchDomainChanged(taskID, "suggestions")
-	writeJSON(w, 200, out)
-}
-
-func (s *Server) v28ListTodos(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	list, err := s.m.pg.ListWorkbenchTodos(r.Context(), taskID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"todos": list})
-}
-
-func (s *Server) v28SaveTodo(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var td db.WorkbenchTodo
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&td); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	td.TaskID = taskID
-	if err := s.m.pg.SaveWorkbenchTodo(r.Context(), &td); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	s.emitWorkbenchDomainChanged(taskID, "todos")
-	writeJSON(w, 200, td)
-}
-
 // --- 5. Enterprise SRC Reporting ---
 
 func (s *Server) v28ListReportTemplates(w http.ResponseWriter, _ *http.Request) {
@@ -1244,17 +1142,9 @@ func (s *Server) v28ExportHandoffArchive(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	audit, _ := s.m.pg.AuditTaskCoverage(r.Context(), taskID)
-	sugs, _ := s.m.pg.ListWorkbenchSuggestions(r.Context(), taskID, "")
-	todos, _ := s.m.pg.ListWorkbenchTodos(r.Context(), taskID)
 	records := map[string][]any{}
 	if audit != nil {
 		records["coverage_items"] = []any{audit}
-	}
-	for _, sg := range sugs {
-		records["workbench_suggestions"] = append(records["workbench_suggestions"], sg)
-	}
-	for _, td := range todos {
-		records["workbench_todos"] = append(records["workbench_todos"], td)
 	}
 	raw, sha, err := report.ExportHandoffArchive(taskID, map[string]any{"task_id": taskID}, records)
 	if err != nil {
@@ -1441,8 +1331,6 @@ func (s *Server) v28ExportDebugLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	audit, _ := s.m.pg.AuditTaskCoverage(r.Context(), taskID)
-	sugs, _ := s.m.pg.ListWorkbenchSuggestions(r.Context(), taskID, "")
-	todos, _ := s.m.pg.ListWorkbenchTodos(r.Context(), taskID)
 
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
@@ -1476,12 +1364,8 @@ func (s *Server) v28ExportDebugLogs(w http.ResponseWriter, r *http.Request) {
 		"task_id":     taskID,
 		"exported_at": time.Now().UTC(),
 		"scrubbed":    true,
-		"suggestions": len(sugs),
-		"todos":       len(todos),
 	})
 	writeFile("debug/coverage_audit.json", audit)
-	writeFile("debug/suggestions.json", sugs)
-	writeFile("debug/todos.json", todos)
 	if err := tw.Close(); err != nil && writeErrAcc == nil {
 		writeErrAcc = err
 	}
@@ -1494,10 +1378,8 @@ func (s *Server) v28ExportDebugLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta, _ := json.Marshal(map[string]any{
-		"filename":    fmt.Sprintf("bterx-task-%d-debug.tar.gz", taskID),
-		"bytes":       buf.Len(),
-		"suggestions": len(sugs),
-		"todos":       len(todos),
+		"filename": fmt.Sprintf("bterx-task-%d-debug.tar.gz", taskID),
+		"bytes":    buf.Len(),
 	})
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("X-Bterx-Export-Metadata", string(meta))

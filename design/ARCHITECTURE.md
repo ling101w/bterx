@@ -27,7 +27,7 @@ flowchart TD
     Planner --> LLM
     Compactor --> LLM
 
-    Pi -->|PreToolUse / PostToolUse + 渐进式工具披露网关| Guard["Guard + Intercept/Judge + ToolDisclosureGateway<br/>guard/ · intercept/ · agent/tool_disclosure.go"]
+    Pi -->|PreToolUse / PostToolUse + 渐进式工具披露网关| Guard["Guard + 静态拦截/人工审批 + ToolDisclosureGateway<br/>guard/ · intercept/ · agent/tool_disclosure.go"]
     Guard --> Tools["核心黑板/JS-SourceMap/资产工具 + 6子域懒加载 SRC 工具<br/>agent/src_tools.go · http_send.go · openapi_ingest.go · graphql_grpc.go"]
     Tools --> PG
     Tools --> LocalFiles[("<taskDir>/i<id>/ (脚本产物 + .tool-results/ + .exit-summary.txt)")]
@@ -128,6 +128,6 @@ stateDiagram-v2
 | `traffic/` | MITM 录包与归档前脱敏、透明 `X-Bterx-Identity`/`X-Bterx-Mutator` 注入 Hook、去噪 JSON 结构多身份差分、WebSocket/SSE 帧与断线重放探测 | `SetProxyTransformHook`, `CompareJSONStructurally`, `RunActiveIdentityDiff`, `ProbeProtocolStream` |
 | `report/` | 报告冻结前领域证据契约检查、6 套国内外 SRC/赏金模板、Fail-Closed 认证与敏感词脱敏、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP 与抗解压炸弹 `.tar.zst` 团队交接包 | `LintFindingForFreeze`, `RenderFindingTemplate`, `RedactReportFailClosed`, `BuildFindingDOCX`, `ExportHandoffArchive`, `ImportHandoffArchive` |
 | `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |
-| `guard/`, `intercept/` | 目录与目标范围守卫、TOCTOU-safe (`O_NOFOLLOW` + `(dev,ino)`) 脚本读取、静态命令分析、模型 Judge 审查与待审批通知回调 | `Guard`, `Interceptor`, `SetOnPending` |
-| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 13 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、报告版本、提交反馈、建议/待办、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
+| `guard/`, `intercept/` | 目录与目标范围守卫、静态拦截规则引擎、人工审批队列（审批期间冻结 Worker 墙钟）与待审批通知回调 | `Guard`, `Interceptor`, `SetOnPending`, `ObserveApprovalWait` |
+| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 11 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、报告版本、提交反馈、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
 | `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）、漏洞详情页 SRC 交付与评分面板、离线知识库浏览页 `/system/knowledge` | `SrcWorkbenchTab`, `FindingSrcDeliveryPanel`, `KnowledgeBasePage`, `srcWorkbenchApi` |

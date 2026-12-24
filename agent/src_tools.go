@@ -158,66 +158,17 @@ func NewMainAgentSRCTools(deps SRCToolDeps) []actool.CoreTool {
 			newIdentityListTool(deps),
 			newCoverageAuditTool(deps),
 			newProjectMemoryReadTool(deps),
-			newWorkbenchCreateSuggestionTool(deps),
 		)
 	}
 	tools = append(tools, NewCVSSEvaluateToolWithPG(deps.PG))
 	return tools
 }
 
-func newWorkbenchCreateSuggestionTool(deps SRCToolDeps) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name:        "workbench_create_suggestion",
-		Description: "向当前任务的 SRC 协同工作台建议收件箱推送一条结构化跟进建议（供操作员一键采纳或忽略）。",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"kind":    map[string]any{"type": "string", "description": "建议类别，如 next_probe / auth_check / coverage_gap"},
-				"title":   map[string]any{"type": "string", "description": "简短建议标题"},
-				"summary": map[string]any{"type": "string", "description": "具体依据与建议动作"},
-			},
-			"required": []any{"title"},
-		},
-		ReadOnly: func(json.RawMessage) bool { return false },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var args struct {
-				Kind    string `json:"kind"`
-				Title   string `json:"title"`
-				Summary string `json:"summary"`
-			}
-			if err := json.Unmarshal(in, &args); err != nil {
-				return actool.Errorf("invalid workbench_create_suggestion args: " + err.Error()), nil
-			}
-			if strings.TrimSpace(args.Title) == "" {
-				return actool.Errorf("title is required"), nil
-			}
-			kind := strings.TrimSpace(args.Kind)
-			if kind == "" {
-				kind = "next_probe"
-			}
-			sug := &db.WorkbenchSuggestion{
-				TaskID:    deps.TaskID,
-				Kind:      kind,
-				Title:     strings.TrimSpace(args.Title),
-				Rationale: strings.TrimSpace(args.Summary),
-			}
-			if err := deps.PG.CreateWorkbenchSuggestion(ctx, sug); err != nil {
-				return actool.Errorf("workbench_create_suggestion failed: " + err.Error()), nil
-			}
-			b, _ := json.MarshalIndent(sug, "", "  ")
-			return actool.Text(string(b)), nil
-		},
-	})
-}
-
 // BuildWorkerSRCWorkbenchIndex queries lightweight metadata from the task's SRC
 // workbench tables (zero plaintext secrets). Returns "" when nothing is
 // configured (0 token overhead); otherwise returns a crisp 1-line startup index
-// telling Worker what identities, mutators, coverage gaps, dirty objects,
-// long-term memory, and human suggestions are available via bterx_tools_discover.
+// telling Worker what identities, mutators, coverage gaps, dirty objects, and
+// long-term memory are available via bterx_tools_discover.
 func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string {
 	if deps == nil || deps.PG == nil || deps.TaskID <= 0 {
 		return ""
@@ -267,9 +218,6 @@ func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string
 			parts = append(parts, fmt.Sprintf("存在项目长期技术笔记(rev %d，INV-008 reference_only，调 project_memory_read 按需查证)", mem.Revision))
 		}
 	}
-	if sugs, err := deps.PG.ListWorkbenchSuggestions(ctx, deps.TaskID, "pending"); err == nil && len(sugs) > 0 {
-		parts = append(parts, fmt.Sprintf("工作台有 %d 条待跟进人工/协同建议", len(sugs)))
-	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -314,16 +262,6 @@ func BuildPlannerSRCWorkbenchSummary(ctx context.Context, pg *db.DB, taskID int6
 	}
 	if objs, err := pg.ListUncleanedObjectExperiments(ctx, taskID); err == nil && len(objs) > 0 {
 		lines = append(lines, fmt.Sprintf("未清理测试对象: %d 个（收尾前提醒恢复或豁免）", len(objs)))
-	}
-	if sugs, err := pg.ListWorkbenchSuggestions(ctx, taskID, "pending"); err == nil && len(sugs) > 0 {
-		titles := make([]string, 0, min(len(sugs), 3))
-		for i, s := range sugs {
-			if i >= 3 {
-				break
-			}
-			titles = append(titles, s.Title)
-		}
-		lines = append(lines, fmt.Sprintf("待处理工作台建议(%d): %s", len(sugs), strings.Join(titles, " | ")))
 	}
 	if mem, err := pg.GetProjectMemory(ctx, fmt.Sprintf("task:%d", taskID)); err == nil && mem != nil && (strings.TrimSpace(mem.Preferences) != "" || strings.TrimSpace(mem.Notes) != "") {
 		lines = append(lines, fmt.Sprintf("存在项目长期记忆(rev %d，仅作线索参考)", mem.Revision))

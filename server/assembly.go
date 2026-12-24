@@ -236,15 +236,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err != nil {
 			return 0, err
 		}
-		if item.Kind == "credential" {
-			// The durable database row is the source of truth; this wake-up only
-			// reduces latency. The recovery ticker handles missed notifications.
-			if agent.CredentialRecorded != nil {
-				agent.CredentialRecorded()
-			}
-			if agent.CredentialMaterialBridge != nil {
-				agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
-			}
+		if item.Kind == "credential" && agent.CredentialMaterialBridge != nil {
+			agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
 		}
 		return item.ID, nil
 	}
@@ -279,13 +272,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err != nil {
 			return 0, err
 		}
-		if item.Kind == "credential" {
-			if agent.CredentialRecorded != nil {
-				agent.CredentialRecorded()
-			}
-			if agent.CredentialMaterialBridge != nil {
-				agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
-			}
+		if item.Kind == "credential" && agent.CredentialMaterialBridge != nil {
+			agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
 		}
 		return item.ID, nil
 	}

@@ -1078,8 +1078,6 @@ export interface Settings {
   browser_screenshot_timestamp_enabled?: boolean;
   /** 是否向 Agent 注入统一 OPSEC 准则。默认关闭。 */
   opsec_enabled?: boolean;
-  credential_agent_enabled: boolean;
-  credential_traffic_binding: boolean;
   task_intelligence_enabled: boolean; // 默认关闭；关闭不注入情报工具或提示
   task_auto_title_enabled: boolean; // Agent 创建任务时自动生成任务名称
   chat_auto_title_enabled: boolean; // 对话首条消息后自动生成会话标题
@@ -1549,37 +1547,6 @@ export interface InterceptPending {
   created_at: string;
 }
 
-// JudgeConfig: 模型兜底审批(仅当没有任何拦截规则命中时由模型判断)的全局配置。
-export interface JudgeConfig {
-  enabled: boolean;
-  profile_id: number; // 0 = 跟随激活/默认配置
-  prompt: string; // 判定提示词;GET 未设置时后端回填内置模板全文
-  timeout_seconds: number; // 每次模型审批调用的超时
-  retry_count: number; // 审批失败后的额外重试次数，0 = 不重试
-  retry_interval_ms: number; // 审批重试间隔（毫秒），0 = 立即重试
-  fail_action: "allow" | "ask" | "deny"; // 模型出错/超时/不可解析时的回退
-  ask_timeout_seconds: number; // 模型判 ask 转人工后的审批等待超时
-  ask_timeout_action: "allow" | "deny"; // 审批超时后的默认动作
-  incomplete_script_action: "ask" | "model"; // 脚本快照不完整时：人工审查或继续模型审查
-  confidence_threshold: number; // Jev 置信度低于此值时转人工
-}
-
-// JudgeUsage: 模型兜底审批(judge 通道)的累计 token 用量 + 近 N 天每日序列。
-export interface JudgeDayUsage {
-  date: string; // YYYY-MM-DD (UTC)
-  calls: number;
-  input_tokens: number;
-  output_tokens: number;
-}
-export interface JudgeUsage {
-  calls: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  daily: JudgeDayUsage[];
-}
-
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "manual" | "unknown";
@@ -1831,54 +1798,6 @@ export interface RepeaterSendResponse {
   error?: string;
 }
 
-export interface UpdateSettings {
-  proxy: string;
-  github_token_set?: boolean;
-  /** write-only: 仅在 PUT 时传入以设置/清空 GitHub Token */
-  github_token?: string;
-}
-
-/** GET /api/update/check —— 当前版本与 GitHub 最新正式版的比较结果。 */
-export interface UpdateCheck {
-  /** 当前运行的版本；开发构建为 "dev" 或 git describe 的带后缀形式。 */
-  current: string;
-  /** 运行形态。docker 下换装只作用于容器可写层，重建容器会退回镜像版本。 */
-  mode: "docker" | "binary";
-  os: string;
-  arch: string;
-  repo: string;
-  /** 是否存在可回滚的上一版本（artex.old）。 */
-  has_backup: boolean;
-  /** 本次启动时自更新自举的结论（换装失败 / 已回滚等），无事发生时为空。 */
-  boot_notice?: string;
-  rolled_back?: boolean;
-  /** 查询 GitHub 失败时给出原因，此时下面的字段都不会有。 */
-  error?: string;
-  latest?: string;
-  notes?: string;
-  html_url?: string;
-  published_at?: string;
-  /** 当前平台对应的发布包名，以及该 Release 是否真的带了它。 */
-  asset?: string;
-  asset_available?: boolean;
-  size?: number;
-  has_update?: boolean;
-  /** 双方版本号是否可比较；开发构建为 false，此时禁用一键更新。 */
-  comparable?: boolean;
-  /** comparable 为 false 时的说明。 */
-  reason?: string;
-}
-
-/** /api/update/stream 推送的一条更新进度。 */
-export interface UpdateProgress {
-  phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
-  /** 仅下载阶段有意义（0-100）；其余阶段为 -1。 */
-  percent: number;
-  message: string;
-  version?: string;
-  error?: string;
-}
-
 // Original execution selected from an approval, never submitted to the reviewer.
 export interface InterceptExecution {
   conversation_id: number | null;
@@ -1963,46 +1882,7 @@ export interface FindingCaseReviewRun {
 }
 
 export type IntelligenceKind = "credential" | "lead" | "sensitive_data";
-export interface CredentialAccount {
-  label?: string;
-  username?: string;
-  password?: string;
-  token?: string;
-  cookie?: string;
-  endpoint?: string;
-  protocol?: string;
-}
-export interface CredentialTraffic {
-  id: string;
-  url: string;
-  method: string;
-  status: number;
-  side: string;
-  excerpt: string;
-  accounts: number[];
-}
-export interface CredentialAnalysis {
-  state: "queued" | "processing" | "ready" | "error";
-  method?: "rules" | "agent";
-  accounts: CredentialAccount[] | null;
-  traffic: CredentialTraffic[] | null;
-  traffic_state: string;
-  traffic_note?: string;
-  note?: string;
-  error?: string;
-  model?: string;
-  input_tokens: number;
-  output_tokens: number;
-  processed_at?: string;
-}
-export interface CredentialTrafficDetail {
-  reference: CredentialTraffic;
-  req?: string;
-  resp?: string;
-  unavailable: boolean;
-}
 export interface TaskIntelligence {
-  credentials?: CredentialAnalysis;
   source_session?: string;
   id: number;
   task_id: number;
@@ -2020,8 +1900,6 @@ export interface TaskIntelligence {
   inherited: boolean;
 }
 export interface IntelligencePage {
-  credential_agent_enabled: boolean;
-  credential_traffic_binding: boolean;
   items: TaskIntelligence[];
   total: number;
   counts: Record<IntelligenceKind, number>;

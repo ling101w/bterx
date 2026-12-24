@@ -22,8 +22,6 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/connectors"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/intercept/jev"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/notify"
@@ -210,8 +208,6 @@ type Server struct {
 	archiveWake       chan struct{}
 	archiveWG         sync.WaitGroup
 	cleanupWG         sync.WaitGroup
-	credentialWake    chan struct{}
-	credentialWG      sync.WaitGroup
 	cancel            context.CancelCauseFunc
 	proxyReconnect    proxyReconnectSupervisor
 	proxyPoolWake     chan struct{}
@@ -273,7 +269,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg), piLLMGate: newLLMConcurrencyGate(0),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1),
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		workerContainers: agent.NewTaskContainerManager(m.LoadEffectiveWorkerContainerConfig()),
 		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency),
 		reauthTracker:    vault.NewReauthTracker(),
@@ -456,25 +452,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startTaskArchiveWorker()
 	s.startTaskCleanupWorker()
 	if m.pg != nil {
-		agent.CredentialRecorded = func() {
-			select {
-			case s.credentialWake <- struct{}{}:
-			default:
-			}
-		}
 		agent.CredentialMaterialBridge = s.bridgeMaterialCredentialToVault
-		s.seedCredentialProcessor()
-		s.credentialWG.Add(1)
-		go func(c context.Context) { defer s.credentialWG.Done(); s.runCredentialProcessor(c) }(s.ctx)
 		s.startAssetMonitorLoop()
 	}
-	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
 }
 
 // Close stops the server context and waits for all background workers (engine,
-// proxy pool supervisor, task cleanup/archive, credential processor, side-question
-// snapshot flusher) to finish before Manager closes the DB.
+// proxy pool supervisor, task cleanup/archive, side-question snapshot flusher)
+// to finish before Manager closes the DB.
 func (s *Server) Close() {
 	if s == nil {
 		return
@@ -493,7 +479,6 @@ func (s *Server) Close() {
 	s.proxyPoolWG.Wait()
 	s.cleanupWG.Wait()
 	s.archiveWG.Wait()
-	s.credentialWG.Wait()
 	if s.side != nil && s.side.done != nil {
 		<-s.side.done
 	}
@@ -998,12 +983,7 @@ func (s *Server) Handler() http.Handler {
 
 	// 页面一键更新。走的是默认的 JWT 鉴权（auth.go 只放行 /api/auth/* 和
 	// /api/health），所以这几个改动程序自身的接口天然需要登录。
-	mux.HandleFunc("GET /api/update/settings", s.getUpdateSettings)
-	mux.HandleFunc("PUT /api/update/settings", s.putUpdateSettings)
-	mux.HandleFunc("GET /api/update/check", s.updateCheck)
-	mux.HandleFunc("POST /api/update/apply", s.updateApply)
-	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
-	mux.HandleFunc("GET /api/update/stream", s.updateStream)
+	// (self-update routes removed in v2.8.7)
 
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
@@ -1165,12 +1145,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/intelligence", s.listIntelligence)
 	mux.HandleFunc("GET /api/tasks/{id}/intelligence/{intelID}", s.getIntelligence)
 	mux.HandleFunc("PATCH /api/tasks/{id}/intelligence/{intelID}", s.updateIntelligence)
-	mux.HandleFunc("POST /api/tasks/{id}/intelligence/{intelID}/credentials/retry", s.retryCredentials)
-	mux.HandleFunc("GET /api/tasks/{id}/intelligence/{intelID}/traffic/{trafficID}", s.credentialTrafficDetail)
-	mux.HandleFunc("GET /api/assets/{id}/intelligence/{intelID}/traffic/{trafficID}", func(w http.ResponseWriter, r *http.Request) {
-		r.SetPathValue("scope", "assets")
-		s.credentialTrafficDetail(w, r)
-	})
 	mux.HandleFunc("GET /api/assets/{id}/intelligence", func(w http.ResponseWriter, r *http.Request) {
 		r.SetPathValue("scope", "assets")
 		s.listIntelligence(w, r)
@@ -1323,9 +1297,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
 	mux.HandleFunc("GET /api/intercept/tool-config", s.interceptGetToolConfig)
 	mux.HandleFunc("PUT /api/intercept/tool-config", s.interceptSetToolConfig)
-	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
-	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
-	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
+	// (intercept LLM judge routes removed in v2.8.7)
 
 	// v2.8 Muteki SRC Absorption Workbench APIs
 	s.registerV28SRCWorkbenchRoutes(mux)
@@ -1794,42 +1766,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.Provider) == "jev" {
-		apiKey := strings.TrimSpace(req.APIKey)
-		baseURL, model := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Model)
-		if req.ProfileID != nil {
-			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-				if apiKey == "" {
-					apiKey = p.APIKey
-				}
-				if baseURL == "" {
-					baseURL = p.BaseURL
-				}
-				if model == "" {
-					model = p.Model
-				}
-			}
-		}
-		if apiKey == "" {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
-			return
-		}
-		if model == "" {
-			model = jev.DefaultModel
-		}
-		proxy := strings.TrimSpace(req.Proxy)
-		if proxy == "" && req.ProfileID != nil {
-			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-				proxy = p.Proxy
-			}
-		}
-		testCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		lat, reply, err := (jev.Config{BaseURL: baseURL, APIKey: apiKey, Model: model, Proxy: proxy}).TestConnection(testCtx)
-		if err != nil {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "latency_ms": lat.Milliseconds(), "model": model, "reply": truncateReply(reply)})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "Jev 判定模型已在 v2.8.7 移除"})
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -3910,8 +3847,6 @@ func (s *Server) settingsPayload() map[string]any {
 		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, false),
 		db.SettingTaskAutoTitle:                s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
 		db.SettingChatAutoTitle:                s.m.pg.GetBool(db.SettingChatAutoTitle, false),
-		db.SettingCredentialAgent:              s.m.pg.GetBool(db.SettingCredentialAgent, false),
-		db.SettingCredentialTraffic:            s.m.pg.GetBool(db.SettingCredentialAgent, false) && s.m.pg.GetBool(db.SettingCredentialTraffic, false),
 		"llm_record":                           s.m.LLMRecordEnabled(),
 		"web_search_enabled":                   on,
 		"web_search_backend":                   backend,
@@ -4057,8 +3992,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TaskIntelligence    *bool `json:"task_intelligence_enabled"`
 		TaskAutoTitle       *bool `json:"task_auto_title_enabled"`
 		ChatAutoTitle       *bool `json:"chat_auto_title_enabled"`
-		CredentialAgent     *bool `json:"credential_agent_enabled"`
-		CredentialTraffic   *bool `json:"credential_traffic_binding"`
 		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
@@ -4346,9 +4279,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
 	}
-	if req.TaskIntelligence != nil || req.CredentialAgent != nil || req.CredentialTraffic != nil {
-		if err := s.m.pg.SetIntelligenceSettings(r.Context(), req.TaskIntelligence, req.CredentialAgent, req.CredentialTraffic); err != nil {
-			intelligenceError(w, err)
+	if req.TaskIntelligence != nil {
+		if err := s.m.pg.SetBool(db.SettingTaskIntelligence, *req.TaskIntelligence); err != nil {
+			writeErr(w, 500, err.Error())
 			return
 		}
 	}
@@ -4703,7 +4636,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
-	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()

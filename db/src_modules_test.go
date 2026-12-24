@@ -113,7 +113,7 @@ func TestV28SRCModulesStoreLifecycle(t *testing.T) {
 		t.Fatalf("expected revision_conflict on stale baseRevision=1")
 	}
 
-	// 5. Report versions + platform feedback + workbench suggestions & todos.
+	// 5. Report versions + platform feedback.
 	rv := &FindingReportVersion{FindingID: f1, TemplateID: "enterprise-src-v1", State: "frozen", ContentMD: "# Report v1", EvidenceVersion: 1}
 	if err := d.CreateFindingReportVersion(ctx, rv); err != nil || rv.VersionSeq != 1 {
 		t.Fatalf("CreateFindingReportVersion: %v / %+v", err, rv)
@@ -121,16 +121,5 @@ func TestV28SRCModulesStoreLifecycle(t *testing.T) {
 	fb := &FindingPlatformFeedback{FindingID: f1, Kind: "supplement_request", Content: "请补充复现视频或脱敏报文"}
 	if err := d.AddFindingFeedback(ctx, fb); err != nil {
 		t.Fatalf("AddFindingFeedback: %v", err)
-	}
-	sug := &WorkbenchSuggestion{TaskID: task.ID, Kind: "supplement_evidence", Title: "补齐负对照流量", Rationale: "缺少不存在 ID 负对照"}
-	if err := d.CreateWorkbenchSuggestion(ctx, sug); err != nil {
-		t.Fatalf("CreateWorkbenchSuggestion: %v", err)
-	}
-	if _, err := d.ResolveWorkbenchSuggestion(ctx, sug.ID, "accepted", "ex-neg-1", sug.Revision); err != nil {
-		t.Fatalf("ResolveWorkbenchSuggestion: %v", err)
-	}
-	todo := &WorkbenchTodo{TaskID: task.ID, Title: "验证 /api/admin 越权"}
-	if err := d.SaveWorkbenchTodo(ctx, todo); err != nil || todo.ID <= 0 {
-		t.Fatalf("SaveWorkbenchTodo: %v", err)
 	}
 }

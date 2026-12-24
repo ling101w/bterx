@@ -54,7 +54,7 @@
 - **混合渐进式工具披露与内置顺手工具（仅绑定 `worker`，遵守 `INV-001` / `INV-006` / `INV-008`）**：
   - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与依赖包离线 CVE 联动）、`cve_lookup`（宿主机共享只读 SQLite FTS5 SemVer 检索）；
   - 扩展 SRC 工具（全部 17 个均折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，零常驻 Schema 膨胀，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`ws_probe`、`mutator_list`/`mutator_test`、`identity_list`/`identity_diff`、`openapi_ingest`/`openapi_compare`、`graphql_grpc_ingest`/`graphql_bfla_matrix`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`（另 `cvss_evaluate` 绑定下游 Reporter/Retester）；
-  - 宿主机 `intercept` 脚本审查加固为 `O_NOFOLLOW` + `(dev,ino)` 防 TOCTOU 读取；`ArtifactRegistry` 拒绝 0 字节及自报类产物。
+  - 宿主机 `ArtifactRegistry` 拒绝 0 字节及自报类产物，强校验真实落盘 `artifact_id` 与 `traffic_id`。
 
 ## 8. 关联约束
 

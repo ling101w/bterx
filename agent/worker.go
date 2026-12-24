@@ -14,7 +14,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -879,8 +878,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 与 planner「态势块放 user turn」分叉是有意的：planner 本身是产意图的那个、没有单一 mandate，
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// The run-wide intent is not the current tool action. Do not forward it or
-	// inherit a parent run's background into the action reviewer.
-	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	// Keep the isolated runDir context clean.
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	displayProxy := egressAddr
 	if displayProxy == "" && forceWorkerMITMProxy() {
@@ -928,9 +926,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	if autoInjectHintCardsEnabled() {
-		if cards := MatchPitfallCards(targetAssets, intentSummaryText(intent), filepath.Join(w.workDir, "pitfall-cards"), 3); len(cards) > 0 {
-			sysBody += RenderPitfallCardsBlock(cards)
-		}
 		if mechCards := MatchMechanismCardsWithScope(targetAssets, intentSummaryText(intent), resolveKBDirs(w.workDir), kbScope, 3); len(mechCards) > 0 {
 			sysBody += RenderMechanismCardsBlock(mechCards)
 		}
@@ -1139,4 +1134,58 @@ func workerResumePrompt(intent *db.Node) string {
 	}
 	return "【任务续跑 / 重发任务书】原始意图：" + summary +
 		"\n请直接基于历史记录中的已有进展和工作目录产物继续往深推进，避免重复已完成探测或已失败的同一条命令；若已达成目标或证实不可行，请立即写回事实/发现并收尾。"
+}
+
+func RenderAssetNotesBlock(notes []*db.Node) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	type item struct {
+		ID       int64   `json:"id"`
+		Origin   string  `json:"origin,omitempty"`
+		AssetIDs []int64 `json:"asset_ids,omitempty"`
+		Summary  string  `json:"summary"`
+		Detail   string  `json:"detail,omitempty"`
+	}
+	items := make([]item, 0, len(notes))
+	for _, n := range notes {
+		if n == nil {
+			continue
+		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		summary, _ := p["summary"].(string)
+		summary = strings.TrimSpace(summary)
+		if summary == "" {
+			continue
+		}
+		detail, _ := p["detail"].(string)
+		detail = truncateRunes(strings.TrimSpace(detail), 240)
+		items = append(items, item{
+			ID:       n.ID,
+			Origin:   n.Origin,
+			AssetIDs: n.Anchors,
+			Summary:  truncateRunes(summary, 180),
+			Detail:   detail,
+		})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return "\n\n【同资产查证备注（本任务内已有记录，仅为查证提示，非当前事实、授权或验收标准；请以当前实测证据为准）】\n" + string(raw)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }

@@ -7,7 +7,6 @@ import Link from "next/link";
 import { CopyIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { CredentialContent, CredentialTrafficViewer, intelligencePreview } from "@/components/credential-content";
 import { StatusBadge, ToneDot } from "@/components/status-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -37,6 +36,19 @@ const STATUS: Record<IntelligenceKind, Record<string, string>> = {
 };
 function time(value: string) {
   return new Date(value).toLocaleString("zh-CN");
+}
+
+function intelligencePreview(text: string, limit = 260) {
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : text;
+}
+
+function formatIntelligenceContent(text: string) {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
 }
 
 function conversationHref(item: TaskIntelligence) {
@@ -82,8 +94,6 @@ export function IntelligencePanel({
   const [refresh, setRefresh] = React.useState(0);
   const [selected, setSelected] = React.useState<TaskIntelligence | null>(null);
   const [saving, setSaving] = React.useState(false);
-  const [retrying, setRetrying] = React.useState(false);
-  const [trafficTarget, setTrafficTarget] = React.useState<{ item: TaskIntelligence; id: string } | null>(null);
   React.useEffect(() => {
     if (data)
       setSelected((current) => (current ? (data.items.find((item) => item.id === current.id) ?? current) : null));
@@ -269,12 +279,16 @@ export function IntelligencePanel({
                     </TableCell>
                     <TableCell className="align-top whitespace-normal">
                       <div className="flex min-w-0 flex-col gap-2">
-                        <CredentialContent
-                          item={item}
-                          enabled={data.credential_agent_enabled}
-                          onDetails={() => open(item)}
-                          onTraffic={(id) => setTrafficTarget({ item, id })}
-                        />
+                        <div>
+                          <pre className="whitespace-pre-wrap break-all font-mono text-xs">
+                            {intelligencePreview(formatIntelligenceContent(item.content))}
+                          </pre>
+                          {Array.from(formatIntelligenceContent(item.content)).length > 260 ? (
+                            <Button variant="link" size="sm" className="h-auto justify-start p-0 text-xs" onClick={() => open(item)}>
+                              查看完整内容
+                            </Button>
+                          ) : null}
+                        </div>
                         <div className="flex flex-col gap-1 text-xs text-muted-foreground">
                           <span>来源证据</span>
                           <p className="whitespace-pre-wrap break-all">{intelligencePreview(item.evidence, 220)}</p>
@@ -406,35 +420,11 @@ export function IntelligencePanel({
                   复制
                 </Button>
               </div>
-              <CredentialContent
-                item={selected}
-                detail
-                enabled={data?.credential_agent_enabled}
-                onTraffic={(id) => setTrafficTarget({ item: selected, id })}
-              />
-              {selected.kind === "credential" && !selected.inherited && data?.credential_agent_enabled ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={
-                    retrying || selected.credentials?.state === "processing" || selected.credentials?.state === "queued"
-                  }
-                  onClick={async () => {
-                    setRetrying(true);
-                    try {
-                      await api.retryCredentials(selected.task_id, selected.id);
-                      setRefresh((n) => n + 1);
-                      toast.success("已加入凭据处理队列");
-                    } catch (e) {
-                      toast.error((e as Error).message);
-                    } finally {
-                      setRetrying(false);
-                    }
-                  }}
-                >
-                  重新处理凭据
-                </Button>
-              ) : null}
+              <div className="max-h-72 overflow-auto rounded-lg bg-muted p-3">
+                <pre className="whitespace-pre-wrap break-all font-mono text-xs">
+                  {formatIntelligenceContent(selected.content)}
+                </pre>
+              </div>
               <p className="text-sm">来源证据</p>
               <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-3 text-xs">
                 {selected.evidence}
@@ -453,13 +443,6 @@ export function IntelligencePanel({
           ) : null}
         </DialogContent>
       </Dialog>
-      <CredentialTrafficViewer
-        scope={scope}
-        scopeId={scopeId}
-        item={trafficTarget?.item ?? null}
-        trafficId={trafficTarget?.id ?? null}
-        onClose={() => setTrafficTarget(null)}
-      />
     </div>
   );
 }

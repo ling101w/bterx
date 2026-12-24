@@ -1075,9 +1075,6 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		}
 		callCtx, cancel := context.WithCancel(runCtx)
 		defer cancel()
-		if pending := b.pendingWritesSnapshot(); len(pending) > 0 {
-			callCtx = intercept.WithPendingScripts(callCtx, pending)
-		}
 		if obs := b.approvalWaitObserver(); obs.OnStart != nil || obs.OnEnd != nil {
 			callCtx = intercept.WithApprovalWaitObserver(callCtx, obs)
 		}

@@ -6,7 +6,6 @@ import {
   ActivityIcon,
   AlertTriangleIcon,
   BookOpenIcon,
-  CheckIcon,
   DatabaseIcon,
   DownloadIcon,
   FlameIcon,
@@ -18,7 +17,6 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
   WrenchIcon,
-  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -44,8 +42,6 @@ import {
   type StreamProbeResult,
   type TaskIdentityRow,
   type TaskMutatorRow,
-  type WorkbenchSuggestion,
-  type WorkbenchTodo,
   srcWorkbenchApi,
 } from "@/lib/src-workbench-api";
 
@@ -61,17 +57,12 @@ export function SrcWorkbenchTab({
   const [subTab, setSubTab] = React.useState("collab");
   const [loading, setLoading] = React.useState(false);
 
-  // 1. Collaboration, Memory, Suggestions, Todos, Monitors
-  const [suggestions, setSuggestions] = React.useState<WorkbenchSuggestion[]>([]);
-  const [todos, setTodos] = React.useState<WorkbenchTodo[]>([]);
+  // 1. Collaboration, Memory & Monitors
   const [memory, setMemory] = React.useState<ProjectMemory | null>(null);
   const [monitors, setMonitors] = React.useState<AssetMonitorRow[]>([]);
   const [memPref, setMemPref] = React.useState("");
   const [memNotes, setMemNotes] = React.useState("");
   const [memMode, setMemMode] = React.useState<"append" | "replace">("append");
-  const [newTodoTitle, setNewTodoTitle] = React.useState("");
-  const [newSugTitle, setNewSugTitle] = React.useState("");
-  const [newSugSummary, setNewSugSummary] = React.useState("");
   const [monName, setMonName] = React.useState("");
   const [monConnector, setMonConnector] = React.useState("fofa");
   const [monQuery, setMonQuery] = React.useState("");
@@ -144,9 +135,7 @@ export function SrcWorkbenchTab({
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [sugs, tds, mem, mons, cov, objs, ids, muts, mans] = await Promise.all([
-        srcWorkbenchApi.listSuggestions(taskId).catch(() => ({ suggestions: [] })),
-        srcWorkbenchApi.listTodos(taskId).catch(() => ({ todos: [] })),
+      const [mem, mons, cov, objs, ids, muts, mans] = await Promise.all([
         srcWorkbenchApi.getProjectMemory(scopeKey).catch(() => ({ memory: null, reference_only: true })),
         srcWorkbenchApi.listMonitors(taskId).catch(() => ({ monitors: [] })),
         srcWorkbenchApi.coverageAudit(taskId).catch(() => null),
@@ -155,8 +144,6 @@ export function SrcWorkbenchTab({
         srcWorkbenchApi.listMutators(taskId).catch(() => ({ mutators: [] })),
         srcWorkbenchApi.connectorManifests().catch(() => ({ manifests: [] })),
       ]);
-      setSuggestions(sugs.suggestions ?? []);
-      setTodos(tds.todos ?? []);
       setMemory(mem.memory ?? null);
       if (mem.memory) {
         setMemPref(mem.memory.preferences ?? "");
@@ -223,12 +210,7 @@ export function SrcWorkbenchTab({
           <TabsList className="min-w-max">
             <TabsTrigger value="collab">
               <BookOpenIcon className="mr-1.5 size-3.5" />
-              协作与记忆
-              {suggestions.filter((s) => s.state === "pending").length > 0 && (
-                <Badge variant="secondary" className="ml-1.5 h-4 px-1 text-[10px]">
-                  {suggestions.filter((s) => s.state === "pending").length}
-                </Badge>
-              )}
+              记忆与监控
             </TabsTrigger>
             <TabsTrigger value="coverage">
               <LayersIcon className="mr-1.5 size-3.5" />
@@ -249,174 +231,9 @@ export function SrcWorkbenchTab({
           </TabsList>
         </div>
 
-        {/* 1. Collaboration, Suggestions, Todos, Long-Term Memory, Continuous Monitors */}
+        {/* 1. Long-Term Memory & Continuous Monitors */}
         <TabsContent value="collab" className="mt-0 space-y-4">
           <div className="grid gap-4 lg:grid-cols-2">
-            {/* Suggestions Inbox */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-sm">回合内建议收件箱 ({suggestions.length})</CardTitle>
-                <CardDescription>采纳或忽略 Agent / 协作者提出的低噪声结构化建议（乐观锁防并发覆盖）。</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 text-xs">
-                <div className="flex gap-2">
-                  <Input
-                    value={newSugTitle}
-                    onChange={(e) => setNewSugTitle(e.target.value)}
-                    placeholder="建议标题（如：核查导出接口租户越权）"
-                    className="h-8 text-xs"
-                  />
-                  <Input
-                    value={newSugSummary}
-                    onChange={(e) => setNewSugSummary(e.target.value)}
-                    placeholder="简要依据"
-                    className="h-8 text-xs"
-                  />
-                  <Button
-                    size="sm"
-                    onClick={async () => {
-                      if (!newSugTitle.trim()) return;
-                      try {
-                        await srcWorkbenchApi.createSuggestion(taskId, {
-                          kind: "next_probe",
-                          title: newSugTitle.trim(),
-                          rationale: newSugSummary.trim(),
-                        });
-                        setNewSugTitle("");
-                        setNewSugSummary("");
-                        toast.success("已提交建议");
-                        void loadAll();
-                      } catch (e) {
-                        toast.error((e as Error).message);
-                      }
-                    }}
-                  >
-                    添加
-                  </Button>
-                </div>
-                {suggestions.length === 0 ? (
-                  <p className="text-muted-foreground">暂无待处理建议。</p>
-                ) : (
-                  <div className="space-y-2">
-                    {suggestions.map((s) => (
-                      <div key={s.id} className="flex items-start justify-between gap-2 rounded-md border p-2.5">
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-1.5 font-medium">
-                            <span>{s.title}</span>
-                            <Badge variant={s.state === "pending" ? "default" : "secondary"} className="text-[10px]">
-                              {s.state}
-                            </Badge>
-                          </div>
-                          {s.rationale && <p className="text-muted-foreground">{s.rationale}</p>}
-                        </div>
-                        {s.state === "pending" && (
-                          <div className="flex shrink-0 gap-1">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-7 px-2 text-xs"
-                              onClick={() =>
-                                void srcWorkbenchApi
-                                  .resolveSuggestion(taskId, s.id, { decision: "accepted", base_revision: s.revision })
-                                  .then(() => {
-                                    toast.success("已采纳建议");
-                                    void loadAll();
-                                  })
-                                  .catch((e) => toast.error((e as Error).message))
-                              }
-                            >
-                              <CheckIcon className="mr-1 size-3" /> 采纳
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 px-2 text-xs"
-                              onClick={() =>
-                                void srcWorkbenchApi
-                                  .resolveSuggestion(taskId, s.id, { decision: "dismissed", base_revision: s.revision })
-                                  .then(() => {
-                                    toast.info("已忽略");
-                                    void loadAll();
-                                  })
-                                  .catch((e) => toast.error((e as Error).message))
-                              }
-                            >
-                              <XIcon className="size-3" />
-                            </Button>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-
-            {/* Workbench Todos */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-sm">任务协同待办清单 ({todos.length})</CardTitle>
-                <CardDescription>与 Co-Pilot 共享的结构化跟进事项。</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 text-xs">
-                <div className="flex gap-2">
-                  <Input
-                    value={newTodoTitle}
-                    onChange={(e) => setNewTodoTitle(e.target.value)}
-                    placeholder="新增待办（如：复核 GraphQL mutation 权限矩阵）"
-                    className="h-8 text-xs"
-                  />
-                  <Button
-                    size="sm"
-                    onClick={async () => {
-                      if (!newTodoTitle.trim()) return;
-                      try {
-                        await srcWorkbenchApi.saveTodo(taskId, {
-                          title: newTodoTitle.trim(),
-                          status: "pending",
-                          priority: "medium",
-                          owner: "operator",
-                        });
-                        setNewTodoTitle("");
-                        void loadAll();
-                      } catch (e) {
-                        toast.error((e as Error).message);
-                      }
-                    }}
-                  >
-                    添加
-                  </Button>
-                </div>
-                <div className="space-y-1.5">
-                  {todos.map((td) => (
-                    <div key={td.id} className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5">
-                      <span className={td.status === "done" ? "line-through text-muted-foreground" : ""}>{td.title}</span>
-                      <Select
-                        value={td.status}
-                        onValueChange={(next) =>
-                          void srcWorkbenchApi
-                            .saveTodo(taskId, { ...td, status: next })
-                            .then(() => void loadAll())
-                            .catch((e) => toast.error((e as Error).message))
-                        }
-                      >
-                        <SelectTrigger className="h-7 w-28 text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="pending">待处理</SelectItem>
-                          <SelectItem value="in_progress">进行中</SelectItem>
-                          <SelectItem value="done">已完成</SelectItem>
-                          <SelectItem value="blocked">已阻塞</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ))}
-                  {todos.length === 0 && <p className="text-muted-foreground">暂无待办项。</p>}
-                </div>
-              </CardContent>
-            </Card>
-
             {/* Long-term Project Memory */}
             <Card>
               <CardHeader>

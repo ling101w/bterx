@@ -283,7 +283,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatal(err)
 	}
 	restoredIntel, err := d.GetIntelligence(t.Context(), intel.ID)
-	if err != nil || restoredIntel.Content != "archive-fixture" || restoredIntel.Credentials == nil || len(restoredIntel.Credentials.Accounts) != 1 || len(restoredIntel.Credentials.Traffic) != 1 {
+	if err != nil || restoredIntel.Content != "archive-fixture" {
 		t.Fatalf("intelligence lost after archive: %+v %v", restoredIntel, err)
 	}
 	warningFound := false

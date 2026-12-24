@@ -14,8 +14,7 @@ import (
 	"github.com/Autumn-27/norma/tool"
 )
 
-// Exercise the actual SDK event -> hook -> execution -> result path. No real
-// model or command is used; the probe tool only returns a fixed string.
+// Exercise the actual SDK event -> static intercept rule -> hook -> execution -> result path.
 func TestCaptureApprovalLifecycle(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -31,35 +30,36 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	priorConfig := ic.GetJudgeConfig()
-	t.Cleanup(func() { _ = ic.SetEnabledTools(priorTools); _ = ic.SetJudgeConfig(priorConfig) })
+	t.Cleanup(func() { _ = ic.SetEnabledTools(priorTools) })
 	if err := ic.SetEnabledTools([]string{"ApprovalAuditProbe"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ic.SetJudgeConfig(intercept.JudgeConfig{
-		Enabled:           true,
-		FailAction:        "allow",
-		AskTimeoutSeconds: 1,
-		AskTimeoutAction:  "allow",
-	}); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, tc := range []struct {
 		name, action, status, execution string
 		manual, approve, toolError      bool
+		timeout                         bool
 	}{
-		{"model_fallback", "invalid", "allowed", "succeeded", false, false, false},
-		{"model_allow", "allow", "allowed", "succeeded", false, false, false},
-		{"model_deny", "deny", "denied", "not_executed", false, false, false},
-		{"human_allow_tool_error", "ask", "allowed", "failed", true, true, true},
-		{"human_deny", "ask", "denied", "not_executed", true, false, false},
-		{"timeout_allow", "ask", "timeout", "succeeded", false, false, false},
+		{"rule_allow", "allow", "allowed", "succeeded", false, false, false, false},
+		{"rule_deny", "deny", "denied", "not_executed", false, false, false, false},
+		{"human_allow_tool_error", "ask", "allowed", "failed", true, true, true, false},
+		{"human_deny", "ask", "denied", "not_executed", true, false, false, false},
+		{"timeout_allow", "ask", "timeout", "succeeded", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ic.SetReviewer(func(context.Context, int64, string, intercept.ReviewInput) (intercept.Decision, error) {
-				return intercept.Decision{Action: tc.action, Message: "probe review", ProfileID: 7}, nil
+			rule, err := d.CreateInterceptRule(
+				"test-"+tc.name, "tool_name", "string", "ApprovalAuditProbe",
+				tc.action, "probe rule", 1000, true, tc.timeout, 1, "allow",
+			)
+			if err != nil {
+				t.Fatalf("CreateInterceptRule: %v", err)
+			}
+			ic.Invalidate()
+			t.Cleanup(func() {
+				_ = d.DeleteInterceptRule(rule.ID)
+				ic.Invalidate()
 			})
+
 			g := guard.NewWithInterceptor(ic)
 			taskID := "approval-lifecycle-" + tc.name
 			t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskID) })
@@ -103,7 +103,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 					return tool.Text("probe succeeded"), nil
 				},
 			})
-			_, _, err := captureRun(ctx, agentcore.Options{Provider: provider, Tools: []tool.CoreTool{probe}, Hooks: g.Hooks(),
+			_, _, err = captureRun(ctx, agentcore.Options{Provider: provider, Tools: []tool.CoreTool{probe}, Hooks: g.Hooks(),
 				PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir(), MaxTurns: 2}, "record this review", nil)
 			if err != nil {
 				t.Fatal(err)
@@ -117,24 +117,18 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			a := detail.Audit
-			initialAction := tc.action
-			if tc.action == "invalid" {
-				initialAction = "allow"
-			}
 			wantUserMessage := "record this review"
-			if initialAction == "allow" {
-				// Routine automatic allows keep decision/execution metadata but
-				// intentionally omit the bulky replay context from the audit row.
+			if tc.action == "allow" {
 				wantUserMessage = ""
 			}
-			wantSource := "model"
+			wantSource := "rule"
 			if tc.manual {
 				wantSource = "manual"
 			}
-			if detail.Status != tc.status || detail.DecisionSource != wantSource || a == nil || a.ExecutionStatus != tc.execution || a.ToolUseID != "probe-call" || a.UserMessage != wantUserMessage || a.InitialAction != initialAction || a.ModelFallback != (tc.action == "invalid") || a.ProfileID != 7 {
+			if detail.Status != tc.status || detail.DecisionSource != wantSource || a == nil || a.ExecutionStatus != tc.execution || a.ToolUseID != "probe-call" || a.UserMessage != wantUserMessage || a.InitialAction != tc.action {
 				t.Fatalf("unexpected review: row=%+v audit=%+v", detail.InterceptApprovalRow, a)
 			}
-			if initialAction == "allow" && (len(a.Context) != 0 || a.UserTruncated || a.ContextTruncated) {
+			if tc.action == "allow" && (len(a.Context) != 0 || a.UserTruncated || a.ContextTruncated) {
 				t.Fatalf("routine allow retained replay context: %+v", a)
 			}
 			wantCalls := 1
