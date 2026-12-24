@@ -188,7 +188,9 @@ type Engine struct {
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
 	// in inflight and every later writer is rejected.
-	deleteMu sync.RWMutex
+	deleteMu     sync.RWMutex
+	claimMu      sync.Mutex
+	claimedLocks sync.Map // intentID -> claimedLockReservation (bridges claimNext -> runIntent)
 
 	// Every long-lived task goroutine (planner, workers and deadline coordinator)
 	// runs under one task-scoped context. Successful deletion cancels that context,
@@ -1667,6 +1669,7 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	if intent == nil {
 		return false
 	}
+	defer e.releaseClaimedLock(intent.ID)
 	chosenWorker, pinnedID := e.resolveWorkerForIntent(t, name, intent, worker)
 	if pinnedID > 0 {
 		log.Printf("[worker %s] task %s 领取意图 #%d (pinned profile #%d)", name, t.ID, intent.ID, pinnedID)
@@ -1697,6 +1700,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	tm.setLockedHosts(intentHosts)
 	tm.setResourceKey(intentResourceKey(intent))
+	e.releaseClaimedLock(intent.ID) // telemetry now holds the active lock until defer endIntentTelemetry
 	defer e.endIntentTelemetry(intent.ID)
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
@@ -2180,6 +2184,19 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 	}
 }
 
+type claimedLockReservation struct {
+	taskID      string
+	hostLock    bool
+	hosts       []string
+	resourceKey string
+}
+
+func (e *Engine) releaseClaimedLock(intentID int64) {
+	if intentID > 0 {
+		e.claimedLocks.Delete(intentID)
+	}
+}
+
 func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
 	locked := map[string]bool{}
 	e.telemetry.Range(func(_, v any) bool {
@@ -2201,6 +2218,18 @@ func (e *Engine) activeLockedHosts(taskID string) map[string]bool {
 		tm.mu.Unlock()
 		return true
 	})
+	e.claimedLocks.Range(func(_, v any) bool {
+		res, ok := v.(claimedLockReservation)
+		if !ok || res.taskID != taskID || !res.hostLock {
+			return true
+		}
+		for _, h := range res.hosts {
+			if h != "" {
+				locked[h] = true
+			}
+		}
+		return true
+	})
 	return locked
 }
 
@@ -2216,6 +2245,14 @@ func (e *Engine) activeLockedResources(taskID string) map[string]bool {
 			locked[tm.resourceKey] = true
 		}
 		tm.mu.Unlock()
+		return true
+	})
+	e.claimedLocks.Range(func(_, v any) bool {
+		res, ok := v.(claimedLockReservation)
+		if !ok || res.taskID != taskID || res.resourceKey == "" {
+			return true
+		}
+		locked[res.resourceKey] = true
 		return true
 	})
 	return locked
@@ -2324,6 +2361,9 @@ func (e *Engine) distinctInsertedHost(t *Task, detail, summary, currentHost stri
 }
 
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
+	e.claimMu.Lock()
+	defer e.claimMu.Unlock()
+
 	fr, _ := t.Store.Frontier(20)
 	if len(fr) == 0 {
 		return nil
@@ -2353,6 +2393,14 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 			continue
 		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
+			if hostLock || resKey != "" {
+				e.claimedLocks.Store(in.ID, claimedLockReservation{
+					taskID:      t.ID,
+					hostLock:    hostLock,
+					hosts:       hosts,
+					resourceKey: resKey,
+				})
+			}
 			return in
 		}
 	}

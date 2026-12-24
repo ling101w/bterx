@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,6 +371,38 @@ func TestOptInHostLockResourceKeyAndDeepConcurrencyPG(t *testing.T) {
 	if c4 == nil || c4.ID != idResSame {
 		t.Fatalf("expected #%d claimed after session:admin lock released, got %+v", idResSame, c4)
 	}
+	e.releaseClaimedLock(c4.ID)
+
+	// 3. Concurrent claimNext race test: 8 goroutines racing on 4 intents with the
+	// same resource_key must allow AT MOST 1 concurrent claim (zero race window).
+	for i := 0; i < 4; i++ {
+		if _, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+			"summary":      fmt.Sprintf("并发互斥测试 #%d", i),
+			"asset_ids":    []int64{aBig},
+			"resource_key": "mutex:billing",
+		}, 9, []int64{aBig}, nil, "planner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	var claimedIDs []int64
+	var mu sync.Mutex
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if in := e.claimNext(task, fmt.Sprintf("racer#%d", idx)); in != nil {
+				mu.Lock()
+				claimedIDs = append(claimedIDs, in.ID)
+				mu.Unlock()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if len(claimedIDs) != 1 {
+		t.Fatalf("concurrent claimNext on same resource_key claimed %d intents (%v), want exactly 1", len(claimedIDs), claimedIDs)
+	}
+	e.releaseClaimedLock(claimedIDs[0])
 }
 
 func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {

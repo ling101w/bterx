@@ -299,6 +299,7 @@ func (tm *intentTelemetry) setResourceKey(key string) {
 
 func (e *Engine) endIntentTelemetry(intentID int64) {
 	e.telemetry.Delete(intentID)
+	e.releaseClaimedLock(intentID)
 }
 
 // toolCallFingerprint hashes the full tool name, summary, and detail so long

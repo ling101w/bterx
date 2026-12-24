@@ -877,6 +877,9 @@ func newWSProbeTool(deps SRCToolDeps) actool.CoreTool {
 			}
 			sReq := args.StreamProbeRequest
 			sReq.IdentityID = strings.TrimSpace(args.IdentityID)
+			if deps.ProxyAddrFn != nil {
+				sReq.ProxyURL = strings.TrimSpace(deps.ProxyAddrFn())
+			}
 			if sReq.IdentityID != "" {
 				if deps.ResolveJar == nil {
 					return actool.Errorf("identity vault unavailable"), nil

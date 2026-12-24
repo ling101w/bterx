@@ -12,7 +12,7 @@
 
 | 维度 | 当前状态 | 说明 |
 |---|---|---|
-| Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v28_fix_test` 上 `go test -p 1 -race -count=1 ./agent/... ./server/...` 全绿（`agent` 22.6s、`server` 87.1s，0 failures，0 data races，含 `CHG-008` 按需锁/懒加载工具/PG实时投影新测试）；基线 23/23 包全绿 |
+| Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v28_audit_test` 上 `go test -p 1 -race -count=1 ./traffic/... ./agent/... ./server/...` 全绿（`traffic` 8.6s、`agent` 22.4s、`server` 85.0s，0 failures，0 data races，含 `CHG-008` 8 协程并发锁竞态、7 项懒加载工具与 PG 实时投影/去重回归测试）；基线 23/23 包全绿 |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit && npm run build:static` 35/35 静态页全绿通过（含 `/system/knowledge` 只读知识库浏览器与 `SrcWorkbenchTab`） |
 | 嵌入式单二进制（`INV-012`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.1' -o artex ./cmd/artex` 编译成功 |
 | 本机 / 远端实例升级部署 | `预览实例待热更` | 蓝旭服务器（`lanxu-cf`）双入口运行中：主入口 `https://artex.nenuctf.pw`（`18919`）稳定运行原版 `design-v2.8.0-6a2f16b`；预览实例 `18929` 当前运行 `290093e`（本次 `CHG-008` 改动尚未推送热更至 `18929`） |

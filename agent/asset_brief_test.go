@@ -284,11 +284,30 @@ func TestProjectAssetBriefsExcludesRetractedAndSupersededImmediatelyPG(t *testin
 		}
 	}
 
-	// Pi compaction checkpoint must also exclude both retracted and superseded facts.
+	// Pi compaction checkpoint must also exclude both retracted and superseded facts,
+	// and must not duplicate already-rendered facts in the appended asset brief excerpt.
 	i2Node := &db.Node{ID: 99999, Payload: json.RawMessage(fmt.Sprintf(`{"summary":"二轮","asset_ids":[%d]}`, assetID))}
 	ckpt := buildPiCheckpoint(es, i2Node, filepath.Join(taskDir, "i99999"))
 	if strings.Contains(ckpt, "TOXIC_RETRACT_CLAIM") || strings.Contains(ckpt, "TOXIC_SUPERSEDED_CLAIM") {
 		t.Fatalf("retracted/superseded toxic fact leaked into buildPiCheckpoint:\n%s", ckpt)
+	}
+	if strings.Count(ckpt, "实测 /api/v2/me 返回租户字段 tenant_id") != 1 {
+		t.Fatalf("expected fact rendered exactly once in buildPiCheckpoint (no duplication), got count=%d:\n%s",
+			strings.Count(ckpt, "实测 /api/v2/me 返回租户字段 tenant_id"), ckpt)
+	}
+	// Verify RecordIntentAssetBriefs captures a settling intent even while PG state is still "running".
+	iRunID, err := es.AddNode(db.KindIntent, map[string]any{"summary": "刚结束尚未落done的运行中意图", "asset_ids": []int64{assetID}}, 5, "running", "work#2", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iRunNode, _ := es.GetNode(iRunID)
+	RecordIntentAssetBriefs(taskDir, es, iRunNode, []int64{assetID}, 2, filepath.Join(taskDir, fmt.Sprintf("i%d", iRunID)), harness.ReasonTimeout, nil, "超时前已发现新入口 /api/v3/debug")
+	snap, err := LoadAssetBrief(taskDir, assetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(snap, fmt.Sprintf("Intent #%d", iRunID)) || !strings.Contains(snap, "/api/v3/debug") {
+		t.Fatalf("settling running intent missing from materialized disk snapshot:\n%s", snap)
 	}
 }
 

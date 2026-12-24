@@ -40,6 +40,7 @@ type StreamProbeRequest struct {
 	LastEventID    string            `json:"last_event_id,omitempty"` // SSE reconnect resume
 	MaxFrames      int               `json:"max_frames,omitempty"`    // 1..64 (default 16)
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	ProxyURL       string            `json:"-"`
 	Identity       *vault.SessionJar `json:"-"`
 	IdentityID     string            `json:"-"`
 }
@@ -88,21 +89,26 @@ func ProbeProtocolStream(ctx context.Context, req StreamProbeRequest) (*StreamPr
 
 	switch strings.ToLower(strings.TrimSpace(req.Protocol)) {
 	case "ws", "wss", "websocket":
-		return probeWebSocket(ctx, u, hdr, req.SendMessages, maxFrames, timeout, secretVals)
+		return probeWebSocket(ctx, u, hdr, req.SendMessages, maxFrames, timeout, req.ProxyURL, secretVals)
 	case "sse", "eventsource":
-		return probeSSE(ctx, u, hdr, req.LastEventID, maxFrames, timeout, secretVals)
+		return probeSSE(ctx, u, hdr, req.LastEventID, maxFrames, timeout, req.ProxyURL, secretVals)
 	default:
 		return nil, fmt.Errorf("unsupported stream protocol %q (use ws or sse)", req.Protocol)
 	}
 }
 
-func probeWebSocket(ctx context.Context, u *url.URL, hdr http.Header, sendMsgs []string, maxFrames int, timeout time.Duration, secrets []string) (*StreamProbeResult, error) {
+func probeWebSocket(ctx context.Context, u *url.URL, hdr http.Header, sendMsgs []string, maxFrames int, timeout time.Duration, proxyURL string, secrets []string) (*StreamProbeResult, error) {
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: min(timeout, 10*time.Second),
 		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true},
+	}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		if pu, perr := url.Parse(p); perr == nil && pu.Scheme != "" && pu.Host != "" {
+			dialer.Proxy = http.ProxyURL(pu)
+		}
 	}
 	conn, resp, err := dialer.DialContext(pctx, u.String(), hdr)
 	status := 0
@@ -160,7 +166,7 @@ func probeWebSocket(ctx context.Context, u *url.URL, hdr http.Header, sendMsgs [
 	return res, nil
 }
 
-func probeSSE(ctx context.Context, u *url.URL, hdr http.Header, lastEventID string, maxFrames int, timeout time.Duration, secrets []string) (*StreamProbeResult, error) {
+func probeSSE(ctx context.Context, u *url.URL, hdr http.Header, lastEventID string, maxFrames int, timeout time.Duration, proxyURL string, secrets []string) (*StreamProbeResult, error) {
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -174,8 +180,14 @@ func probeSSE(ctx context.Context, u *url.URL, hdr http.Header, lastEventID stri
 		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
 	}
 
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		if pu, perr := url.Parse(p); perr == nil && pu.Scheme != "" && pu.Host != "" {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	}
 	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

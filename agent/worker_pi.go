@@ -1429,24 +1429,6 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 			}
 		}
 	}
-	assetBriefExcerpt := ""
-	if len(intentAssets) > 0 {
-		aids := make([]int64, 0, len(intentAssets))
-		for aid := range intentAssets {
-			aids = append(aids, aid)
-		}
-		sort.Slice(aids, func(i, j int) bool { return aids[i] < aids[j] })
-		taskDir := ""
-		if strings.TrimSpace(runDir) != "" {
-			taskDir = filepath.Dir(filepath.Clean(runDir))
-		}
-		var curID int64
-		if intent != nil {
-			curID = intent.ID
-		}
-		assetBriefExcerpt = RenderProjectedAssetBriefs(ts, taskDir, aids, curID, 2000)
-	}
-
 	hasScopeAnchor := intent != nil && (len(intentAssets) > 0 || len(yielded) > 0 || len(parents) > 0)
 	inScope := func(n *db.Node) bool {
 		if n == nil {
@@ -1473,16 +1455,24 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		maxCrossClues    = 5
 	)
 	var localFindings []*db.Node
+	var omittedFindingIDs []int64
+	renderedNodeIDs := map[int64]bool{}
 	for _, n := range findings {
 		if n == nil || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || n.State == "false_positive" {
 			continue
 		}
-		if inScope(n) && len(localFindings) < maxLocalFindings {
-			localFindings = append(localFindings, n)
+		if inScope(n) {
+			if len(localFindings) < maxLocalFindings {
+				localFindings = append(localFindings, n)
+				renderedNodeIDs[n.ID] = true
+			} else {
+				omittedFindingIDs = append(omittedFindingIDs, n.ID)
+			}
 		}
 	}
 
 	var localFacts, otherFacts []*db.Node
+	var omittedFactIDs []int64
 	localFactCap := maxLocalFacts
 	if !hasScopeAnchor {
 		localFactCap = maxFallbackFacts
@@ -1494,6 +1484,9 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		if inScope(n) {
 			if len(localFacts) < localFactCap {
 				localFacts = append(localFacts, n)
+				renderedNodeIDs[n.ID] = true
+			} else {
+				omittedFactIDs = append(omittedFactIDs, n.ID)
 			}
 		} else {
 			otherFacts = append(otherFacts, n)
@@ -1502,6 +1495,24 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 	var crossClues []map[string]any
 	if hasScopeAnchor && len(otherFacts) > 0 {
 		crossClues = extractCrossAssetClues(otherFacts, anchors, maxCrossClues)
+	}
+
+	assetBriefExcerpt := ""
+	if len(intentAssets) > 0 {
+		aids := make([]int64, 0, len(intentAssets))
+		for aid := range intentAssets {
+			aids = append(aids, aid)
+		}
+		sort.Slice(aids, func(i, j int) bool { return aids[i] < aids[j] })
+		taskDir := ""
+		if strings.TrimSpace(runDir) != "" {
+			taskDir = filepath.Dir(filepath.Clean(runDir))
+		}
+		var curID int64
+		if intent != nil {
+			curID = intent.ID
+		}
+		assetBriefExcerpt = RenderProjectedAssetBriefsExcluding(ts, taskDir, aids, curID, renderedNodeIDs, 2000)
 	}
 
 	if len(localFindings) == 0 && len(localFacts) == 0 && len(crossClues) == 0 && assetBriefExcerpt == "" {
@@ -1578,8 +1589,26 @@ func buildPiCheckpoint(ts *db.ExplorationStore, intent *db.Node, runDir string) 
 		}
 	}
 
+	if len(omittedFindingIDs) > 0 || len(omittedFactIDs) > 0 {
+		b.WriteString("\n## 未展开历史节点（body_delivered: false，按需调 node_detail(id) 拉取）\n")
+		if len(omittedFindingIDs) > 0 {
+			parts := make([]string, 0, min(len(omittedFindingIDs), 20))
+			for _, id := range omittedFindingIDs[:min(len(omittedFindingIDs), 20)] {
+				parts = append(parts, fmt.Sprintf("#%d", id))
+			}
+			b.WriteString("- omitted_findings: " + strings.Join(parts, ", ") + "\n")
+		}
+		if len(omittedFactIDs) > 0 {
+			parts := make([]string, 0, min(len(omittedFactIDs), 20))
+			for _, id := range omittedFactIDs[:min(len(omittedFactIDs), 20)] {
+				parts = append(parts, fmt.Sprintf("#%d", id))
+			}
+			b.WriteString("- omitted_facts: " + strings.Join(parts, ", ") + "\n")
+		}
+	}
+
 	if assetBriefExcerpt != "" {
-		b.WriteString("\n## 同资产历史轮次简报（brief 尾部）\n")
+		b.WriteString("\n## 同资产历史轮次简报（实时投影增量：死胡同/历史轮次/目录产物）\n")
 		b.WriteString(assetBriefExcerpt)
 		b.WriteString("\n")
 	}

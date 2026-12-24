@@ -674,7 +674,7 @@ func workerAvailableCLIHintWithSRC(workDir string, inContainer, hasSRCTools bool
 		builtinDesc += ", cve_lookup(离线组件版本检索)"
 	}
 	if hasSRCTools {
-		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/真并发竞态/OAST外带/覆盖率/脏对象租约/长期记忆/CVSS3.1)"
+		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/WS-SSE探测/真并发竞态/OAST外带/OpenAPI-GraphQL-gRPC差分/覆盖率/脏对象租约/长期记忆/CVSS3.1)"
 	}
 	parts = append(parts, builtinDesc)
 	return "\n**工具箱速览**：" + strings.Join(parts, "；") + "。"

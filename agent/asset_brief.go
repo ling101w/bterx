@@ -357,12 +357,24 @@ func RenderProjectedAssetBriefs(ts *db.ExplorationStore, taskDir string, assetID
 	return ProjectAssetBriefs(ts, taskDir, assetIDs, excludeIntentID, maxRunes).Text
 }
 
+// RenderProjectedAssetBriefsExcluding works like RenderProjectedAssetBriefs but
+// skips node IDs already rendered elsewhere (e.g. Pi compaction checkpoints) so
+// findings and facts are never duplicated while dead_ends, prior intents, and
+// omitted-ID hints still project cleanly.
+func RenderProjectedAssetBriefsExcluding(ts *db.ExplorationStore, taskDir string, assetIDs []int64, excludeIntentID int64, excludeNodeIDs map[int64]bool, maxRunes int) string {
+	return projectAssetBriefs(ts, taskDir, assetIDs, excludeIntentID, 0, "", excludeNodeIDs, maxRunes).Text
+}
+
 // ProjectAssetBriefs builds a live, read-only per-asset handoff directly from
 // PostgreSQL exploration nodes (findings, dead_ends, facts, settled prior
 // intents + run-dir artifacts). Retracted and superseded nodes are excluded
 // immediately, and any node omitted due to rune budget is explicitly listed
 // with body_delivered: false so the next Worker can pull details via node_detail.
 func ProjectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int64, excludeIntentID int64, maxRunes int) AssetBriefProjection {
+	return projectAssetBriefs(ts, taskDir, assetIDs, excludeIntentID, 0, "", nil, maxRunes)
+}
+
+func projectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int64, excludeIntentID, includeSettlingIntentID int64, settlingReason string, excludeNodeIDs map[int64]bool, maxRunes int) AssetBriefProjection {
 	ids := dedupPositiveIDs(assetIDs)
 	if len(ids) == 0 {
 		return AssetBriefProjection{BodyDelivered: true}
@@ -404,7 +416,7 @@ func ProjectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int6
 		allIDs = append(allIDs, id)
 	}
 	anchors, _ := ts.NodeAssets(allIDs)
-	edges, _ := ts.Edges(5000)
+	edges, _ := ts.EdgesTouching(allIDs)
 
 	// Map intent -> assets and child -> parent intents (via RelYields), plus
 	// collect any node targeted by RelSupersedes as an extra belt-and-suspenders filter.
@@ -470,25 +482,29 @@ func ProjectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int6
 	}
 
 	for _, n := range findings {
-		if n == nil || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || n.State == "false_positive" {
+		if n == nil || excludeNodeIDs[n.ID] || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || n.State == "false_positive" {
 			continue
 		}
 		addToBuckets(n, func(b *assetBucket, x *db.Node) { b.findings = append(b.findings, x) })
 	}
 	for _, n := range deadEnds {
-		if n == nil || n.State == db.StateDeadEndSuperseded || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || supersededTargets[n.ID] {
+		if n == nil || excludeNodeIDs[n.ID] || n.State == db.StateDeadEndSuperseded || n.State == db.StateFactRetracted || n.State == db.StateIntentDeleted || supersededTargets[n.ID] {
 			continue
 		}
 		addToBuckets(n, func(b *assetBucket, x *db.Node) { b.deadEnds = append(b.deadEnds, x) })
 	}
 	for _, n := range facts {
-		if n == nil || n.State == db.StateOrigin || n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded || n.State == db.StateIntentDeleted || supersededTargets[n.ID] || isAssetTriagePayload(n.Payload) {
+		if n == nil || excludeNodeIDs[n.ID] || n.State == db.StateOrigin || n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded || n.State == db.StateIntentDeleted || supersededTargets[n.ID] || isAssetTriagePayload(n.Payload) {
 			continue
 		}
 		addToBuckets(n, func(b *assetBucket, x *db.Node) { b.facts = append(b.facts, x) })
 	}
 	for _, n := range intents {
-		if n == nil || n.ID == excludeIntentID || n.State == db.StateIntentDeleted {
+		if n == nil || n.ID == excludeIntentID || excludeNodeIDs[n.ID] || n.State == db.StateIntentDeleted {
+			continue
+		}
+		if includeSettlingIntentID > 0 && n.ID == includeSettlingIntentID {
+			addToBuckets(n, func(b *assetBucket, x *db.Node) { b.intents = append(b.intents, x) })
 			continue
 		}
 		switch n.State {
@@ -582,7 +598,15 @@ func ProjectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int6
 		if sum == "" {
 			sum = "历史意图"
 		}
-		line := fmt.Sprintf("- Intent #%d [%s] %s", n.ID, n.State, sum)
+		stLabel := n.State
+		if includeSettlingIntentID > 0 && n.ID == includeSettlingIntentID && stLabel == "running" {
+			if strings.TrimSpace(settlingReason) != "" {
+				stLabel = strings.TrimSpace(settlingReason)
+			} else {
+				stLabel = "done"
+			}
+		}
+		line := fmt.Sprintf("- Intent #%d [%s] %s", n.ID, stLabel, sum)
 		if strings.TrimSpace(taskDir) != "" {
 			runDir := filepath.Join(taskDir, fmt.Sprintf("i%d", n.ID))
 			var extras []string
@@ -641,15 +665,27 @@ func ProjectAssetBriefs(ts *db.ExplorationStore, taskDir string, assetIDs []int6
 	priorityOrder := []string{db.KindFinding, db.KindDeadEnd, db.KindFact, db.KindIntent}
 	delivered := make([]bool, len(ordered))
 	usedRunes := 0
+	seenAssetHdr := map[int64]bool{}
+	seenSecHdr := map[string]bool{}
 	for _, kind := range priorityOrder {
 		for i, item := range ordered {
 			if item.kind != kind {
 				continue
 			}
-			cost := utf8.RuneCountInString(item.text) + 1
+			extraHdr := 0
+			if !seenAssetHdr[item.assetID] {
+				extraHdr += 24
+			}
+			secKey := fmt.Sprintf("%d:%s", item.assetID, item.kind)
+			if !seenSecHdr[secKey] {
+				extraHdr += 22
+			}
+			cost := utf8.RuneCountInString(item.text) + 1 + extraHdr
 			if usedRunes+cost <= bodyBudget {
 				delivered[i] = true
 				usedRunes += cost
+				seenAssetHdr[item.assetID] = true
+				seenSecHdr[secKey] = true
 			}
 		}
 	}
@@ -813,7 +849,7 @@ func RecordIntentAssetBriefs(taskDir string, ts *db.ExplorationStore, intent *db
 			}
 		}
 		for _, aid := range ids {
-			proj := ProjectAssetBriefs(ts, taskDir, []int64{aid}, 0, assetBriefMaxBytes/2)
+			proj := projectAssetBriefs(ts, taskDir, []int64{aid}, 0, intent.ID, string(reason), nil, assetBriefMaxBytes/2)
 			if err := WriteAssetBriefSnapshot(taskDir, aid, proj.Text); err != nil {
 				log.Printf("[asset-brief] snapshot asset=%d intent=%d: %v", aid, intent.ID, err)
 			}
