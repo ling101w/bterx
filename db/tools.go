@@ -10,19 +10,20 @@ import (
 // (structure read-only, per-param description/default editable), agent binding,
 // and the on/off switch. See schema.sql §H and agent/toolcatalog.go.
 type Tool struct {
-	Key         string          `json:"key"`
-	System      bool            `json:"system"`
-	Description string          `json:"description"`
-	Schema      json.RawMessage `json:"schema"`
-	Agents      []string        `json:"agents"`
-	Enabled     bool            `json:"enabled"`
-	Kind        string          `json:"kind"`     // builtin | command | script | http
-	Exec        json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
-	Deferred    bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
-	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
+	Key            string          `json:"key"`
+	System         bool            `json:"system"`
+	Description    string          `json:"description"`
+	Schema         json.RawMessage `json:"schema"`
+	Agents         []string        `json:"agents"`
+	Enabled        bool            `json:"enabled"`
+	Kind           string          `json:"kind"`     // builtin | command | script | http
+	Exec           json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
+	Deferred       bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
+	UserCustomized bool            `json:"user_customized,omitempty"`
+	Calls          int             `json:"calls"` // runtime ledger aggregate; not stored in tools
 }
 
-const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
+const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred, user_customized`
 
 // SeedTool inserts a built-in tool's code-defined defaults ONCE. ON CONFLICT DO
 // NOTHING: an existing row (possibly edited in the UI) is never overwritten on
@@ -71,8 +72,9 @@ func (d *DB) RemoveAgentFromTool(agentKey, toolKey string) error {
 }
 
 // UpsertToolForce overwrites a tool row with the given code-default values (used by
-// the per-tool "reset" action). It resets description/schema/agents and re-enables
-// the tool, but keeps system=true.
+// the per-tool "reset" action). It resets description/schema/agents, clears
+// user_customized so future code upgrades sync automatically again, and re-enables
+// the tool while keeping system=true.
 func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
@@ -81,14 +83,55 @@ func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) e
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
-INSERT INTO tools(key, system, description, schema, agents, enabled)
-VALUES ($1, true, $2, $3, $4, true)
+INSERT INTO tools(key, system, description, schema, agents, enabled, user_customized)
+VALUES ($1, true, $2, $3, $4, true, false)
 ON CONFLICT (key) DO UPDATE
-  SET description = EXCLUDED.description,
-      schema      = EXCLUDED.schema,
-      agents      = EXCLUDED.agents,
-      enabled     = true`, key, desc, schema, agents)
+  SET description     = EXCLUDED.description,
+      schema          = EXCLUDED.schema,
+      agents          = EXCLUDED.agents,
+      enabled         = true,
+      user_customized = false`, key, desc, schema, agents)
 	return err
+}
+
+// SyncSystemTool implements "Code as Source of Truth" for built-in system tools:
+//   - Fresh DB: inserts the row with user_customized=false.
+//   - Existing uncustomized row (system=true AND user_customized=false): updates
+//     description, schema, and default agent bindings directly from Go code.
+//   - Existing user-customized row (user_customized=true): preserves the user's
+//     explicit UI edits (description, schema, agents, enabled) untouched!
+func (d *DB) SyncSystemTool(key, desc string, schema, agents json.RawMessage) error {
+	if len(schema) == 0 {
+		schema = json.RawMessage("{}")
+	}
+	if len(agents) == 0 {
+		agents = json.RawMessage("[]")
+	}
+	_, err := d.Exec(`
+INSERT INTO tools(key, system, description, schema, agents, enabled, user_customized)
+VALUES ($1, true, $2, $3, $4, true, false)
+ON CONFLICT (key) DO UPDATE
+  SET description = CASE WHEN tools.user_customized THEN tools.description ELSE EXCLUDED.description END,
+      schema      = CASE WHEN tools.user_customized THEN tools.schema      ELSE EXCLUDED.schema      END,
+      agents      = CASE WHEN tools.user_customized THEN tools.agents      ELSE EXCLUDED.agents      END,
+      updated_at  = now()
+WHERE tools.system = true`, key, desc, schema, agents)
+	return err
+}
+
+// PruneRetiredSystemTools deletes retired built-in system tools that are no
+// longer present in Go code (preserving user-customized and custom system=false tools).
+func (d *DB) PruneRetiredSystemTools(activeKeys []string) (int64, error) {
+	if len(activeKeys) == 0 {
+		return 0, nil
+	}
+	res, err := d.Exec(`
+DELETE FROM tools
+WHERE system = true AND user_customized = false AND NOT (key = ANY($1::text[]))`, activeKeys)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // RefreshToolDefaults updates a system tool's model-facing description + schema to the
@@ -107,7 +150,7 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
 	var agents []byte
-	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
+	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred, &t.UserCustomized); err != nil {
 		return nil, err
 	}
 	if len(agents) > 0 {
@@ -215,9 +258,9 @@ func (d *DB) ListCustomTools() ([]*Tool, error) {
 	return out, rows.Err()
 }
 
-// UpdateTool saves the page-editable fields. key is never changed (it is welded to
-// the Go handler). system tools: the caller must keep the schema structure — only
-// per-param description/default and the agent binding are meant to move.
+// UpdateTool saves the page-editable fields and marks the row user_customized=true
+// so Code-as-Source-of-Truth startup sync preserves the user's explicit override
+// until they click "reset to code default" (UpsertToolForce).
 func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enabled bool) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
@@ -226,7 +269,7 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
-UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
+UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, user_customized=true WHERE key=$1`,
 		key, desc, schema, agents, enabled)
 	return err
 }

@@ -214,3 +214,25 @@ func TestLoginRecipeExecutionAndTracker(t *testing.T) {
 		t.Fatalf("IsRetrySafeMethod contract broken")
 	}
 }
+
+func TestExtractSessionFromCredentialText(t *testing.T) {
+	// 1. JSON credential material with Bearer token + Cookie + URL scopes host cleanly.
+	jar, host, ok := ExtractSessionFromCredentialText(
+		"sandbox 钱包测试账号 A",
+		`{"url":"https://api.eudi-hub.gov.de/v1/profile","x-auth-token":"deadbeef0123456789abcdef01234567","cookie":"sid=live_sess_987654; theme=dark"}`,
+	)
+	if !ok || host != "api.eudi-hub.gov.de" || jar == nil {
+		t.Fatalf("expected structured extraction, got ok=%v host=%q jar=%+v", ok, host, jar)
+	}
+	if jar.Headers["X-Auth-Token"] != "deadbeef0123456789abcdef01234567" || len(jar.Cookies) != 2 {
+		t.Fatalf("unexpected jar contents: %+v", jar)
+	}
+
+	// 2. Placeholders and plain non-HTTP notes must be rejected cleanly.
+	if _, _, ok := ExtractSessionFromCredentialText("占位符测试", `{"authorization":"Bearer <token>"}`); ok {
+		t.Fatal("placeholder token must not be extracted into sealed vault")
+	}
+	if _, _, ok := ExtractSessionFromCredentialText("纯笔记", "登录页位于 https://example.test/login 需短信验证码"); ok {
+		t.Fatal("non-credential note must not be extracted into sealed vault")
+	}
+}

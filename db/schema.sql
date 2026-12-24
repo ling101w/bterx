@@ -1004,17 +1004,19 @@ CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
 -- H. 内置工具目录
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS tools (
-    key         TEXT PRIMARY KEY,
-    system      BOOLEAN NOT NULL DEFAULT true,
-    description TEXT    NOT NULL DEFAULT '',
-    schema      JSONB   NOT NULL DEFAULT '{}',
-    agents      JSONB   NOT NULL DEFAULT '[]',
-    enabled     BOOLEAN NOT NULL DEFAULT true,
-    kind        TEXT    NOT NULL DEFAULT 'builtin',
-    exec        JSONB   NOT NULL DEFAULT '{}',
-    deferred    BOOLEAN NOT NULL DEFAULT false,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    key             TEXT PRIMARY KEY,
+    system          BOOLEAN NOT NULL DEFAULT true,
+    description     TEXT    NOT NULL DEFAULT '',
+    schema          JSONB   NOT NULL DEFAULT '{}',
+    agents          JSONB   NOT NULL DEFAULT '[]',
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    kind            TEXT    NOT NULL DEFAULT 'builtin',
+    exec            JSONB   NOT NULL DEFAULT '{}',
+    deferred        BOOLEAN NOT NULL DEFAULT false,
+    user_customized BOOLEAN NOT NULL DEFAULT false,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS user_customized BOOLEAN NOT NULL DEFAULT false;
 DROP TRIGGER IF EXISTS trg_tools_upd ON tools;
 CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

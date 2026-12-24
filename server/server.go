@@ -466,6 +466,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			default:
 			}
 		}
+		agent.CredentialMaterialBridge = s.bridgeMaterialCredentialToVault
 		s.seedCredentialProcessor()
 		s.credentialWG.Add(1)
 		go func(c context.Context) { defer s.credentialWG.Done(); s.runCredentialProcessor(c) }(s.ctx)

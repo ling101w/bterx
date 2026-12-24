@@ -12,7 +12,7 @@
 ## 3. 输出与落盘产物
 
 - **实时进展摘要**：每次工具调用前输出 1 句话进展，由 `supervisor_probe` 实时捕获为 `last_progress_note` 透出给 Planner 与前端。
-- **黑板结构化写回**：`insert_assets`、`record_fact`、`report_finding`，跨账号/跨子域复测场景按需使用 `save_material` / `get_material`。
+- **黑板结构化写回与零 LLM 密封凭据桥接**：`insert_assets`、`record_fact`、`report_finding`，跨账号/跨子域复测场景按需使用 `save_material` / `get_material`；当 `save_material(kind="credential")` 含真实 HTTP 凭据（`Authorization` / `Cookie` / `X-Auth-Token` / JWT）与目标域名时，后端经 `vault.ExtractSessionFromCredentialText` 零 LLM 确定性自动密封写入 `task_identities`（`mat_<id>`），立即供同任务所有 Worker 通过 `identity_list` / `identity_diff` / `http_send(identity_id=...)` 与透明 MITM 注入复用。
 - **工作目录产物**：本意图脚本与结果文件、大输出溢出文件（Pi 落 `.tool-results/`，Norma 落 `cmd-output/`）。
 - **零写回退场兜底**：不再落盘静态 `briefs/asset_<id>.md` 文件（PG 实时投影是唯一交接真相）；当意图未向图谱写回任何节点但产生了末轮分析结论时，仅在意图自身目录下留一份 ≤1.2KB 的 `.exit-summary.txt` 供同资产下一轮实时投影按需引用。
 

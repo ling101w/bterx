@@ -55,7 +55,7 @@
 | 冷图后台快模型分批压缩 | `agent/compaction.go`, `server/task_llm.go` | `Compactor`, `fastFallbackProvider`, `maxBlocksPerRun`(6), `blockTimeout`(90s) |
 | 零成本探针与遥测快照 | `server/supervisor_probe.go` | `intentTelemetry`, `observeWithSignals`, `setToolBudget`, `RunningIntentTelemetryForPlanner`, `isWAFOrRateLimitSignal` |
 | 统一 Profile 并发限流与 Pi 本地代理 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `db/config.go` | `RequestLimiter.Configure`, `Acquire`, `releaseOnCloseBody`, `llmConcurrencyGate.WaitPacing`, `piLLMProxy.acquireSlot` |
-| 事务型启动迁移与 Agent/Tool 种子 | `db/migrations.go`, `server/orchestration.go` | `DB.RunOnceMigration`, `MigrationTx`, `src_planner_funnel_v21`, `planner_prompt_src_commander_v13`, `worker_prompt_compact_v9`, `reporter_prompt_inline_poc_v4`, `reporter_trigger_cvss_v2` |
+| 代码即真相目录同步与事务型启动迁移 | `db/config.go`, `db/tools.go`, `db/migrations.go`, `server/assembly.go`, `server/orchestration.go` | `SyncSystemPrompt`, `SyncSystemTool`, `PruneRetiredSystemTools`, `DB.RunOnceMigration`, `seedOrchestrationTools` |
 | 通用重试、看门狗与原子续时硬顶 | `server/llmretry.go`, `server/watchdog.go`, `server/engine_timeout.go`, `db/tasks.go` | `Watchdog`, `shouldRenewWorkerLease`, `maxLeaseRenewalsFor`, `isSeedIntent`, `MaxDeadlineExtensionCap`, `reserveDeadlineExtension`, `clearDeadlineExtensions` |
 
 ## 6. 关联约束

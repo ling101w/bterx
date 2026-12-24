@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -514,17 +515,28 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	return "created"
 }
 
-// orchestrationToolSeeds seeds the cross-task tools into the tools table so they
-// are bindable per-agent (default: bound to nobody — opt-in for orchestration
-// agents). First-insert only, like the traffic seeds.
+
+// seedOrchestrationTools synchronizes all built-in server/orchestration/platform
+// tools and built-in prompts directly from Go code ("Code as Source of Truth"),
+// replacing 20+ legacy v1..v21 one-shot migration patches while preserving every
+// user customization (tools.user_customized=true and agent_prompts.updated_by!='system').
 func (s *Server) seedOrchestrationTools() {
-	// task-op + platform tools default-bind to the built-in Auto agent (它天生用来
-	// 操作平台)。SeedTool 首插入生效;老库已 seed 的行由 seedAutoDefaultBindings 补绑。
-	autoAgents, err := json.Marshal([]string{"auto"})
-	if err != nil {
-		log.Printf("[tools] marshal auto agent bindings failed: %v", err)
-		return
+	pg := s.m.PG()
+	autoAgents := json.RawMessage(`["auto"]`)
+	autoAndReporter := json.RawMessage(`["auto","reporter"]`)
+	reporterOnly := json.RawMessage(`["reporter"]`)
+	trafficReaderAgents := json.RawMessage(`["auto","reporter","worker","planner","mainagent","pentest"]`)
+	cvssAgents := json.RawMessage(`["worker","mainagent","reporter","retester"]`)
+	retesterOnly := json.RawMessage(`["retester"]`)
+
+	liveKeys := make([]string, 0, 96)
+	for _, sd := range agent.BuiltinToolSeeds() {
+		liveKeys = append(liveKeys, sd.Key)
 	}
+	for _, t := range traffic.SeedToolMetas() {
+		liveKeys = append(liveKeys, t.Name())
+	}
+
 	for _, t := range s.orchestrationTools() {
 		schema, err := json.Marshal(t.InputSchema())
 		if err != nil {
@@ -532,16 +544,26 @@ func (s *Server) seedOrchestrationTools() {
 			continue
 		}
 		bindings := autoAgents
-		switch {
-		case strings.HasPrefix(t.Name(), "supervisor_") || strings.HasPrefix(t.Name(), "chain_review_"):
-			// Legacy supervisor_* & chain_review_* tools are retired (unified into Planner & Dreamer); do not seed into /system/tools/.
-			continue
-		case t.Name() == "bind_finding_traffic" || strings.Contains(t.Name(), "finding_case") || t.Name() == "search_finding_duplicates" || t.Name() == "get_finding_record" || t.Name() == "merge_finding_records" || t.Name() == "suggest_finding_merge":
-			bindings = json.RawMessage(`["reporter"]`)
+		switch t.Name() {
+		case "bind_finding_traffic", "search_finding_duplicates", "get_finding_record",
+			"merge_finding_records", "suggest_finding_merge",
+			"complete_finding_case_review", "update_finding_case_report":
+			bindings = reporterOnly
+		case "get_finding_traffic":
+			bindings = trafficReaderAgents
+		case "update_finding_report", "get_task_node_detail", "list_task_findings",
+			"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
+			"get_task_graph":
+			bindings = autoAndReporter
+		default:
+			if strings.Contains(t.Name(), "finding_case") {
+				bindings = reporterOnly
+			}
 		}
-		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
-			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
+		if err := pg.SyncSystemTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] sync %s failed: %v", t.Name(), err)
 		}
+		liveKeys = append(liveKeys, t.Name())
 	}
 	for _, t := range s.platformTools() {
 		schema, err := json.Marshal(t.InputSchema())
@@ -549,44 +571,55 @@ func (s *Server) seedOrchestrationTools() {
 			log.Printf("[tools] marshal %s schema failed: %v", t.Name(), err)
 			continue
 		}
-		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents); err != nil {
-			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
+		if err := pg.SyncSystemTool(t.Name(), t.Description(), schema, autoAgents); err != nil {
+			log.Printf("[tools] sync %s failed: %v", t.Name(), err)
+		}
+		liveKeys = append(liveKeys, t.Name())
+	}
+	cvssTool := agent.NewCVSSEvaluateTool()
+	if cvssSchema, err := json.Marshal(cvssTool.InputSchema()); err == nil {
+		if err := pg.SyncSystemTool(cvssTool.Name(), cvssTool.Description(), cvssSchema, cvssAgents); err != nil {
+			log.Printf("[tools] sync %s failed: %v", cvssTool.Name(), err)
+		}
+		liveKeys = append(liveKeys, cvssTool.Name())
+	}
+	for _, t := range s.findingRetestTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.SyncSystemTool(t.Name(), t.Description(), schema, retesterOnly); err != nil {
+			log.Printf("[tools] sync %s failed: %v", t.Name(), err)
+		}
+		liveKeys = append(liveKeys, t.Name())
+	}
+
+	// Ensure default reporter agent exists on fresh DB (one-shot so manual deletion sticks)
+	// and keep uncustomized reporter prompt + trigger synced with code.
+	s.seedReporterAgent()
+	if rep, err := pg.GetAgentByKey("reporter"); err == nil && rep != nil {
+		if updated, perr := pg.SyncSystemPrompt(rep.ID, agent.ReporterDefaultPrompt); perr != nil {
+			log.Printf("[prompts] sync reporter 失败: %v", perr)
+		} else if updated {
+			log.Printf("[prompts] reporter 默认提示词已从代码同步最新")
 		}
 	}
-	s.refreshBuiltinToolSchemas()
-	s.seedAutoDefaultBindings()
-	s.seedPlannerDefaultBindings()
-	s.seedPlannerListAssetsBinding()
-	s.seedCompanyScopeRebind()
-	s.seedWorkerReadToolsUnbind() // list_facts/list_companies/list_worker_traces 从 worker 默认解绑(一次性)
-	s.seedWorkerReadbackRebind()  // 修复旧迁移误删：把 search_all_worker_traces/get_worker_trace/node_detail 补绑回 worker(一次性)
-	s.seedAutoReportFindingBinding()
-	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
-	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
-	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
-	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
-	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
-	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
-	s.migrateReporterWorkflow()       // 修复旧库残留的 reproduction 工具/提示词绑定
-	s.reseedReporterPrompt()          // reporter 提示词:新增精确绑定编号规范与 Python 复现 PoC 章节(一次性)
+	s.upgradeReporterTriggerMessage()
 	if s.m.pg.GetBool(settingBrowserScreenshot, false) {
-		// Re-apply the opt-in after startup seeding so an existing database gets
-		// both reporter visibility and the repaired Playwright launch arguments.
 		if err := s.setReporterBrowserScreenshotVisibility(true); err != nil {
 			log.Printf("[reporter] 截图 MCP 启动配置同步失败: %v", err)
 		}
 	}
-	s.seedFindingTrafficTools() // 增加可选证据参数及只读证据工具，保留用户配置
+
+	// Preserve dedicated domain migrations & interrupted review recovery.
+	s.seedFindingTrafficTools()
 	s.seedFindingWorkflowTools()
 	s.seedFindingCaseTools()
-	s.retireLegacyChainReviewer()
-	s.seedPlannerCommanderTools()
-	s.seedPlannerDeadlineTool()
-	s.seedSRCPlannerTools()
-	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
-	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
-	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
+	s.retireLegacyAgents()
+
+	// Automatically prune retired, uncustomized built-in system tools no longer in Go code.
+	if pruned, err := pg.PruneRetiredSystemTools(liveKeys); err != nil {
+		log.Printf("[tools] prune retired system tools failed: %v", err)
+	} else if pruned > 0 {
+		log.Printf("[tools] 已自动清理 %d 条已退役未定制内置工具", pruned)
+	}
 }
 
 // runOnceMigration executes a one-shot startup migration atomically via
@@ -605,33 +638,11 @@ func (s *Server) runOnceMigration(flag string, fn func(tx *db.MigrationTx) error
 	return ran
 }
 
-func refreshBuiltinSeedsTx(tx *db.MigrationTx, keys map[string]bool, schemaOnly bool) error {
-	for _, seed := range agent.BuiltinToolSeeds() {
-		if !keys[seed.Key] {
-			continue
-		}
-		schema, err := json.Marshal(seed.Schema)
-		if err != nil {
-			return fmt.Errorf("marshal %s schema: %w", seed.Key, err)
-		}
-		if schemaOnly {
-			if err := tx.RefreshToolSchema(seed.Key, schema); err != nil {
-				return fmt.Errorf("refresh %s schema: %w", seed.Key, err)
-			}
-			continue
-		}
-		if err := tx.RefreshToolDefaults(seed.Key, seed.Desc, schema); err != nil {
-			return fmt.Errorf("refresh %s defaults: %w", seed.Key, err)
-		}
-	}
-	return nil
-}
-
-// retireLegacyChainReviewer disables any existing legacy chain_reviewer agent
-// and its periodic triggers once so it no longer overlaps with the built-in
-// background Dreamer synthesis loop.
-func (s *Server) retireLegacyChainReviewer() {
-	const flag = "retire_chain_reviewer_v1"
+// retireLegacyAgents disables legacy chain_reviewer and experimental standalone
+// reviewer agents once on existing databases so they do not compete with the
+// unified Planner/Dreamer/Challenger loop.
+func (s *Server) retireLegacyAgents() {
+	const flag = "retire_legacy_agents_v2"
 	var disabledTriggers, disabledAgents int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		res, err := tx.Exec(`UPDATE agent_triggers SET enabled=false, updated_at=now() WHERE agent_key=$1 AND enabled=true`, agent.ChainReviewerKey)
@@ -642,454 +653,25 @@ func (s *Server) retireLegacyChainReviewer() {
 		if err != nil {
 			return err
 		}
-		res, err = tx.Exec(`UPDATE agents SET enabled=false, updated_at=now() WHERE key=$1 AND enabled=true`, agent.ChainReviewerKey)
+		res, err = tx.Exec(`UPDATE agents SET enabled=false, updated_at=now() WHERE key IN ($1, 'reviewer') AND enabled=true`, agent.ChainReviewerKey)
 		if err != nil {
 			return err
 		}
 		disabledAgents, err = res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		retiredSupervisorTools := []string{
-			"supervisor_board", "supervisor_inspect", "supervisor_kill_intent",
-			"supervisor_dispatch_intent", "supervisor_retract_fact",
-			"supervisor_steer_worker", "supervisor_record_asset_note",
-		}
-		for _, toolKey := range retiredSupervisorTools {
-			if err := tx.RemoveAgentFromTool(agent.ChainReviewerKey, toolKey); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if !ran {
-		return
-	}
-	if disabledTriggers > 0 {
-		log.Printf("[chain_reviewer] 已停用 %d 条旧版 chain_reviewer 触发器（跨链路复盘已由 Dreamer 接管）", disabledTriggers)
-	}
-	if disabledAgents > 0 {
-		log.Printf("[chain_reviewer] 已停用旧版 chain_reviewer agent（跨链路复盘已由 Dreamer 接管）")
-	}
-}
-
-// seedPlannerCommanderTools ensures both fresh and existing databases grant the
-// unified Task Commander tools to planner and refresh updated built-in schemas.
-func (s *Server) seedPlannerCommanderTools() {
-	const flag = "planner_commander_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("planner", []string{
-			"list_llm_profiles", "retract_fact", "record_asset_note",
-		}); err != nil {
-			return err
-		}
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			"add_intent": true, "kill_work": true, "steer_work": true,
-			"record_fact": true, "retract_fact": true, "record_asset_note": true,
-		}, true)
-	})
-}
-
-// seedPlannerDeadlineTool binds extend_task_deadline to planner on existing
-// databases.
-func (s *Server) seedPlannerDeadlineTool() {
-	const flag = "planner_deadline_extension_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("planner", []string{agent.ExtendTaskDeadlineToolName}); err != nil {
-			return err
-		}
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			agent.ExtendTaskDeadlineToolName: true,
-		}, false)
-	})
-}
-
-// seedSRCPlannerTools binds active SRC tools (escalate_work, materials vault,
-// downstream reporter/retester verification tools) and unbinds retired tools on
-// existing databases.
-func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v21"
-	var disabledReviewers, deletedTools int64
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("planner", []string{
-			agent.EscalateWorkToolName,
-			agent.ListMaterialsToolName,
-			"prove_goal",
-		}); err != nil {
-			return err
-		}
-		// Unbind retired, overlapping, or policy-blocked DB bindings from planner.
-		for _, k := range []string{
-			agent.TriageAssetsToolName,
-			"get_worker_workpad",
-			"request_goal_review",
-			"get_worker_output",
-			"list_companies",
-			"diff_identity",
-			"update_playbook",
-			"goal_met",
-			"report_finding",
-			"add_company_scope",
-			"add_task_scope",
-			"get_finding_traffic",
-		} {
-			if err := tx.RemoveAgentFromTool("planner", k); err != nil {
-				return err
-			}
-		}
-		if err := tx.AddAgentToToolBinding("worker", []string{
-			agent.ListMaterialsToolName,
-			agent.GetMaterialToolName,
-			agent.SaveMaterialToolName,
-			agent.CVELookupToolName,
-			agent.ReconProbeToolName,
-			agent.JSExtractToolName,
-			"diff_identity",
-		}); err != nil {
-			return err
-		}
-		for _, k := range []string{
-			"get_finding_traffic",
-			"update_workpad",
-			"delegate_subtask",
-			"record_intelligence",
-			"search_all_worker_traces",
-		} {
-			if err := tx.RemoveAgentFromTool("worker", k); err != nil {
-				return err
-			}
-		}
-		if err := tx.AddAgentToToolBinding("mainagent", []string{
-			agent.ListMaterialsToolName,
-			agent.GetMaterialToolName,
-			agent.SaveMaterialToolName,
-		}); err != nil {
-			return err
-		}
-		if err := tx.RemoveAgentFromTool("mainagent", "get_worker_workpad"); err != nil {
-			return err
-		}
-		if err := tx.RemoveAgentFromTool("mainagent", "record_intelligence"); err != nil {
-			return err
-		}
-		// Lightweight Goals helper tools so Goals agent decides batch scope import instead of hard-coded Go preemption.
-		if err := tx.AddAgentToToolBinding("goals", []string{
-			agent.ParseScopeTargetsToolName,
-			agent.BatchImportScopeToolName,
-		}); err != nil {
-			return err
-		}
-		// Retire V2 experimental independent Reviewer (ADR-006): Planner directly owns prove_goal again.
-		res, err := tx.Exec(`UPDATE agents SET enabled=false, updated_at=now() WHERE key='reviewer' AND enabled=true`)
-		if err != nil {
-			return err
-		}
-		disabledReviewers, err = res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		for _, k := range []string{
-			"graph_overview", "list_goals", "list_findings", "list_facts", "node_detail", "expand_digest",
-			"get_worker_trace", "search_all_worker_traces", "list_assets", "list_untested_assets",
-			"diff_identity", "traffic_search", "traffic_get", "traffic_blob",
-			"prove_goal", "reject_goal_review", "request_goal_review",
-			agent.VerifyPoCToolName, agent.ListMaterialsToolName, agent.GetMaterialToolName,
-		} {
-			if err := tx.RemoveAgentFromTool("reviewer", k); err != nil {
-				return err
-			}
-		}
-		// Verification & traffic-diff belong to downstream Finding agents (reporter / retester),
-		// keeping Workers focused on exploitation and fast finding ingestion.
-		cvssTool := agent.NewCVSSEvaluateTool()
-		if cvssSchema, err := json.Marshal(cvssTool.InputSchema()); err == nil {
-			if err := tx.SeedTool(cvssTool.Name(), cvssTool.Description(), cvssSchema, json.RawMessage(`["worker","mainagent","reporter","retester"]`)); err != nil {
-				return err
-			}
-			if err := tx.RefreshToolDefaults(cvssTool.Name(), cvssTool.Description(), cvssSchema); err != nil {
-				return err
-			}
-		}
-		if err := tx.AddAgentToToolBinding("reporter", []string{agent.VerifyPoCToolName, "diff_identity", cvssTool.Name()}); err != nil {
-			return err
-		}
-		if err := tx.AddAgentToToolBinding("retester", []string{agent.VerifyPoCToolName, "diff_identity", cvssTool.Name()}); err != nil {
-			return err
-		}
-		if err := tx.AddAgentToToolBinding("worker", []string{cvssTool.Name()}); err != nil {
-			return err
-		}
-		if err := tx.AddAgentToToolBinding("mainagent", []string{cvssTool.Name()}); err != nil {
-			return err
-		}
-		if err := tx.RemoveAgentFromTool("planner", cvssTool.Name()); err != nil {
-			return err
-		}
-		if err := tx.RemoveAgentFromTool("worker", agent.VerifyPoCToolName); err != nil {
-			return err
-		}
-		if err := refreshBuiltinSeedsTx(tx, map[string]bool{
-			agent.EscalateWorkToolName:       true,
-			agent.ExtendTaskDeadlineToolName: true,
-			agent.ParseScopeTargetsToolName:  true,
-			agent.BatchImportScopeToolName:   true,
-			agent.ListMaterialsToolName:      true,
-			agent.GetMaterialToolName:        true,
-			agent.SaveMaterialToolName:       true,
-			agent.VerifyPoCToolName:          true,
-			agent.JSExtractToolName:          true,
-			"insert_assets":                  true,
-			"add_intent":                     true,
-			"report_finding":                 true,
-			"record_fact":                    true,
-			"get_worker_trace":               true,
-		}, false); err != nil {
-			return err
-		}
-		// Remove retired/redundant built-in tool rows from /system/tools/ (no longer seeded on startup).
-		retiredSystemTools := []string{
-			"update_workpad", "get_worker_workpad", "delegate_subtask",
-			"request_goal_review", "reject_goal_review",
-			"triage_assets", "update_playbook", "goal_met",
-			"chain_review_snapshot", "chain_review_publish",
-			"supervisor_board", "supervisor_dispatch_intent", "supervisor_inspect",
-			"supervisor_kill_intent", "supervisor_record_asset_note",
-			"supervisor_retract_fact", "supervisor_steer_worker",
-			"record_intelligence",
-		}
-		res, err = tx.Exec(`DELETE FROM tools WHERE system AND key = ANY($1::text[])`, retiredSystemTools)
-		if err != nil {
-			return fmt.Errorf("delete retired system tools: %w", err)
-		}
-		deletedTools, err = res.RowsAffected()
 		return err
 	})
 	if !ran {
 		return
 	}
-	if disabledReviewers > 0 {
-		log.Printf("[reviewer] 已停用实验性独立 reviewer agent（目标验收交回 planner prove_goal）")
+	if disabledTriggers > 0 {
+		log.Printf("[agents] 已停用 %d 条旧版 chain_reviewer 触发器", disabledTriggers)
 	}
-	if deletedTools > 0 {
-		log.Printf("[tools] 已清理 %d 条退役/冗余内置工具记录", deletedTools)
-	}
-}
-
-// migrateReporterWorkflow repairs databases created by the short-lived
-// structured-reproduction reporter. That workflow referenced
-// update_finding_reproduction, which is no longer a runtime tool; leaving the
-// old prompt/trigger in place makes a newly reported vulnerability fail after
-// all evidence has already been collected. User-authored reporter prompts are
-// preserved unless they contain the removed tool contract.
-func (s *Server) migrateReporterWorkflow() {
-	const flag = "reporter_workflow_markdown_v2"
-	var migratedPrompt bool
-	var migratedTriggers int
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		reporter, err := tx.GetAgentByKey("reporter")
-		if err != nil {
-			return err
-		}
-		if reporter == nil {
-			return nil
-		}
-		current, err := tx.CurrentPrompt(reporter.ID)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(current, "update_finding_reproduction") || strings.Contains(current, "漏洞步骤编写 agent") {
-			if _, err := tx.ResetPromptToDefault(reporter.ID, agent.ReporterDefaultPrompt); err != nil {
-				return fmt.Errorf("reset reporter prompt: %w", err)
-			}
-			migratedPrompt = true
-		}
-
-		// 只补齐当前报告流程需要的绑定，不覆盖管理员已有的其它配置。
-		if err := tx.AddAgentToToolBinding("reporter", []string{
-			"update_finding_report", "get_finding_traffic", "bind_finding_traffic",
-			"get_task_node_detail", "list_task_findings", "get_task_worker_trace",
-			"list_task_worker_traces", "search_task_worker_traces", "get_task_graph",
-		}); err != nil {
-			return err
-		}
-		// 旧行保留在工具目录里供历史审计，但不能继续被运行时广告或调用。
-		if _, err := tx.Exec(`UPDATE tools SET enabled=false, updated_at=now() WHERE key='update_finding_reproduction' AND system`); err != nil {
-			return fmt.Errorf("disable update_finding_reproduction: %w", err)
-		}
-
-		triggers, err := tx.ListTriggersFor("reporter")
-		if err != nil {
-			return err
-		}
-		for _, t := range triggers {
-			if !t.OnToolCall || !strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
-				continue
-			}
-			t.ToolCallMessage = reporterToolCallMessage
-			if err := tx.UpdateTrigger(t); err != nil {
-				return fmt.Errorf("update reporter trigger %d: %w", t.ID, err)
-			}
-			migratedTriggers++
-		}
-		return nil
-	})
-	if !ran {
-		return
-	}
-	if migratedPrompt {
-		log.Printf("[reporter] 已将旧版复现步骤提示词迁移为 Markdown 报告流程")
-	}
-	for i := 0; i < migratedTriggers; i++ {
-		log.Printf("[reporter] 已将旧 reproduction 触发器迁移为报告保存流程")
-	}
-}
-
-// refreshBuiltinToolSchemas propagates code schema/description changes on the
-// orchestration + platform tools into already-seeded rows ONCE per version flag —
-// SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
-// reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
-// Bump the flag whenever these tools' schemas/descriptions change in code.
-func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_finding_case_tools"
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		tools := append(s.orchestrationTools(), s.platformTools()...)
-		for _, t := range tools {
-			schema, err := json.Marshal(t.InputSchema())
-			if err != nil {
-				return fmt.Errorf("marshal %s schema: %w", t.Name(), err)
-			}
-			if err := tx.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
-				return fmt.Errorf("refresh %s schema: %w", t.Name(), err)
-			}
-		}
-		// 同时把部分内置 agent 工具刷成代码默认：
-		//   - goal_met：旧库 seed 的描述带“结束本轮规划”的误导，会让 planner 把它当成
-		//     “结束空轮”的手段、刚开跑就误判整个任务完成。
-		//   - insert_assets：新增 related 入参(标记资产是否与当前任务相关、决定是否入覆盖度)，
-		//     SeedTool 首插入only，旧库已 seed 的 schema 否则收不到这个新参数。
-		//   - list_facts：改为分页，新增 limit/before/q 入参；旧库已 seed 的空 schema 否则
-		//     在工具管理页显示「无参数」，模型也拿不到这几个参数说明。
-		return refreshBuiltinSeedsTx(tx, map[string]bool{
-			"goal_met": true, "insert_assets": true, "list_facts": true,
-		}, false)
-	})
-	if ran {
-		log.Printf("[tools] 已刷新 orchestration/platform 工具 schema 到代码默认(一次性)")
-	}
-}
-
-// unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
-// a settings flag), so existing DBs match the new default of NO agent. goal_met bypasses
-// per-goal prove_goal to declare the whole task done — powerful/risky and redundant with
-// the prove_goal→auto-complete path — so it ships unbound; users can re-bind it per agent
-// in the UI. A user's own binding to another agent is untouched (we only strip planner).
-func (s *Server) unbindGoalMetDefault() {
-	const flag = "goal_met_unbind_default_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		return tx.RemoveAgentFromTool("planner", "goal_met")
-	})
-}
-
-func (s *Server) reseedBuiltinPrompt(flag, agentKey, logNote string) {
-	var updated bool
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		a, err := tx.GetAgentByKey(agentKey)
-		if err != nil {
-			return err
-		}
-		if a == nil {
-			return nil // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
-		}
-		tmpl := agent.BuiltinPromptSeeds()[agentKey]
-		if tmpl == "" {
-			return nil
-		}
-		// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-		cur, err := tx.CurrentPrompt(a.ID)
-		if err != nil {
-			return err
-		}
-		if cur == tmpl {
-			return nil
-		}
-		if _, err := tx.ResetPromptToDefault(a.ID, tmpl); err != nil {
-			return fmt.Errorf("reset %s prompt: %w", agentKey, err)
-		}
-		updated = true
-		return nil
-	})
-	if ran && updated {
-		log.Printf("[prompts] %s 提示词已追加新默认版本(%s)", agentKey, logNote)
-	}
-}
-
-// reseedGoalsPrompt 把 goals 目标拆解器的提示词刷成【当前代码默认】——因为默认正文新增了
-// 「先抽操作约束(set_constraints)再拆目标」这一步,而 SeedPromptIfEmpty 首插入only,旧库
-// 已有的 version 1 收不到这步。这里用版本管理【追加一个新版本】并切过去(ResetPromptToDefault),
-// 旧的版本仍保留在历史里,用户若自定义过可从版本记录找回。settings flag 守卫 → 只做一次;
-// 以后默认再变就 bump 这个 flag。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。
-func (s *Server) reseedGoalsPrompt() {
-	s.reseedBuiltinPrompt("goals_prompt_constraint_step_v1", "goals", "加入抽操作约束步,一次性")
-}
-
-// reseedMainAgentPrompt 把 mainagent 提示词刷成【当前代码默认】——默认正文新增了「目标全部
-// 达成后 add_intent 直投意图时,反问人是否登记为正式目标」这段引导,而 SeedPromptIfEmpty 首插入
-// only,旧库已有版本收不到。用版本管理【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍
-// 保留在历史里,用户若自定义过可从版本记录找回。settings flag 守卫 → 只做一次。全新库无需处理
-// (SeedPromptIfEmpty 已 seed 最新默认)。与 reseedGoalsPrompt 完全同构。
-func (s *Server) reseedMainAgentPrompt() {
-	s.reseedBuiltinPrompt("mainagent_prompt_goalless_intent_v1", "mainagent", "加入目标达成后反问建目标,一次性")
-}
-
-// reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
-// 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界。
-// 每次默认有实质变更就 bump 下面的 flag 让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
-// 【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍保留在历史里,用户若自定义过可从版本记录
-// 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
-// reseedGoalsPrompt 完全同构。
-func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPrompt("planner_prompt_src_commander_v13", "planner", "彻底删除意图互斥锁、Dreamer 与 Playbook，全并发放开,一次性")
-}
-
-func (s *Server) reseedWorkerPrompt() {
-	s.reseedBuiltinPrompt("worker_prompt_compact_v9", "worker", "退役 delegate_subtask 嵌套副手与磁盘 briefs 追加文件,一次性")
-}
-
-// reseedReporterPrompt upgrades existing databases' reporter agent prompt once
-// to include CVSS 3.1 auto-scoring & persistence, concise low-severity sizing,
-// anti-boilerplate impact bounds, explicit step binding IDs, and runnable Python PoC.
-// Previous versions remain in prompt history for rollback.
-func (s *Server) reseedReporterPrompt() {
-	const flag = "reporter_prompt_inline_poc_v4"
-	var updated bool
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		a, err := tx.GetAgentByKey("reporter")
-		if err != nil || a == nil {
-			return err
-		}
-		cur, err := tx.CurrentPrompt(a.ID)
-		if err != nil {
-			return err
-		}
-		if cur == agent.ReporterDefaultPrompt {
-			return nil
-		}
-		if _, err := tx.ResetPromptToDefault(a.ID, agent.ReporterDefaultPrompt); err != nil {
-			return fmt.Errorf("reset reporter prompt: %w", err)
-		}
-		updated = true
-		return nil
-	})
-	if ran && updated {
-		log.Printf("[prompts] reporter 提示词已追加新默认版本(精确流量编号引用+Python复现PoC,一次性)")
+	if disabledAgents > 0 {
+		log.Printf("[agents] 已停用 %d 个退役旧版 agent（chain_reviewer / reviewer）", disabledAgents)
 	}
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。
-// 该工具是只读的、「不依赖捕获开关」,自动绑定关不关都能读到人工绑定的证据。若这里
-// 写成「启用自动绑定才读」,默认关闭配置下 reporter 就不会传 evidence_version,
-// SetFindingReportVersionByNodeID 便按 legacy 语义写 -1,漏洞详情与 Markdown 导出
-// 从此常驻「证据已变更，报告待更新」,而 UI 上没有任何入口能把它清掉。
 const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
 	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
 	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
@@ -1097,7 +679,6 @@ const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登�
 	"最后调用 update_finding_report(finding_id=finding_node_id, report, evidence_version=实际读取版本) 保存，" +
 	"evidence_version 必须传，否则报告会被永久标记为待更新。不要混用两种编号。"
 
-// 旧版触发消息(v2.8 及之前默认文案)。只有仍与历史默认逐字相同的记录才会被迁移覆盖，用户改过的保持原样。
 const reporterToolCallMessageV2 = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
 	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
 	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
@@ -1108,37 +689,28 @@ const reporterToolCallMessageV1 = "上面刚有一个漏洞被 report_finding �
 	"（工具返回 \"finding recorded: <id>\" 里的数字）与任务 id，按你的职责撰写该漏洞的详细报告，" +
 	"最后调用 update_finding_report(finding_id, report) 保存。"
 
-// upgradeReporterTriggerMessage 把老库里仍是默认文案的 reporter 触发消息刷成新版本。
-// 一次性，且只覆盖未被用户自定义的默认文案。
+// upgradeReporterTriggerMessage upgrades unedited legacy default reporter trigger
+// messages to the current code default while preserving user-customized triggers.
 func (s *Server) upgradeReporterTriggerMessage() {
-	const flag = "reporter_trigger_cvss_v2"
-	var upgraded int
-	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		triggers, err := tx.ListTriggersFor("reporter")
-		if err != nil {
-			return err
+	triggers, err := s.m.pg.ListTriggersFor("reporter")
+	if err != nil {
+		return
+	}
+	for _, t := range triggers {
+		if !t.OnToolCall || t.ToolCallMessage == reporterToolCallMessage {
+			continue
 		}
-		for _, t := range triggers {
-			if !t.OnToolCall || (t.ToolCallMessage != reporterToolCallMessageV1 && t.ToolCallMessage != reporterToolCallMessageV2) {
-				continue // 用户改过或不是 finding 触发器，不动。
-			}
+		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
 			t.ToolCallMessage = reporterToolCallMessage
-			if err := tx.UpdateTrigger(t); err != nil {
-				return fmt.Errorf("update reporter trigger %d: %w", t.ID, err)
+			if err := s.m.pg.UpdateTrigger(t); err != nil {
+				log.Printf("[reporter] sync trigger %d failed: %v", t.ID, err)
 			}
-			upgraded++
 		}
-		return nil
-	})
-	if ran && upgraded > 0 {
-		log.Printf("[reporter] 触发消息已升级为包含 cvss_evaluate 自动评分落库与 evidence_version 回传")
 	}
 }
 
 // seedReporterAgent 预置一个「报告撰写」自定义 agent(builtin=false，可在 UI 编辑/删除)：
-// 绑定 update_finding_report + 任务查询工具，并挂一个「report_finding 被调用即触发」的
-// 触发器 —— 每登记一个漏洞就唤起它写详细报告。一次性(settings flag 守卫)：用户删掉后不再重建。
-// 依赖：orchestration 工具已在本函数上方 SeedTool 入库，故绑定得上。
+// 一次性(settings flag 守卫)：用户删掉后不再重建。
 func (s *Server) seedReporterAgent() {
 	const flag = "reporter_agent_seed_v1"
 	var created bool
@@ -1148,7 +720,7 @@ func (s *Server) seedReporterAgent() {
 			return err
 		}
 		if exist != nil {
-			return nil // key 已被占用(用户手建过)——不覆盖
+			return nil
 		}
 		a, err := tx.CreateAgent("reporter", "报告撰写",
 			"漏洞详细报告撰写：发现漏洞时自动触发，查取证据与执行过程后写 Markdown 报告并回写。")
@@ -1158,22 +730,9 @@ func (s *Server) seedReporterAgent() {
 		if err := tx.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
 			return fmt.Errorf("seed reporter prompt: %w", err)
 		}
-		// 触发运行策略：parallel + none —— 一漏洞一报告、多个 finding 并发各写各的。
-		// merge 必须为 none：否则(默认 all)一波 finding 会被合并成一次运行，并行就没意义。
-		// maxParallel=5：同时最多 5 个报告会话，避免瞬时太多 LLM 调用。
 		if err := tx.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {
 			return fmt.Errorf("set reporter trigger behavior: %w", err)
 		}
-		// 绑定它需要的工具：写报告 + 读证据/执行过程/态势。
-		if err := tx.AddAgentToToolBinding("reporter", []string{
-			"update_finding_report", "get_task_node_detail", "list_task_findings",
-			"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
-			"get_task_graph",
-		}); err != nil {
-			return fmt.Errorf("bind reporter tools: %w", err)
-		}
-		// 触发器：report_finding 被调用即触发（工具返回 "finding recorded: <id>" 带上 finding_id，
-		// 任务 id 也在触发消息里）。
 		if _, err := tx.CreateTrigger(&db.AgentTrigger{
 			AgentKey:        "reporter",
 			Enabled:         true,
@@ -1189,111 +748,4 @@ func (s *Server) seedReporterAgent() {
 	if ran && created {
 		log.Printf("[reporter] 已预置「报告撰写」agent + finding 触发器")
 	}
-}
-
-// seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so
-// conversation-context agents can call it without requiring an intent_id.
-func (s *Server) seedAutoReportFindingBinding() {
-	const flag = "auto_report_finding_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		return tx.AddAgentToToolBinding("auto", []string{"report_finding"})
-	})
-}
-
-// seedPlannerDefaultBindings adds "planner" to report_finding's binding ONCE
-// (guarded by a settings flag), so existing DBs — whose report_finding row was
-// seeded as worker-only — also let the planner record findings. Fresh DBs already
-// get it via PlannerTools(); this only backfills without overriding a user unbind.
-func (s *Server) seedPlannerDefaultBindings() {
-	const flag = "planner_report_finding_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		return tx.AddAgentToToolBinding("planner", []string{"report_finding"})
-	})
-}
-
-// seedPlannerListAssetsBinding adds "planner" to list_assets's binding ONCE
-// (guarded by a settings flag), so existing DBs — whose list_assets row was seeded
-// as auto/pentest-only — also let the planner query the asset store by DSL. Fresh
-// DBs already get it via PlannerTools(); this only backfills without overriding a
-// user unbind.
-func (s *Server) seedPlannerListAssetsBinding() {
-	const flag = "planner_list_assets_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		return tx.AddAgentToToolBinding("planner", []string{"list_assets"})
-	})
-}
-
-// seedCompanyScopeRebind changes add_company_scope's default binding ONCE on
-// existing DBs (guarded by a settings flag): the tool moves off worker and onto
-// planner — defining a company's asset scope is a planning/main/auto concern, not
-// something a worker does mid-exploration. Fresh DBs already get planner via
-// PlannerTools() and lack worker via WorkerTools(); this only backfills old rows.
-// One-shot + flag-guarded so a user who later re-binds worker isn't overridden.
-func (s *Server) seedCompanyScopeRebind() {
-	const flag = "company_scope_rebind_v1" // worker→planner 默认绑定切换
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		if err := tx.AddAgentToToolBinding("planner", []string{"add_company_scope"}); err != nil {
-			return err
-		}
-		return tx.RemoveAgentFromTool("worker", "add_company_scope")
-	})
-}
-
-// seedWorkerReadToolsUnbind strips the read-context tools off worker's default
-// binding ONCE on existing DBs (guarded by a settings flag): a worker executes one
-// intent and writes back — reading facts/companies and listing all workers' traces is
-// a planning/main concern, not the executor's. Fresh DBs already lack these via
-// WorkerTools(); this only backfills old rows without overriding a user who
-// deliberately re-binds worker. Each RemoveAgentFromTool is per-tool +
-// membership-guarded, so planner/mainagent bindings of the same tool are untouched.
-//
-// NOTE: search_all_worker_traces / get_worker_trace / node_detail are intentionally NOT
-// unbound — worker owns them for cross-work look-back + node drill-down (see WorkerTools).
-// They used to be in this list back when worker lacked them; seedWorkerReadbackRebind
-// repairs DBs whose old run stripped them.
-func (s *Server) seedWorkerReadToolsUnbind() {
-	const flag = "worker_readtools_unbind_v1"
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		for _, k := range []string{
-			"list_facts", "list_companies", "list_worker_traces",
-		} {
-			if err := tx.RemoveAgentFromTool("worker", k); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-// seedWorkerReadbackRebind re-binds the cross-work look-back / drill-down tools onto
-// worker ONCE (guarded by a settings flag): an earlier seedWorkerReadToolsUnbind wrongly
-// stripped search_all_worker_traces / get_worker_trace / node_detail from worker after
-// they had been added to WorkerTools(), so any DB that ran that migration lost them.
-// Fresh DBs already have them via WorkerTools() and this is a harmless no-op there.
-// One-shot + flag-guarded so a user who later deliberately unbinds them isn't overridden.
-func (s *Server) seedWorkerReadbackRebind() {
-	const flag = "worker_readback_rebind_v2" // v2: 追加 node_detail
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		return tx.AddAgentToToolBinding("worker", []string{
-			"search_all_worker_traces", "get_worker_trace", "node_detail",
-		})
-	})
-}
-
-// seedAutoDefaultBindings adds "auto" to the task-op + platform tools' bindings
-// ONCE (guarded by a settings flag), so existing DBs whose tool rows were seeded
-// before Auto existed still give Auto its default toolset — without re-adding it
-// after a user deliberately unbinds.
-func (s *Server) seedAutoDefaultBindings() {
-	const flag = "auto_default_bindings_v3" // v3: 替换旧资产工具名，加入 insert_assets/add_company_scope
-	s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
-		keys := make([]string, 0, len(platformToolKeys)+12)
-		for _, t := range s.orchestrationTools() {
-			keys = append(keys, t.Name())
-		}
-		keys = append(keys, platformToolKeys...)
-		// 资产工具：Auto 操作平台常要看/登记资产、管理公司范围。
-		keys = append(keys, "insert_assets", "add_company_scope", "list_assets")
-		return tx.AddAgentToToolBinding("auto", keys)
-	})
 }

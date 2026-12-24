@@ -252,6 +252,62 @@ func (s *Server) v28SaveIdentity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"identity": sum})
 }
 
+// bridgeMaterialCredentialToVault deterministically bridges Worker-saved HTTP
+// credentials (save_material / task_intelligence kind="credential") into the
+// AES-256-GCM sealed task_identities vault with zero LLM calls, closing the gap
+// where autonomous Workers saved credentials into task_intelligence while
+// task_identities stayed empty.
+func (s *Server) bridgeMaterialCredentialToVault(ctx context.Context, taskID, intelID int64, summary, content string) {
+	if s == nil || s.m == nil || s.m.pg == nil || s.vaultKeyring == nil || taskID <= 0 {
+		return
+	}
+	jar, host, ok := vault.ExtractSessionFromCredentialText(summary, content)
+	if !ok || jar == nil {
+		return
+	}
+	ctxID := fmt.Sprintf("mat_%d", intelID)
+	if intelID <= 0 {
+		ctxID = "mat_auto"
+	}
+	if existing, _ := s.resolveTaskJar(ctx, taskID, ctxID); existing != nil {
+		for k, v := range jar.Headers {
+			existing.SetHeader(k, v, host)
+		}
+		existing.Cookies = append(existing.Cookies, jar.Cookies...)
+		if existing.HeaderDomain == "" {
+			existing.HeaderDomain = host
+		}
+		jar = existing
+	}
+	sealed, err := jar.MarshalSealed(s.vaultKeyring)
+	if err != nil {
+		log.Printf("[vault] auto-bridge material#%d seal failed: %v", intelID, err)
+		return
+	}
+	label := strings.TrimSpace(summary)
+	if len(label) > 80 {
+		label = label[:80]
+	}
+	sum := jar.Summary(ctxID, "worker_captured", "", label, "unverified", time.Now())
+	row := &db.TaskIdentityRow{
+		TaskID:             taskID,
+		ContextID:          ctxID,
+		Role:               "worker_captured",
+		AccountLabel:       label,
+		SealedJar:          sealed,
+		HeaderDomain:       sum.HeaderDomain,
+		CookieCount:        sum.CookieCount,
+		ExpiredCookieCount: sum.ExpiredCookieCount,
+		TOTPConfigured:     sum.TOTPConfigured,
+		ProbeStatus:        sum.EffectiveStatus,
+	}
+	if err := s.m.pg.UpsertTaskIdentity(ctx, row); err != nil {
+		log.Printf("[vault] auto-bridge material#%d upsert failed: %v", intelID, err)
+		return
+	}
+	s.emitWorkbenchDomainChanged(taskID, "identities")
+}
+
 func (s *Server) v28ActiveIdentityDiff(w http.ResponseWriter, r *http.Request) {
 	taskID, err := parsePathTaskID(r)
 	if err != nil {

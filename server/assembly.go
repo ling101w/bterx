@@ -202,19 +202,21 @@ func idSet(ids []int64) map[int64]bool {
 	return m
 }
 
-// seedPrompts writes each built-in agent's code-default prompt body into
-// agent_prompts on startup — first-insert only (SeedPromptIfEmpty is a no-op once
-// any version exists), so the DB becomes the authoritative editable source while
-// user edits survive restarts. Runs after seedBuiltins has created the agent rows.
+// seedPrompts synchronizes each built-in agent's code-default prompt into
+// agent_prompts using "Code as Source of Truth": uncustomized system prompts
+// (updated_by='system') stay automatically synced with Go code on every startup,
+// while user edits from /system/agents (updated_by='ui') are preserved untouched.
 func seedPrompts(pg *db.DB) {
 	for key, tmpl := range agent.BuiltinPromptSeeds() {
 		a, err := pg.GetAgentByKey(key)
 		if err != nil || a == nil {
-			log.Printf("[prompts] seed %s 跳过: agent 不存在 (%v)", key, err)
+			log.Printf("[prompts] sync %s 跳过: agent 不存在 (%v)", key, err)
 			continue
 		}
-		if err := pg.SeedPromptIfEmpty(a.ID, tmpl); err != nil {
-			log.Printf("[prompts] seed %s 失败: %v", key, err)
+		if updated, err := pg.SyncSystemPrompt(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] sync %s 失败: %v", key, err)
+		} else if updated {
+			log.Printf("[prompts] %s 默认提示词已从代码同步最新", key)
 		}
 	}
 }
@@ -240,6 +242,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			// reduces latency. The recovery ticker handles missed notifications.
 			if agent.CredentialRecorded != nil {
 				agent.CredentialRecorded()
+			}
+			if agent.CredentialMaterialBridge != nil {
+				agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
 			}
 		}
 		return item.ID, nil
@@ -275,30 +280,38 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err != nil {
 			return 0, err
 		}
-		if item.Kind == "credential" && agent.CredentialRecorded != nil {
-			agent.CredentialRecorded()
+		if item.Kind == "credential" {
+			if agent.CredentialRecorded != nil {
+				agent.CredentialRecorded()
+			}
+			if agent.CredentialMaterialBridge != nil {
+				agent.CredentialMaterialBridge(ctx, taskID, item.ID, input.Title, input.Content)
+			}
 		}
 		return item.ID, nil
 	}
-	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
-	// No startup prune: rows we didn't seed are left alone so future user-defined
-	// custom tools (system=false, added via the UI) survive restarts.
+	// Sync built-in domain tools directly from Go code (Code as Source of Truth):
+	// uncustomized system rows stay up-to-date automatically; user_customized rows
+	// edited in /system/tools survive restarts untouched.
 	for _, s := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(s.Schema)
 		agents, _ := json.Marshal(s.Agents)
-		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
-			log.Printf("[tools] seed %s 失败: %v", s.Key, err)
+		if err := pg.SyncSystemTool(s.Key, s.Desc, schema, agents); err != nil {
+			log.Printf("[tools] sync %s 失败: %v", s.Key, err)
 		}
 	}
-	// Seed the traffic host tools so they're bindable per-agent like built-ins.
-	// Default binding = worker (preserves prior behavior). Their runtime availability
-	// is still gated by the global capture switch (hostTools() returns them only when
-	// capture is on), so an off-capture binding simply never surfaces the tool.
-	trafficAgents, _ := json.Marshal([]string{"worker"})
+	// Sync traffic host tools with exact code-default bindings (diff_identity is
+	// shared across worker/reporter/retester; traffic_* readers on worker/reporter).
+	trafficDefaultAgents, _ := json.Marshal([]string{"worker", "reporter"})
+	diffIdentityAgents, _ := json.Marshal([]string{"worker", "reporter", "retester"})
 	for _, t := range traffic.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
-			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
+		bindings := trafficDefaultAgents
+		if t.Name() == "diff_identity" {
+			bindings = diffIdentityAgents
+		}
+		if err := pg.SyncSystemTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] sync %s 失败: %v", t.Name(), err)
 		}
 	}
 	agent.ToolResolve = newToolResolver(pg, domainReg)

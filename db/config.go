@@ -771,9 +771,7 @@ func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 }
 
 // SeedPromptIfEmpty writes the code-default template as the agent's first prompt
-// version ONLY when it has none yet (current_prompt_id IS NULL). Mirrors
-// SeedTool's first-insert-only philosophy: a user's edited prompt is never
-// clobbered on restart. Idempotent — a no-op once any version exists.
+// version ONLY when it has none yet (current_prompt_id IS NULL).
 func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
 	var cur sql.NullInt64
 	if err := d.QueryRow(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
@@ -784,6 +782,38 @@ func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
 	}
 	_, err := d.SavePrompt(agentID, tmpl, "内置默认", "system")
 	return err
+}
+
+// SyncSystemPrompt implements "Code as Source of Truth" for built-in prompts:
+//   - If the agent has no prompt yet, seeds version 1 with updated_by='system'.
+//   - If the active prompt was seeded/reset by code (updated_by='system' or empty)
+//     and differs from tmpl, updates it in place so code upgrades take effect
+//     automatically without one-shot v1..vN migration flags.
+//   - If the active prompt was explicitly edited by a user (updated_by!='system',
+//     e.g. 'ui'), preserves the user's customization untouched.
+func (d *DB) SyncSystemPrompt(agentID int64, tmpl string) (bool, error) {
+	var pid int64
+	var curTmpl, updatedBy string
+	err := d.QueryRow(`
+SELECT p.id, p.template_text, COALESCE(p.updated_by, 'system')
+FROM agents a
+JOIN agent_prompts p ON p.id = a.current_prompt_id
+WHERE a.id = $1`, agentID).Scan(&pid, &curTmpl, &updatedBy)
+	if err == sql.ErrNoRows {
+		_, serr := d.SavePrompt(agentID, tmpl, "内置默认", "system")
+		return serr == nil, serr
+	}
+	if err != nil {
+		return false, err
+	}
+	if updatedBy != "" && updatedBy != "system" {
+		return false, nil
+	}
+	if curTmpl == tmpl {
+		return false, nil
+	}
+	_, err = d.Exec(`UPDATE agent_prompts SET template_text=$1 WHERE id=$2`, tmpl, pid)
+	return err == nil, err
 }
 
 // ResetPromptToDefault appends the code-default template as a new version and
