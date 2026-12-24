@@ -93,8 +93,8 @@ func manualFindingReportMessage(f *db.DBFinding, taskID int64) string {
 	if taskID > 0 {
 		fmt.Fprintf(&b, "来源任务 ID=%d。\n", taskID)
 	}
-	b.WriteString("先读取 get_finding_traffic(finding_id) 的当前证据清单及 version，再读取节点详情和任务执行记录；只使用实际保存的请求、响应和执行证据，不臆造步骤或数据包。\n")
-	b.WriteString("报告必须包含“概述”“影响与危害”“受影响范围”“复现步骤”“Python 复现 PoC”“根因分析”“修复建议”，并在复现步骤中按“步骤 1、步骤 2 …”完整展开。每个步骤如有绑定流量，必须在证据来源中标明精确编号（如 `绑定 #<binding_id>`）；数据包只能引用该漏洞已绑定的真实流量。在“Python 复现 PoC”章节中先写清使用说明（依赖、命令参数、成功判定），再给出可直接运行的 Python 3 脚本代码块。\n")
+	b.WriteString("先读取 get_finding_traffic(finding_id) 的当前证据清单及 version，再读取节点详情和任务执行记录；只使用实际保存的请求、响应和执行证据，不臆造步骤或数据包。写报告前务必调用一次 cvss_evaluate(finding_id=finding_id, vector, metric_reasons, evidence_status, cwe_id, vuln_class, route, param) 计算并落库 FIRST CVSS 3.1 评分与向量。\n")
+	b.WriteString("报告必须包含“概述”“影响与危害”“受影响范围”“复现步骤”“Python 复现 PoC”“根因分析”“修复建议”，并在复现步骤中按“步骤 1、步骤 2 …”完整展开。低危/信息类报告保持精炼聚焦，影响评估严禁套用与目标部署架构不符的泛化最坏后果模板或拿空列表/JS推断夸大定级。每个步骤如有绑定流量，必须在证据来源中标明精确编号（如 `绑定 #<binding_id>`）；数据包只能引用该漏洞已绑定的真实流量。在“Python 复现 PoC”章节中先写清使用说明（依赖、命令参数、成功判定），再给出可直接运行的 Python 3 脚本代码块。\n")
 	b.WriteString("最后调用 update_finding_report：finding_id 使用探索节点 ID，evidence_version 使用刚读取的证据版本；报告正文保存为 Markdown。")
 	return b.String()
 }

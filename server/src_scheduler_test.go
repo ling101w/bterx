@@ -405,6 +405,69 @@ func TestOptInHostLockResourceKeyAndDeepConcurrencyPG(t *testing.T) {
 	e.releaseClaimedLock(claimedIDs[0])
 }
 
+func TestResolveIntentHostsIgnoresOOSAndConcreteHostSummaryPG(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("oos-lock-regression", "OOS 禁测域名不得导致跨站 host_lock 假死锁", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+
+	taskIDInt, _ := strconv.ParseInt(task.ID, 10, 64)
+	aPID, err := m.assets.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://pid-provider.bundesdruckerei.de/auth", TaskID: taskIDInt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aAcc, err := m.assets.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://account.eudi-hub.gov.de/login", TaskID: taskIDInt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(m)
+
+	// Reproduces 18929 Task #165: both intents explicitly lock their own host AND
+	// repeat "[*.]eid-service.de 一律 OOS 禁测" in summary. They must NOT share
+	// eid-service.de as a lock key or deadlock each other!
+	idA, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary":   "深挖 pid-provider.bundesdruckerei.de 生产鉴权；注意 [*.]eid-service.de 一律 OOS 禁测",
+		"asset_ids": []int64{aPID},
+		"host_lock": true,
+	}, 9, []int64{aPID}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := task.Store.AddIntentWithParentsContext(context.Background(), map[string]any{
+		"summary":   "深挖 account.eudi-hub.gov.de 组织接口（[*.]eid-service.de 一律 OOS 禁测）",
+		"asset_ids": []int64{aAcc},
+		"host_lock": true,
+	}, 8, []int64{aAcc}, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1 := e.claimNext(task, "work#1")
+	if c1 == nil || c1.ID != idA {
+		t.Fatalf("expected intent A #%d claimed first, got %+v", idA, c1)
+	}
+	defer e.releaseClaimedLock(c1.ID)
+
+	for _, h := range e.resolveIntentHosts(task, c1) {
+		if strings.Contains(h, "eid-service.de") {
+			t.Fatalf("OOS domain leaked into resolveIntentHosts: %v", e.resolveIntentHosts(task, c1))
+		}
+	}
+
+	c2 := e.claimNext(task, "work#2")
+	if c2 == nil || c2.ID != idB {
+		t.Fatalf("expected unrelated host intent B #%d claimed concurrently without OOS deadlock, got %+v", idB, c2)
+	}
+	e.releaseClaimedLock(c2.ID)
+}
+
 func TestPlannerSteerWorkCooldownAndEscalationRedirect(t *testing.T) {
 	e := NewEngine(nil)
 	const iid int64 = 4242

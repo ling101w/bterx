@@ -92,17 +92,57 @@ func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 		tools = append(tools, newMutatorTestTool(deps))
 	}
 
-	// 4. reports-retest: deterministic FIRST CVSS 3.1 calculator
-	tools = append(tools, NewCVSSEvaluateTool())
+	// 4. reports-retest: deterministic FIRST CVSS 3.1 calculator (persists to PG when finding_id is passed)
+	tools = append(tools, NewCVSSEvaluateToolWithPG(deps.PG))
 
 	return tools
 }
 
+// CVSSPersistFunc persists a validated CVSS 3.1 evaluation onto the findings
+// table and optionally returns cross-task strong-signature collisions.
+type CVSSPersistFunc func(ctx context.Context, findingOrNodeID int64, vector string, score float64, reasons map[string]string, cweID, strongSig string) (resolvedFindingID int64, collisions []db.StrongSignatureCollision, err error)
+
 // NewCVSSEvaluateTool exposes the deterministic FIRST CVSS 3.1 evaluator tool
-// so Worker (via progressive disclosure), MainAgent, Reporter, and Retester
-// share one exact scoring implementation without hallucinated math.
+// without DB persistence (used for schema seeding or PG-less unit tests).
 func NewCVSSEvaluateTool() actool.CoreTool {
-	return newCVSSEvaluateTool()
+	return newCVSSEvaluateTool(nil)
+}
+
+// NewCVSSEvaluateToolWithPG exposes the deterministic FIRST CVSS 3.1 evaluator
+// tool wired to persist cvss_vector / cvss_score / cvss_reasons / cwe_id /
+// strong_signature directly into PG whenever finding_id is provided.
+func NewCVSSEvaluateToolWithPG(pg *db.DB) actool.CoreTool {
+	if pg == nil {
+		return newCVSSEvaluateTool(nil)
+	}
+	return newCVSSEvaluateTool(func(ctx context.Context, findingOrNodeID int64, vector string, score float64, reasons map[string]string, cweID, strongSig string) (int64, []db.StrongSignatureCollision, error) {
+		resolvedID := findingOrNodeID
+		f, err := pg.GetFinding(resolvedID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if f == nil {
+			// Fallback: caller passed exploration finding_node_id instead of independent finding_id.
+			fid, ferr := pg.FindingIDByNodeID(findingOrNodeID)
+			if ferr != nil {
+				return 0, nil, ferr
+			}
+			if fid <= 0 {
+				return 0, nil, fmt.Errorf("finding #%d not found", findingOrNodeID)
+			}
+			resolvedID = fid
+		}
+		if err := pg.UpdateFindingCVSS(ctx, resolvedID, vector, score, reasons, cweID, strongSig); err != nil {
+			return 0, nil, err
+		}
+		var collisions []db.StrongSignatureCollision
+		if strongSig != "" {
+			if cols, cerr := pg.FindStrongSignatureCollisions(ctx, strongSig, resolvedID, 10); cerr == nil {
+				collisions = cols
+			}
+		}
+		return resolvedID, collisions, nil
+	})
 }
 
 // NewMainAgentSRCTools returns compact read-only SRC workbench inspection tools
@@ -117,7 +157,7 @@ func NewMainAgentSRCTools(deps SRCToolDeps) []actool.CoreTool {
 			newWorkbenchCreateSuggestionTool(deps),
 		)
 	}
-	tools = append(tools, NewCVSSEvaluateTool())
+	tools = append(tools, NewCVSSEvaluateToolWithPG(deps.PG))
 	return tools
 }
 
@@ -797,49 +837,85 @@ func newProjectMemorySaveTool(deps SRCToolDeps) actool.CoreTool {
 	})
 }
 
-func newCVSSEvaluateTool() actool.CoreTool {
+func newCVSSEvaluateTool(persist CVSSPersistFunc) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        "cvss_evaluate",
-		Description: "按 FIRST CVSS 3.1 官方规范精确计算基础/时间/环境分并校验 8 项指标理由（防止模型心算偏差与越级夸大）。",
+		Description: "按 FIRST CVSS 3.1 官方规范精确计算基础分并校验 8 项指标理由（防止心算偏差与越级夸大）；传入 finding_id 时同步将 cvss_vector、cvss_score、cvss_reasons、cwe_id 与强去重签名持久化写入 findings 表。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"vector":            map[string]any{"type": "string", "description": "CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:..."},
-				"metric_reasons":    map[string]any{"type": "object", "description": "8 项基础指标逐项理由映射（AV/AC/PR/UI/S/C/I/A）"},
-				"claimed_score":     map[string]any{"type": "number"},
-				"claimed_severity":  map[string]any{"type": "string"},
-				"evidence_status":   map[string]any{"type": "string", "enum": []any{"confirmed", "pending", "possible"}},
+				"finding_id":         map[string]any{"type": "integer", "description": "可选：独立漏洞记录 finding_id（兼容 finding_node_id）；传入时自动将评分持久化落库"},
+				"vector":             map[string]any{"type": "string", "description": "CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:..."},
+				"metric_reasons":     map[string]any{"type": "object", "description": "8 项基础指标逐项理由映射（AV/AC/PR/UI/S/C/I/A）"},
+				"cwe_id":             map[string]any{"type": "string", "description": "可选：标准 CWE 编号，如 CWE-639"},
+				"vuln_class":         map[string]any{"type": "string", "description": "可选：漏洞类别（用于生成跨任务强去重签名）"},
+				"route":              map[string]any{"type": "string", "description": "可选：受影响路由或 URL（用于生成强去重签名）"},
+				"param":              map[string]any{"type": "string", "description": "可选：触发参数名（用于生成强去重签名）"},
+				"claimed_base_score": map[string]any{"type": "number", "description": "可选：自报基础分（与精确计算偏差 >0.2 时报错提醒修正）"},
+				"evidence_status":    map[string]any{"type": "string", "enum": []any{"confirmed", "pending", "possible"}, "description": "实证状态（confirmed 10.0 / pending 6.9 / possible 3.9 封顶）"},
 			},
 			"required": []any{"vector", "metric_reasons"},
 		},
-		ReadOnly: func(json.RawMessage) bool { return true },
+		ReadOnly: func(in json.RawMessage) bool {
+			var a struct {
+				FindingID json.RawMessage `json:"finding_id"`
+			}
+			_ = json.Unmarshal(in, &a)
+			return pid(a.FindingID) <= 0
+		},
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var args struct {
+				FindingID        json.RawMessage   `json:"finding_id"`
 				Vector           string            `json:"vector"`
 				MetricReasons    map[string]string `json:"metric_reasons"`
+				CWEID            string            `json:"cwe_id"`
+				VulnClass        string            `json:"vuln_class"`
+				Route            string            `json:"route"`
+				Param            string            `json:"param"`
 				ClaimedBaseScore *float64          `json:"claimed_base_score"`
+				ClaimedScore     *float64          `json:"claimed_score"` // legacy alias
 				EvidenceStatus   string            `json:"evidence_status"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
 				return actool.Errorf("invalid cvss_evaluate args: " + err.Error()), nil
 			}
+			claimed := args.ClaimedBaseScore
+			if claimed == nil {
+				claimed = args.ClaimedScore
+			}
 			res, err := evidence.EvaluateCVSS31(evidence.CVSSInput{
 				Vector:           args.Vector,
 				MetricReasons:    args.MetricReasons,
 				RequireReasons:   true,
-				ClaimedBaseScore: args.ClaimedBaseScore,
+				ClaimedBaseScore: claimed,
 			})
 			if err != nil {
 				return actool.Errorf("cvss_evaluate rejected: " + err.Error()), nil
 			}
 			eff := evidence.EffectiveSeverityCap(res.BaseScore, args.EvidenceStatus)
-			b, _ := json.MarshalIndent(map[string]any{
+			strongSig := db.ComputeStrongFindingSignature(args.VulnClass, args.Route, args.Param)
+			out := map[string]any{
 				"cvss":      res,
 				"effective": eff,
-			}, "", "  ")
+			}
+			if strongSig != "" {
+				out["strong_signature"] = strongSig
+			}
+			if fid := pid(args.FindingID); fid > 0 && persist != nil {
+				resolvedID, collisions, perr := persist(ctx, fid, res.Vector, res.BaseScore, res.MetricReasons, args.CWEID, strongSig)
+				if perr != nil {
+					return actool.Errorf("cvss_evaluate persist failed: " + perr.Error()), nil
+				}
+				out["persisted"] = true
+				out["finding_id"] = resolvedID
+				if len(collisions) > 0 {
+					out["duplicate_collisions"] = collisions
+				}
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
 			return actool.Text(string(b)), nil
 		},
 	})

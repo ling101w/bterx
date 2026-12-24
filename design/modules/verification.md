@@ -34,8 +34,9 @@ flowchart LR
    - 专属绑定给下游 `reporter` / `retester`；
    - 支持 **8 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`，以及 v2.8 新增的 **`oob_callback`**（对接原生 `oast.Manager` HTTP/DNS HMAC 回调）；
    - 配套 **真并发竞态探测（`evidence/race_probe.go`）**：支持 `http1_last_byte_barrier` 与 `http2_single_conn_barrier` 同步屏障及 Body-only SHA-256 去噪聚类。
-4. **FIRST CVSS 3.1 评分与企业级 SRC 交付体系（`evidence/cvss.go` + `report/`）**：
-   - 精确整型 5 位小数 Roundup、强制 8 项基础指标理由、跨任务强签名重复预警，按验证状态自动封顶有效严重度（`confirmed` 10.0 / `pending` 6.9 / `possible` 3.9）；
+4. **FIRST CVSS 3.1 评分自动落库与企业级 SRC 交付体系（`evidence/cvss.go` + `agent/src_tools.go` + `report/`）**：
+   - `cvss_evaluate`（`NewCVSSEvaluateToolWithPG`）按 FIRST 精确整型 5 位小数 Roundup 计算、强制 8 项基础指标理由，并在传入 `finding_id`（兼容 `finding_node_id` 回退）时自动将 `cvss_vector`/`cvss_score`/`cvss_reasons`/`cwe_id`/`strong_signature` 持久化至 `findings` 表并即时返回跨任务重洞碰撞预警；有效严重度按验证状态自动封顶（`confirmed` 10.0 / `pending` 6.9 / `possible` 3.9）；
+   - Reporter 默认提示词与触发消息（`reporter_prompt_inline_poc_v4` / `reporter_trigger_cvss_v2`）强制写报告前先调用 `cvss_evaluate` 落库，同时约束 `low`/`info` 保持精炼、影响评估严格受限于目标真实部署架构与实测边界（禁套用公有云抢注模板或拿空列表/JS推断夸大定级）；
    - 冻结前领域证据契约 Lint（国内/海外双档：IDOR ≥2 身份、JSON-only XSS 运行时证明、未清理脏对象阻断）；
    - 6 套国内外 SRC/赏金模板、版本历史（Draft → Freeze）、平台提交与复审反馈台账、Fail-Closed 认证与自定义规则脱敏（0 命中阻断）、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP，以及抗解压炸弹/软链穿越/密钥剥离的 `.tar.zst` 团队交接包。
 5. **确认漏洞动态脱敏经验沉淀（`agent/kb_distill.go`）**：漏洞状态变为 `confirmed` 后，自动回溯探索图因果链并脱敏域名/IP/JWT/Cookie/Token，提炼 `scope: generic` 通用机理卡写入 `knowledge/learned/` 并刷新 `KNOWLEDGE_INDEX.txt`。

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -2299,8 +2300,22 @@ func (e *Engine) resolveIntentHosts(t *Task, intent *db.Node) []string {
 		}
 	}
 	if p.Summary != "" {
-		for _, h := range agent.ExtractTargetHosts(p.Summary, 6) {
-			addHost(h)
+		// Only mine free-text summary hosts when structured target_host / asset_ids
+		// did not already provide a concrete non-IP hostname (or when a resolved
+		// host is an origin IP that may pair with a Host: header domain in summary).
+		needSummaryScan := len(hosts) == 0
+		if !needSummaryScan {
+			for _, h := range hosts {
+				if net.ParseIP(h) != nil {
+					needSummaryScan = true
+					break
+				}
+			}
+		}
+		if needSummaryScan {
+			for _, h := range agent.ExtractTargetHosts(p.Summary, 6) {
+				addHost(h)
+			}
 		}
 	}
 	return hosts

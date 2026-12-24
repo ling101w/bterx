@@ -41,7 +41,7 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, agent.NewCVSSEvaluateTool())
+	tools = append(tools, agent.NewCVSSEvaluateToolWithPG(s.m.pg))
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
@@ -761,7 +761,7 @@ func (s *Server) seedPlannerDeadlineTool() {
 // downstream reporter/retester verification tools) and unbinds retired
 // triage_assets on existing databases.
 func (s *Server) seedSRCPlannerTools() {
-	const flag = "src_planner_funnel_v19"
+	const flag = "src_planner_funnel_v20"
 	var disabledReviewers, deletedTools int64
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		if err := tx.AddAgentToToolBinding("planner", []string{
@@ -1113,10 +1113,11 @@ func (s *Server) reseedWorkerPrompt() {
 }
 
 // reseedReporterPrompt upgrades existing databases' reporter agent prompt once
-// to include explicit step binding ID references and the runnable Python PoC section.
+// to include CVSS 3.1 auto-scoring & persistence, concise low-severity sizing,
+// anti-boilerplate impact bounds, explicit step binding IDs, and runnable Python PoC.
 // Previous versions remain in prompt history for rollback.
 func (s *Server) reseedReporterPrompt() {
-	const flag = "reporter_prompt_inline_poc_v3"
+	const flag = "reporter_prompt_inline_poc_v4"
 	var updated bool
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		a, err := tx.GetAgentByKey("reporter")
@@ -1149,20 +1150,25 @@ func (s *Server) reseedReporterPrompt() {
 const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
 	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
 	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
+	"撰写报告前务必调用一次 cvss_evaluate(finding_id=finding_id, vector, metric_reasons, evidence_status, cwe_id, vuln_class, route, param) 计算并持久化 FIRST CVSS 3.1 评分与向量（若为低危/信息类保持报告精炼、禁套与目标架构不符的泛化最坏后果模板）。" +
 	"最后调用 update_finding_report(finding_id=finding_node_id, report, evidence_version=实际读取版本) 保存，" +
 	"evidence_version 必须传，否则报告会被永久标记为待更新。不要混用两种编号。"
 
-// 旧版触发消息(0.3.8 及更早)。只有仍与它逐字相同的记录才会被迁移覆盖，用户改过的保持原样。
+// 旧版触发消息(v2.8 及之前默认文案)。只有仍与历史默认逐字相同的记录才会被迁移覆盖，用户改过的保持原样。
+const reporterToolCallMessageV2 = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
+	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
+	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
+	"最后调用 update_finding_report(finding_id=finding_node_id, report, evidence_version=实际读取版本) 保存，" +
+	"evidence_version 必须传，否则报告会被永久标记为待更新。不要混用两种编号。"
+
 const reporterToolCallMessageV1 = "上面刚有一个漏洞被 report_finding 登记。请从触发上下文里取出 finding_id" +
 	"（工具返回 \"finding recorded: <id>\" 里的数字）与任务 id，按你的职责撰写该漏洞的详细报告，" +
 	"最后调用 update_finding_report(finding_id, report) 保存。"
 
 // upgradeReporterTriggerMessage 把老库里仍是默认文案的 reporter 触发消息刷成新版本。
-// seedReporterAgent 受 reporter_agent_seed_v1 守卫且只在新建 agent 时写触发器，所以
-// 升级上来的库拿不到新文案 —— 工具 schema 由 seedFindingTrafficTools 补齐了
-// evidence_version，但没有任何东西告诉 reporter 去用它。一次性，且只覆盖未被改动的文案。
+// 一次性，且只覆盖未被用户自定义的默认文案。
 func (s *Server) upgradeReporterTriggerMessage() {
-	const flag = "reporter_trigger_evidence_version_v1"
+	const flag = "reporter_trigger_cvss_v2"
 	var upgraded int
 	ran := s.runOnceMigration(flag, func(tx *db.MigrationTx) error {
 		triggers, err := tx.ListTriggersFor("reporter")
@@ -1170,7 +1176,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 			return err
 		}
 		for _, t := range triggers {
-			if !t.OnToolCall || t.ToolCallMessage != reporterToolCallMessageV1 {
+			if !t.OnToolCall || (t.ToolCallMessage != reporterToolCallMessageV1 && t.ToolCallMessage != reporterToolCallMessageV2) {
 				continue // 用户改过或不是 finding 触发器，不动。
 			}
 			t.ToolCallMessage = reporterToolCallMessage
@@ -1182,7 +1188,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		return nil
 	})
 	if ran && upgraded > 0 {
-		log.Printf("[reporter] 触发消息已升级为读取并回传 evidence_version")
+		log.Printf("[reporter] 触发消息已升级为包含 cvss_evaluate 自动评分落库与 evidence_version 回传")
 	}
 }
 

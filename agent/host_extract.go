@@ -10,7 +10,104 @@ import (
 var (
 	hostExtractURLRe   = regexp.MustCompile(`(?i)https?://[^\s"'<>()\[\]{}，。；、]+`)
 	hostExtractTokenRe = regexp.MustCompile(`(?i)(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?`)
+	// oosClauseMarkerRe detects clauses/parentheticals that explicitly designate
+	// domains as out-of-scope / forbidden to test so negative scope reminders in
+	// Planner summaries (e.g. "[*.]eid-service.de 一律 OOS 禁测") are never
+	// mistaken for active target hosts or host_lock keys.
+	oosClauseMarkerRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:oos|out[\s_-]*of[\s_-]*scope|not[\s_-]*in[\s_-]*scope|do\s+not\s+test|don't\s+test|never\s+test|forbidden|prohibited|excluded?)(?:$|[^a-z0-9])|禁测|禁止(?:测试|探测|触碰|访问|扫描)|严禁(?:测试|探测|触碰|访问|扫描)|勿测|不要(?:测试|探测|触碰)|不得(?:测试|探测|触碰)|免测|不测|范围外|非目标|不在范围|排除(?:资产|域名|目标)`)
 )
+
+// stripOOSHostClauses removes sentence/clause segments and parentheticals that
+// carry explicit OOS/forbidden-test markers while preserving positive target
+// clauses in the same summary. Also propagates OOS marking across comma-separated
+// bare host lists (e.g. "a.oos.de, b.oos.de 一律禁测" or "禁测 a.oos.de, b.oos.de").
+func stripOOSHostClauses(text string) string {
+	if !oosClauseMarkerRe.MatchString(text) {
+		return text
+	}
+	isStrongDelim := func(r rune) bool {
+		switch r {
+		case '\n', '\r', '。', '；', ';', '！', '!', '？', '?', '（', '）', '(', ')':
+			return true
+		}
+		return false
+	}
+	isSoftDelim := func(r rune) bool {
+		return r == '，' || r == ','
+	}
+	isBareHostListClause := func(seg string) bool {
+		cleaned := hostExtractURLRe.ReplaceAllString(seg, " ")
+		cleaned = hostExtractTokenRe.ReplaceAllString(cleaned, " ")
+		cleaned = strings.NewReplacer(
+			"[", " ", "]", " ", "*", " ", "/", " ", "、", " ", "&", " ",
+			"和", " ", "与", " ", "及", " ", "或", " ", "`", " ", "'", " ", "\"", " ",
+		).Replace(cleaned)
+		return strings.TrimSpace(cleaned) == ""
+	}
+
+	// Split into strong-delimited chunks first so parentheticals and sentences are isolated.
+	var strongParts []string
+	var cur strings.Builder
+	for _, r := range text {
+		if isStrongDelim(r) {
+			if cur.Len() > 0 {
+				strongParts = append(strongParts, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		strongParts = append(strongParts, cur.String())
+	}
+
+	var kept []string
+	for _, part := range strongParts {
+		if !oosClauseMarkerRe.MatchString(part) {
+			kept = append(kept, part)
+			continue
+		}
+		// Sub-split on commas so "测试 api.a.com，*.eid-service.de 禁测" keeps api.a.com
+		// while "a.oos.de, b.oos.de 一律禁测" drops both.
+		var sub []string
+		var sc strings.Builder
+		for _, r := range part {
+			if isSoftDelim(r) {
+				sub = append(sub, sc.String())
+				sc.Reset()
+				continue
+			}
+			sc.WriteRune(r)
+		}
+		sub = append(sub, sc.String())
+
+		marked := make([]bool, len(sub))
+		for i, s := range sub {
+			if oosClauseMarkerRe.MatchString(s) {
+				marked[i] = true
+			}
+		}
+		// Backward propagation for trailing OOS predicate ("a.oos.de, b.oos.de 一律禁测").
+		for i := len(sub) - 2; i >= 0; i-- {
+			if marked[i+1] && isBareHostListClause(sub[i]) {
+				marked[i] = true
+			}
+		}
+		// Forward propagation for leading OOS verb ("禁测 a.oos.de, b.oos.de").
+		for i := 1; i < len(sub); i++ {
+			if marked[i-1] && isBareHostListClause(sub[i]) {
+				marked[i] = true
+			}
+		}
+		for i, s := range sub {
+			if !marked[i] && strings.TrimSpace(s) != "" {
+				kept = append(kept, s)
+			}
+		}
+	}
+	return strings.Join(kept, "\n")
+}
 
 func isHostBoundaryByte(b byte) bool {
 	return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-')
@@ -83,9 +180,14 @@ func isPlausibleTargetHost(raw string) (string, bool) {
 
 // ExtractTargetHosts extracts distinct lowercase hostnames and IPv4 addresses
 // from free text (URLs, bare domains, bare IPv4s) while skipping common
-// filenames and version strings. Passing limit > 0 stops after collecting
-// limit unique hosts.
+// filenames, version strings, and domains mentioned inside explicit OOS /
+// forbidden-to-test clauses. Passing limit > 0 stops after collecting limit
+// unique hosts.
 func ExtractTargetHosts(text string, limit int) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	text = stripOOSHostClauses(text)
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}

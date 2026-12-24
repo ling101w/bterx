@@ -41,4 +41,43 @@ https://gql.tokopedia.com/query`
 	if got := ExtractTargetHosts("a.corp.test b.corp.test c.corp.test", 2); len(got) != 2 {
 		t.Fatalf("expected limit 2, got %v", got)
 	}
+
+	// OOS / forbidden clauses must NEVER leak into target hosts (prevents global fake host_lock deadlock).
+	oosCases := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "semicolon OOS clause with wildcard",
+			in:   "深挖 pid-provider.bundesdruckerei.de 生产鉴权；[*.]eid-service.de 一律 OOS 禁测",
+			want: []string{"pid-provider.bundesdruckerei.de"},
+		},
+		{
+			name: "parenthetical OOS clause",
+			in:   "深挖 account.eudi-hub.gov.de（注意 *.eid-service.de 属于 OOS 严禁测试）",
+			want: []string{"account.eudi-hub.gov.de"},
+		},
+		{
+			name: "comma OOS clause",
+			in:   "测试 https://api.eudi-hub.gov.de/v1/orgs，*.eid-service.de 范围外禁测",
+			want: []string{"api.eudi-hub.gov.de"},
+		},
+		{
+			name: "multi-domain trailing OOS list",
+			in:   "foo.oos.de, bar.oos.de 一律 OOS 禁测。主目标为 app.target.de",
+			want: []string{"app.target.de"},
+		},
+		{
+			name: "english out-of-scope clause",
+			in:   "Audit https://portal.target.de (do not test auth.thirdparty.de; out of scope: legacy.target.de)",
+			want: []string{"portal.target.de"},
+		},
+	}
+	for _, tc := range oosCases {
+		got := ExtractTargetHosts(tc.in, 6)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("OOS case %q: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

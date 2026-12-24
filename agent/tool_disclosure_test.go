@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/vault"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -236,5 +237,93 @@ func TestWorkerLazySRCToolsRegistrationAndExecution(t *testing.T) {
 	gqlRes, err := call.Call(context.Background(), gqlArgs, nil)
 	if err != nil || gqlRes.IsError || !strings.Contains(gqlRes.Flatten(), `"bfla_candidate": true`) {
 		t.Fatalf("graphql_bfla_matrix failed: err=%v isErr=%v out=%s", err, gqlRes.IsError, gqlRes.Flatten())
+	}
+}
+
+func TestCVSSEvaluateToolPersistsToFindingPG(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("cvss-persist-test", "CVSS 工具自动落库与强签名碰撞测试", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	es := d.Exploration(task.ExplorationID)
+	node1, err := es.AddNode(db.KindFinding, map[string]any{"summary": "org-management 越权", "severity": "low"}, 5, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1ID, err := d.AddFinding(task.ID, node1, "broken_access_control", "org-management 存在性 oracle", "low", "空列表存在性 oracle", "ev1", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node2, err := es.AddNode(db.KindFinding, map[string]any{"summary": "重复 org-management", "severity": "low"}, 5, "confirmed", "work#2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2ID, err := d.AddFinding(task.ID, node2, "broken_access_control", "org-management 重复测试", "low", "重复提交", "ev2", "work#2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tool := NewCVSSEvaluateToolWithPG(d)
+	reasons := map[string]string{
+		"AV": "Network API reachable over HTTPS",
+		"AC": "Low complexity single request",
+		"PR": "Low privilege authenticated user",
+		"UI": "No user interaction required",
+		"S":  "Unchanged scope",
+		"C":  "Low confidentiality existence oracle only",
+		"I":  "No integrity impact",
+		"A":  "No availability impact",
+	}
+
+	// 1. Persist by independent finding_id.
+	args1, _ := json.Marshal(map[string]any{
+		"finding_id":      f1ID,
+		"vector":          "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+		"metric_reasons":  reasons,
+		"cwe_id":          "CWE-639",
+		"vuln_class":      "broken_access_control",
+		"route":           "https://api.eudi-hub.gov.de/api/v1/orgs/12345/verifications",
+		"param":           "org_id",
+		"evidence_status": "confirmed",
+	})
+	res1, err := tool.Call(context.Background(), args1, nil)
+	if err != nil || res1.IsError {
+		t.Fatalf("cvss_evaluate persist #1 failed: err=%v out=%s", err, res1.Flatten())
+	}
+	if !strings.Contains(res1.Flatten(), `"persisted": true`) || !strings.Contains(res1.Flatten(), `"base_score": 4.3`) {
+		t.Fatalf("unexpected cvss_evaluate result #1:\n%s", res1.Flatten())
+	}
+	var gotVec, gotCWE, gotSig string
+	var gotScore float64
+	if err := d.QueryRow(`SELECT COALESCE(cvss_vector,''), COALESCE(cvss_score,0), COALESCE(cwe_id,''), COALESCE(strong_signature,'') FROM findings WHERE id=$1`, f1ID).
+		Scan(&gotVec, &gotScore, &gotCWE, &gotSig); err != nil {
+		t.Fatalf("query persisted finding CVSS: %v", err)
+	}
+	if gotVec != "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N" || gotScore != 4.3 || gotCWE != "CWE-639" || gotSig == "" {
+		t.Fatalf("persisted CVSS mismatch: vec=%q score=%v cwe=%q sig=%q", gotVec, gotScore, gotCWE, gotSig)
+	}
+
+	// 2. Persist #2 using finding_node_id fallback AND verify cross-finding duplicate_collisions returned.
+	args2, _ := json.Marshal(map[string]any{
+		"finding_id":      node2,
+		"vector":          "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+		"metric_reasons":  reasons,
+		"cwe_id":          "CWE-639",
+		"vuln_class":      "broken_access_control",
+		"route":           "https://api.eudi-hub.gov.de/api/v1/orgs/99999/verifications",
+		"param":           "org_id",
+		"evidence_status": "pending",
+	})
+	res2, err := tool.Call(context.Background(), args2, nil)
+	if err != nil || res2.IsError {
+		t.Fatalf("cvss_evaluate persist #2 failed: err=%v out=%s", err, res2.Flatten())
+	}
+	if !strings.Contains(res2.Flatten(), `"duplicate_collisions"`) || !strings.Contains(res2.Flatten(), fmt.Sprintf(`"finding_id": %d`, f2ID)) {
+		t.Fatalf("expected resolved finding_id=%d and duplicate_collisions:\n%s", f2ID, res2.Flatten())
 	}
 }
