@@ -566,4 +566,60 @@ export const srcWorkbenchApi = {
       `finding-${findingId}.${ext}`,
     );
   },
+
+  // Read-only Offline Knowledge Base Browser
+  browseKnowledge: (params: { q?: string; bucket?: string; offset?: number; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set("q", params.q);
+    if (params.bucket) sp.set("bucket", params.bucket);
+    if (params.offset) sp.set("offset", String(params.offset));
+    if (params.limit) sp.set("limit", String(params.limit));
+    return http<KBBrowseResponse>(`/knowledge/browse?${sp.toString()}`);
+  },
+  readKnowledgeDoc: (root: string, path: string) =>
+    http<KBDocResponse>(`/knowledge/doc?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`),
+  reindexKnowledge: () =>
+    http<{ rebuilt?: Array<{ dir: string; doc_count: number }>; kb_index?: { doc_count?: number } }>(
+      `/settings/kb-reindex`,
+      { method: "POST" },
+    ),
 };
+
+export interface KBBrowseItem {
+  root: string;
+  bucket: string;
+  rel_path: string;
+  title: string;
+  snippet?: string;
+  score?: number;
+  size?: number;
+}
+
+export interface KBBrowseResponse {
+  info: {
+    ready: boolean;
+    dirs?: string[];
+    doc_count: number;
+    bucket_count: number;
+    index_files?: string[];
+    wordlists_dir?: string;
+  };
+  buckets: Array<{ name: string; count: number }>;
+  query?: string;
+  bucket?: string;
+  total: number;
+  offset: number;
+  limit: number;
+  items: KBBrowseItem[];
+}
+
+export interface KBDocResponse {
+  root: string;
+  bucket: string;
+  rel_path: string;
+  title: string;
+  content: string;
+  truncated: boolean;
+  size: number;
+  ext: string;
+}

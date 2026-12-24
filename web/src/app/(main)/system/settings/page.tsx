@@ -2,7 +2,10 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
+  BookOpenIcon,
   CameraIcon,
   CpuIcon,
   FlaskConicalIcon,
@@ -1079,6 +1082,12 @@ export default function SystemSettingsPage() {
                       )}
                     </div>
                     <div className="flex items-center gap-2">
+                      <Button asChild variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs">
+                        <Link href="/system/knowledge">
+                          <BookOpenIcon className="size-3" />
+                          浏览知识库
+                        </Link>
+                      </Button>
                       <Button
                         type="button"
                         variant="outline"

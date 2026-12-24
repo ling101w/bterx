@@ -86,6 +86,10 @@ func (s *Server) registerV28SRCWorkbenchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tasks/{id}/monitors/{mid}/run", s.v28RunMonitor)
 	mux.HandleFunc("POST /api/tasks/{id}/workbench/focus", s.v28WorkbenchFocus)
 	mux.HandleFunc("GET /api/tasks/{id}/debug-logs", s.v28ExportDebugLogs)
+
+	// 7. Read-Only Host-Shared Offline Knowledge Base Browser
+	mux.HandleFunc("GET /api/knowledge/browse", s.v28BrowseKnowledge)
+	mux.HandleFunc("GET /api/knowledge/doc", s.v28ReadKnowledgeDoc)
 }
 
 func parsePathTaskID(r *http.Request) (int64, error) {
@@ -1477,4 +1481,24 @@ func (s *Server) v28ExportDebugLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Bterx-Export-Metadata", string(meta))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"bterx-task-%d-debug.tar.gz\"", taskID))
 	_, _ = w.Write(buf.Bytes())
+}
+
+// --- 7. Read-Only Host-Shared Offline Knowledge Base Browser ---
+
+func (s *Server) v28BrowseKnowledge(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	resp := agent.BrowseKnowledgeBase(r.Context(), s.m.dir, q.Get("q"), q.Get("bucket"), offset, limit)
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) v28ReadKnowledgeDoc(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	doc, err := agent.ReadKnowledgeDoc(s.m.dir, q.Get("root"), q.Get("path"))
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, doc)
 }
