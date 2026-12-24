@@ -405,12 +405,4 @@ func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T
 
 	// 5. Async EnqueueFindingVerification exercises the bounded async worker pool + Server.Close() drain cleanly.
 	s.EnqueueFindingVerification(taskID, nC) // already confirmed -> fast no-op under async pool
-
-	// 6. Verify OAST HTTP listener auto-started and Verifier receives s.oastMgr for 8th OOB mode.
-	if s.oastMgr == nil || s.oastMgr.HTTPAddr() == "" {
-		t.Fatalf("expected Server.oastMgr HTTP listener to be active on startup, got %v", s.oastMgr)
-	}
-	if ver := s.newEvidenceVerifier(); ver.OAST != s.oastMgr {
-		t.Fatalf("expected Server.newEvidenceVerifier() to inject s.oastMgr")
-	}
 }

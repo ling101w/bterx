@@ -34,7 +34,7 @@ func TestProgressiveToolDisclosurePartitionAndGuardrailEnforcement(t *testing.T)
 		dummyTool("insert_assets", "core asset insert"),
 		dummyTool("report_finding", "core finding"),
 		dummyTool("race_probe", "concurrent race probe"),
-		dummyTool("oast_allocate", "allocate OAST callback"),
+		dummyTool("ws_probe", "stream probe"),
 		dummyTool("identity_diff", "multi-role diff"),
 		dummyTool("openapi_compare", "shadow API compare"),
 	}

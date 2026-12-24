@@ -13,7 +13,6 @@ import {
   KeyRoundIcon,
   LayersIcon,
   PlugIcon,
-  RadioIcon,
   RefreshCwIcon,
   SendIcon,
   ShieldCheckIcon,
@@ -39,8 +38,6 @@ import {
   type ConnectorManifest,
   type CoverageAuditReport,
   type HTTPSendResult,
-  type OASTAllocation,
-  type OASTEvent,
   type ObjectExperiment,
   type ProjectMemory,
   type RaceProbeResult,
@@ -114,7 +111,7 @@ export function SrcWorkbenchTab({
   );
   const [mutTestOut, setMutTestOut] = React.useState<string>("");
 
-  // 4. Protocol Probe Lab (HTTP Send, Race Probe, OAST, WS/SSE)
+  // 4. Protocol Probe Lab (HTTP Send, Race Probe, WS/SSE)
   const [probeUrl, setProbeUrl] = React.useState("");
   const [probeMethod, setProbeMethod] = React.useState("POST");
   const [probeBody, setProbeBody] = React.useState("");
@@ -124,8 +121,6 @@ export function SrcWorkbenchTab({
   const [probePreferH2, setProbePreferH2] = React.useState(false);
   const [httpSendOut, setHttpSendOut] = React.useState<HTTPSendResult | null>(null);
   const [raceOut, setRaceOut] = React.useState<RaceProbeResult | null>(null);
-  const [oastAlloc, setOastAlloc] = React.useState<OASTAllocation | null>(null);
-  const [oastEvents, setOastEvents] = React.useState<OASTEvent[]>([]);
   const [streamProto, setStreamProto] = React.useState<"ws" | "sse">("ws");
   const [streamUrl, setStreamUrl] = React.useState("");
   const [streamMsg, setStreamMsg] = React.useState(`{"action":"ping"}`);
@@ -1149,7 +1144,7 @@ export function SrcWorkbenchTab({
           </div>
         </TabsContent>
 
-        {/* 4. Protocol Probe Lab: HTTP Send, Race Probe, OAST, WS/SSE */}
+        {/* 4. Protocol Probe Lab: HTTP Send, Race Probe, WS/SSE */}
         <TabsContent value="lab" className="mt-0 space-y-4">
           <div className="grid gap-4 lg:grid-cols-2">
             {/* Managed HTTP Send & True Synchronized Race Probe */}
@@ -1278,66 +1273,8 @@ export function SrcWorkbenchTab({
               </CardContent>
             </Card>
 
-            {/* Native OAST & WS/SSE Stream Probe */}
+            {/* WS/SSE Stream Probe */}
             <div className="space-y-4">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-sm">
-                    <RadioIcon className="size-4" />
-                    原生 OAST 外带回调控制台
-                  </CardTitle>
-                  <CardDescription>HMAC-SHA256 关联令牌，支持 HTTP / DNS 回调实时轮询与迟到标记。</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-2.5 text-xs">
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      onClick={async () => {
-                        try {
-                          const alloc = await srcWorkbenchApi.allocateOAST(taskId, { ttl_seconds: 1800 });
-                          setOastAlloc(alloc);
-                          setOastEvents([]);
-                          toast.success("已签发 OAST 关联令牌");
-                        } catch (e) {
-                          toast.error((e as Error).message);
-                        }
-                      }}
-                    >
-                      签发 OAST 令牌
-                    </Button>
-                    {oastAlloc && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={async () => {
-                          try {
-                            const r = await srcWorkbenchApi.pollOAST(taskId, oastAlloc.token, 2);
-                            setOastEvents(r.events ?? []);
-                            toast.info(`收到 ${r.events?.length ?? 0} 条回调事件`);
-                          } catch (e) {
-                            toast.error((e as Error).message);
-                          }
-                        }}
-                      >
-                        轮询回调
-                      </Button>
-                    )}
-                  </div>
-                  {oastAlloc && (
-                    <div className="space-y-1 rounded border bg-muted/40 p-2 font-mono text-[11px]">
-                      <div>Token: {oastAlloc.token}</div>
-                      {oastAlloc.http_url && <div>HTTP: {oastAlloc.http_url}</div>}
-                      {oastAlloc.dns_host && <div>DNS: {oastAlloc.dns_host}</div>}
-                    </div>
-                  )}
-                  {oastEvents.length > 0 && (
-                    <pre className="max-h-36 overflow-auto rounded bg-muted p-2 font-mono text-[11px]">
-                      {JSON.stringify(oastEvents, null, 2)}
-                    </pre>
-                  )}
-                </CardContent>
-              </Card>
-
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">WebSocket / SSE 交互帧与断线重放探测</CardTitle>

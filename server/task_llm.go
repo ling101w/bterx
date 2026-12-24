@@ -818,7 +818,6 @@ func (s *Server) workerSRCToolDeps(taskID int64) *agent.SRCToolDeps {
 	return &agent.SRCToolDeps{
 		PG:          s.m.pg,
 		Keyring:     s.vaultKeyring,
-		OAST:        s.oastMgr,
 		TaskID:      taskID,
 		ProxyAddrFn: s.m.EgressProxyAddr,
 		ResolveJar: func(ctx context.Context, contextID string) (*vault.SessionJar, error) {

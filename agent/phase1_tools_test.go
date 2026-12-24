@@ -7,10 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/vault"
 )
 
@@ -176,41 +173,6 @@ func TestManagedHTTPSendRedirectAuthStripAndOOBVerifier(t *testing.T) {
 	if res.StatusCode != 200 || targetBAuth != "" {
 		t.Fatalf("cross-origin redirect leaked Authorization=%q (status=%d)", targetBAuth, res.StatusCode)
 	}
-
-	// Verifier 8th mode: oob_callback end-to-end with embedded OAST HTTP listener.
-	mgr := oast.NewManager(oast.Config{})
-	defer mgr.Close()
-	if _, err := mgr.StartHTTP("127.0.0.1:0"); err != nil {
-		t.Fatalf("StartHTTP: %v", err)
-	}
-	ssrfTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cb := r.URL.Query().Get("url")
-		if cb != "" {
-			go func() {
-				resp, gerr := http.Get(cb)
-				if gerr == nil {
-					_ = resp.Body.Close()
-				}
-			}()
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer ssrfTarget.Close()
-
-	ver := evidence.NewVerifier(nil, ssrfTarget.Client())
-	ver.OAST = mgr
-	verdict := ver.Verify(context.Background(), evidence.VerifySpec{
-		Mode: evidence.VerifyModeOOBCallback,
-		PositiveReq: &evidence.ReplayHTTPRequest{
-			Method: http.MethodGet,
-			URL:    ssrfTarget.URL + "/fetch?url={{OAST_URL}}",
-		},
-		OASTWaitSeconds: 3,
-	})
-	if verdict.Status != evidence.VerdictVerifiedByCode || !verdict.Passed {
-		t.Fatalf("expected OOB callback verified_by_code, got %+v", verdict)
-	}
-	_ = time.Now()
 }
 
 func TestManagedHTTPSendAutoReauthAndRetry(t *testing.T) {

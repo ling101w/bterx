@@ -88,9 +88,9 @@ func (g *ToolDisclosureGateway) GatewayTools() []actool.CoreTool {
 // SRC tool name, or "" if the tool belongs to the eager core set.
 func SubdomainForTool(name string) (domain string, desc string) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "http_send", "race_probe", "oast_allocate", "oast_poll", "mutator_test", "mutator_list",
+	case "http_send", "race_probe", "mutator_test", "mutator_list",
 		"traffic_search", "traffic_get", "traffic_blob", "ws_probe":
-		return "traffic-exploit", "单步受控 HTTP 发包、并发竞态探测、OAST 外带回调、动态加签器、流量检索与 WS/SSE 探测"
+		return "traffic-exploit", "单步受控 HTTP 发包、并发竞态探测、动态加签器、流量检索与 WS/SSE 探测"
 	case "identity_list", "identity_diff":
 		return "identity", "密封多身份上下文查询与主动多角色越权对比"
 	case "openapi_ingest", "openapi_compare", "graphql_grpc_ingest", "graphql_bfla_matrix":

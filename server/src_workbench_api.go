@@ -36,10 +36,7 @@ func (s *Server) registerV28SRCWorkbenchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tasks/{id}/mutators", s.v28SaveMutator)
 	mux.HandleFunc("POST /api/tasks/{id}/mutators/{mid}/test", s.v28TestMutator)
 
-	// 2. OAST, Race Probe, Managed HTTP Send & WS/SSE Stream Probe
-	mux.HandleFunc("POST /api/tasks/{id}/oast/allocate", s.v28OASTAllocate)
-	mux.HandleFunc("GET /api/tasks/{id}/oast/events/{token}", s.v28OASTEvents)
-	mux.HandleFunc("POST /api/oast/callback/{token}", s.v28OASTCallback)
+	// 2. Race Probe, Managed HTTP Send & WS/SSE Stream Probe
 	mux.HandleFunc("POST /api/tasks/{id}/race-probe", s.v28RaceProbe)
 	mux.HandleFunc("POST /api/tasks/{id}/http-send", s.v28HTTPSend)
 	mux.HandleFunc("POST /api/tasks/{id}/stream/probe", s.v28StreamProbe)
@@ -488,58 +485,7 @@ func (s *Server) v28TestMutator(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
-// --- 2. OAST, Race Probe, HTTP Send & WS/SSE ---
-
-func (s *Server) v28OASTAllocate(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if s.oastMgr == nil {
-		writeErr(w, 503, "OAST manager unavailable")
-		return
-	}
-	var req struct {
-		TTLSeconds        int               `json:"ttl_seconds"`
-		TriggerExchangeID string            `json:"trigger_exchange_id"`
-		Correlation       map[string]string `json:"correlation"`
-	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
-	ttl := time.Duration(req.TTLSeconds) * time.Second
-	alloc := s.oastMgr.Allocate(taskID, ttl, req.TriggerExchangeID, req.Correlation)
-	writeJSON(w, 200, alloc)
-}
-
-func (s *Server) v28OASTEvents(w http.ResponseWriter, r *http.Request) {
-	if s.oastMgr == nil {
-		writeErr(w, 503, "OAST manager unavailable")
-		return
-	}
-	token := strings.TrimSpace(r.PathValue("token"))
-	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
-	waitSec, _ := strconv.Atoi(r.URL.Query().Get("wait_seconds"))
-	if waitSec > 15 {
-		waitSec = 15
-	}
-	evs := s.oastMgr.Poll(r.Context(), token, afterSeq, time.Duration(waitSec)*time.Second)
-	writeJSON(w, 200, map[string]any{"token": token, "events": evs})
-}
-
-func (s *Server) v28OASTCallback(w http.ResponseWriter, r *http.Request) {
-	if s.oastMgr == nil {
-		writeErr(w, 503, "OAST manager unavailable")
-		return
-	}
-	token := strings.TrimSpace(r.PathValue("token"))
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 256*1024))
-	ev, err := s.oastMgr.IngestExternalCallback(token, r.RemoteAddr, "http", fmt.Sprintf("HTTP %s %s", r.Method, r.URL.RequestURI()), string(body), r.Header.Get("X-OAST-Signature"), false)
-	if err != nil {
-		writeErr(w, 404, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "seq": ev.Seq})
-}
+// --- 2. Race Probe, HTTP Send & WS/SSE ---
 
 func (s *Server) v28RaceProbe(w http.ResponseWriter, r *http.Request) {
 	taskID, err := parsePathTaskID(r)

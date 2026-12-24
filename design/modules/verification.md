@@ -16,7 +16,7 @@ flowchart LR
     FR -. 人工启动 .-> RT["Retester Agent<br/>独立复测 + verify_poc / diff_identity"]
     MITM["MITM 录包代理<br/>traffic/"] --> FT["finding_traffic 绑定<br/>版本一致性校验"]
     RP --> FT
-    RP --> VP["8 模式纯 Go 确定性验真器<br/>evidence/verifier.go · verifier_oob.go"]
+    RP --> VP["7 模式纯 Go 确定性验真器<br/>evidence/verifier.go"]
     RT --> VP
     RP --> MD["CVSS 3.1 + 6模板 / DOCX / Fail-Closed 交付<br/>evidence/cvss.go · report/"]
     FV -. "confirmed 自动脱敏沉淀" .-> KB["knowledge/learned/<br/>通用机理卡 + KNOWLEDGE_INDEX.txt"]
@@ -30,9 +30,9 @@ flowchart LR
    - **第 1 层（纯 Go 0-Token 快筛）**：同任务同源 IP/端点/漏洞类自动标记 `duplicate`；读取节点 `verify_spec` 或由绑定流量自动推导规约，跑 `evidence/verifier.go` 确定性正负对照，直接裁决 `confirmed` 或 `false_positive`。
    - **第 2 层（轻量证伪型 Agent）**：独立干净上下文、硬上限 `6` 步 / `90s`，以“先假设误报、尝试推翻”审慎核验；缺失客观证伪依据时防误杀降级为 `inconclusive`（保留 `pending`）。
    - **双向回写 Planner**：`confirmed` 时提取利用原语（`primitive`）与跨洞/跨资产组合线索（`chain_opportunity`），命中即发幂等 `verifier_chain_hint` 唤醒 Planner；`false_positive` 时同步写明证伪原因并发送 `verifier_disproved` 唤醒 Planner，避免假高危误导达标判定。
-3. **纯 Go Proof-Carrying 确定性验真器（`verify_poc` · 8 模式 · 0 LLM）**：
+3. **纯 Go Proof-Carrying 确定性验真器（`verify_poc` · 7 模式 · 0 LLM）**：
    - 专属绑定给下游 `reporter` / `retester`；
-   - 支持 **8 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`，以及 v2.8 新增的 **`oob_callback`**（对接原生 `oast.Manager` HTTP/DNS HMAC 回调）；
+   - 支持 **7 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`；
    - 配套 **真并发竞态探测（`evidence/race_probe.go`）**：支持 `http1_last_byte_barrier` 与 `http2_single_conn_barrier` 同步屏障及 Body-only SHA-256 去噪聚类。
 4. **FIRST CVSS 3.1 评分自动落库与企业级 SRC 交付体系（`evidence/cvss.go` + `agent/src_tools.go` + `report/`）**：
    - `cvss_evaluate`（`NewCVSSEvaluateToolWithPG`）按 FIRST 精确整型 5 位小数 Roundup 计算、强制 8 项基础指标理由，并在传入 `finding_id`（兼容 `finding_node_id` 回退）时自动将 `cvss_vector`/`cvss_score`/`cvss_reasons`/`cwe_id`/`strong_signature` 持久化至 `findings` 表并即时返回跨任务重洞碰撞预警；有效严重度按验证状态自动封顶（`confirmed` 10.0 / `pending` 6.9 / `possible` 3.9）；

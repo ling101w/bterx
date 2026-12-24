@@ -91,26 +91,6 @@ export interface ActiveIdentityDiffReport {
   }>;
 }
 
-export interface OASTAllocation {
-  allocation_id: string;
-  token: string;
-  hmac_sig: string;
-  http_url: string;
-  dns_host: string;
-  expires_at: string;
-}
-
-export interface OASTEvent {
-  seq: number;
-  token: string;
-  protocol: string;
-  remote_addr: string;
-  summary: string;
-  raw_preview: string;
-  received_at: string;
-  late_callback?: boolean;
-}
-
 export interface RaceProbeResult {
   sync_mode: string;
   concurrency: number;
@@ -376,16 +356,7 @@ export const srcWorkbenchApi = {
       body: JSON.stringify(body),
     }),
 
-  // OAST, Race Probe, Managed HTTP Send & WS/SSE
-  allocateOAST: (taskId: string, body?: Record<string, unknown>) =>
-    http<OASTAllocation>(`/tasks/${taskId}/oast/allocate`, {
-      method: "POST",
-      body: JSON.stringify(body ?? {}),
-    }),
-  pollOAST: (taskId: string, token: string, waitSeconds = 2) =>
-    http<{ token: string; events: OASTEvent[] }>(
-      `/tasks/${taskId}/oast/events/${encodeURIComponent(token)}?wait_seconds=${waitSeconds}`,
-    ),
+  // Race Probe, Managed HTTP Send & WS/SSE
   runRaceProbe: (taskId: string, body: Record<string, unknown>) =>
     http<RaceProbeResult>(`/tasks/${taskId}/race-probe`, {
       method: "POST",

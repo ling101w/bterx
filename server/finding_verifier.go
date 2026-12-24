@@ -725,9 +725,5 @@ func (s *Server) newEvidenceVerifier() *evidence.Verifier {
 	if s != nil && s.m != nil {
 		tr = s.m.traffic
 	}
-	ver := evidence.NewVerifier(tr, nil)
-	if s != nil {
-		ver.OAST = s.oastMgr
-	}
-	return ver
+	return evidence.NewVerifier(tr, nil)
 }

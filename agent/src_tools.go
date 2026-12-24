@@ -11,7 +11,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vault"
 	"github.com/Autumn-27/norma/permission"
@@ -25,7 +24,6 @@ import (
 type SRCToolDeps struct {
 	PG             *db.DB
 	Keyring        *vault.Keyring
-	OAST           *oast.Manager
 	TaskID         int64
 	ProxyAddrFn    func() string
 	ResolveJar         func(ctx context.Context, contextID string) (*vault.SessionJar, error)
@@ -39,7 +37,7 @@ type SRCToolDeps struct {
 func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 	var tools []actool.CoreTool
 
-	// 1. traffic-exploit: managed http_send + synchronized race_probe + ws_probe + OAST
+	// 1. traffic-exploit: managed http_send + synchronized race_probe + ws_probe
 	tools = append(tools, NewHTTPSendTool(HTTPSendDeps{
 		ProxyURL: deps.ProxyAddrFn,
 		ResolveIdentity: func(contextID string) (*vault.SessionJar, error) {
@@ -68,9 +66,6 @@ func NewWorkerSRCTools(deps SRCToolDeps) []actool.CoreTool {
 		},
 	}))
 	tools = append(tools, newRaceProbeTool(deps), newWSProbeTool(deps))
-	if deps.OAST != nil {
-		tools = append(tools, newOASTAllocateTool(deps), newOASTPollTool(deps))
-	}
 
 	// 2. surface-ingest: OpenAPI shadow-API diff + GraphQL/gRPC schema & BFLA matrix
 	tools = append(tools,
@@ -409,88 +404,6 @@ func newRaceProbeTool(deps SRCToolDeps) actool.CoreTool {
 				return actool.Errorf("race_probe failed: " + err.Error()), nil
 			}
 			b, _ := json.MarshalIndent(res, "", "  ")
-			return actool.Text(string(b)), nil
-		},
-	})
-}
-
-func newOASTAllocateTool(deps SRCToolDeps) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name:        "oast_allocate",
-		Description: "申请带 HMAC 关联令牌的原生 OAST 外带回调地址（支持 HTTP / DNS），用于盲测外带验证。",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"label":   map[string]any{"type": "string", "description": "探测标签，例如 blind-ssrf-avatar"},
-				"ttl_sec": map[string]any{"type": "integer", "description": "令牌有效期（秒），默认 3600"},
-			},
-		},
-		ReadOnly: func(json.RawMessage) bool { return false },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var args struct {
-				Label             string            `json:"label"`
-				TTLSec            int               `json:"ttl_sec"`
-				TriggerExchangeID string            `json:"trigger_exchange_id"`
-				Correlation       map[string]string `json:"correlation"`
-			}
-			if len(in) > 0 {
-				_ = json.Unmarshal(in, &args)
-			}
-			corr := args.Correlation
-			if strings.TrimSpace(args.Label) != "" {
-				if corr == nil {
-					corr = map[string]string{}
-				}
-				corr["label"] = strings.TrimSpace(args.Label)
-			}
-			alloc := deps.OAST.Allocate(deps.TaskID, time.Duration(args.TTLSec)*time.Second, args.TriggerExchangeID, corr)
-			b, _ := json.MarshalIndent(alloc, "", "  ")
-			return actool.Text(string(b)), nil
-		},
-	})
-}
-
-func newOASTPollTool(deps SRCToolDeps) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name:        "oast_poll",
-		Description: "按 OAST token 轮询已收到的外带 DNS/HTTP 回调事件。",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"token":   map[string]any{"type": "string", "description": "oast_allocate 返回的 token"},
-				"wait_ms": map[string]any{"type": "integer", "description": "最长等待毫秒数（默认 3000，上限 15000）"},
-			},
-			"required": []any{"token"},
-		},
-		ReadOnly: func(json.RawMessage) bool { return true },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var args struct {
-				Token    string `json:"token"`
-				AfterSeq int64  `json:"after_seq"`
-				WaitMs   int    `json:"wait_ms"`
-			}
-			if err := json.Unmarshal(in, &args); err != nil {
-				return actool.Errorf("invalid oast_poll args: " + err.Error()), nil
-			}
-			wait := time.Duration(args.WaitMs) * time.Millisecond
-			if wait <= 0 {
-				wait = 3 * time.Second
-			}
-			if wait > 15*time.Second {
-				wait = 15 * time.Second
-			}
-			events := deps.OAST.Poll(ctx, strings.TrimSpace(args.Token), args.AfterSeq, wait)
-			b, _ := json.MarshalIndent(map[string]any{
-				"token":       strings.TrimSpace(args.Token),
-				"event_count": len(events),
-				"events":      events,
-			}, "", "  ")
 			return actool.Text(string(b)), nil
 		},
 	})

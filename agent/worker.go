@@ -64,7 +64,7 @@ type Worker struct {
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
 	runTimeout time.Duration
-	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
+	// extraTools are host-provided tools (e.g. traffic query, SRC primitives) appended to
 	// the worker's graph write-back tools.
 	extraTools []actool.CoreTool
 	// injectConstraints resolves whether this task's operation constraints get
@@ -607,7 +607,6 @@ func workerSRCPrimitivesNote(hasSRCTools bool) string {
 	return "\n\n## SRC 专项原语路由（经 `bterx_tools_discover` → `bterx_tools_call` 按需调用）" +
 		"\n- **多身份越权 / IDOR 对比**：已配密封身份时优先调 `identity_diff`（传 URL 与多个 `identities`，自动做去噪 JSON 结构差分与登录壳识别），替代手工拼装多套 Cookie。" +
 		"\n- **并发竞态 / 限次绕过 / 双花**：优先调 `race_probe`（2～20 并发末字节同步屏障 / HTTP/2 单连接屏障 + Body 去噪聚类），勿用普通非同步并发脚本冒充竞态。" +
-		"\n- **盲打外带（盲 SSRF / XXE / 盲 RCE / 盲注）**：先调 `oast_allocate` 领带签名回调地址，发探测包后调 `oast_poll` 查真实回调。" +
 		"\n- **流式协议 / 接口规范差分 / 动态加签**：WebSocket/SSE 探测调 `ws_probe`；拿到 OpenAPI/GraphQL/gRPC 规范时调 `openapi_ingest`/`openapi_compare`/`graphql_grpc_ingest`/`graphql_bfla_matrix`；查验动态签名器调 `mutator_list`/`mutator_test`。" +
 		"\n- **受控单步发包 / 脏对象 / 覆盖率**：需自动带密封身份、动态加签且跨源跳转防凭据泄露时调 `http_send`；修改共享业务对象前调 `object_lease_acquire`、测完调 `object_lease_restore`；完成关键路由实测后调 `coverage_record` 登记 `verified` 证据。"
 }

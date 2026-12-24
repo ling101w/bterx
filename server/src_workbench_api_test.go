@@ -84,25 +84,7 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("test mutator failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 3. OAST allocate + callback + poll.
-	rec = doJSON("POST", "/api/tasks/"+tid+"/oast/allocate", map[string]any{"ttl_seconds": 300})
-	if rec.Code != 200 {
-		t.Fatalf("oast allocate: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var alloc struct {
-		Token string `json:"token"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &alloc)
-	rec = doJSON("POST", "/api/oast/callback/"+alloc.Token, map[string]any{"ping": "ssrf"})
-	if rec.Code != 200 {
-		t.Fatalf("oast callback: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	rec = doJSON("GET", "/api/tasks/"+tid+"/oast/events/"+alloc.Token, nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), alloc.Token) {
-		t.Fatalf("oast events: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// 4. Connectors manifests + HAR dry-run preview.
+	// 3. Connectors manifests + HAR dry-run preview.
 	rec = doJSON("GET", "/api/connectors/manifests", nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "burp_xml") || !strings.Contains(rec.Body.String(), "fofa") {
 		t.Fatalf("connector manifests: code=%d body=%s", rec.Code, rec.Body.String())

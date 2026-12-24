@@ -33,7 +33,6 @@ flowchart TD
     Tools --> LocalFiles[("<taskDir>/i<id>/ (脚本产物 + .tool-results/ + .exit-summary.txt)")]
     Tools -. "宿主机共享只读知识库 / CVE" .-> KB[("宿主机共享离线知识库<br/>cmd/kb-sync · KNOWLEDGE_INDEX.txt<br/>/system/knowledge · knowledge/learned/")]
     Tools -. "透明身份/加签注入 + 归档前脱敏" .-> MITM["MITM 流量录制 · 身份加签 Hook · WS/SSE 探测<br/>traffic/ · vault/"]
-    Tools -. "原生 HTTP/DNS 外带回调" .-> OAST["原生 OAST 管理器<br/>oast/oast.go"]
     API -. "14 源离线/在线资产摄取" .-> Conn["统一连接器层<br/>connectors/"]
     Engine -. "6 类运维告警 + 漏洞推送" .-> Notify["统一通知出站<br/>notify/ · server/notifier.go"]
 
@@ -43,7 +42,7 @@ flowchart TD
     PG -. "连续≥3条意图无漏洞/突破原语" .-> Challenger["停滞盲点破局官 Challenger<br/>peek_intent_evidence -> supersede_fact / 正交破局<br/>server/challenger.go · agent/challenger.go"]
     Challenger -. "淘汰毒Fact + 新开正交意图" .-> PG
 
-    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 8模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
+    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 7模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
     Downstream -. "confirmed 动态脱敏沉淀" .-> KB
 ```
 
@@ -120,13 +119,12 @@ stateDiagram-v2
 | `agent/advisory_lookup.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go`, `cmd/kb-sync/`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go` | 宿主机共享离线 CVE 与离线知识库（`cmd/kb-sync` 稀疏同步 16,628 篇、`KNOWLEDGE_INDEX.txt` mtime 毫秒缓存、`/system/knowledge` 只读浏览页、`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/`）、批量指纹探活与 JS 构建清单/SourceMap 还原 | `NewCVELookupTool`, `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard`, `NewJSExtractToolWithWorkDir` |
 | `agent/tool_disclosure.go`, `agent/src_tools.go`, `agent/http_send.go`, `agent/openapi_ingest.go`, `agent/graphql_grpc.go`, `agent/refusal_guard.go` | 混合渐进式工具披露网关（`bterx_tools_discover`/`bterx_tools_call`，6 个 SRC 子域，含全套 `INV-006` 护栏）、托管单步发包、OpenAPI 影子 API 差分、GraphQL/gRPC BFLA 矩阵与 LLM 拒答单次澄清状态机 | `NewToolDisclosureGateway`, `PartitionToolsForDisclosure`, `NewWorkerSRCTools`, `ExecuteManagedHTTPSend`, `CompareOpenAPIWithTraffic`, `BuildGraphQLGRPCBFLAMatrix`, `RefusalAuditGuard` |
 | `vault/` | AES-256-GCM 密封多身份保险箱（Cookie 域/路径/过期匹配 + RFC 6238 TOTP）、零 LLM 确定性凭据桥接（`save_material` 自动密封入 `task_identities`）、声明式 + 纯 Go `goja` 沙箱动态加签器、401/403 单飞自动重登（已接入 `http_send`） | `LoadOrCreateKeyring`, `SessionJar`, `ExtractSessionFromCredentialText`, `RequestMutator`, `ReauthTracker`, `ExecuteLoginRecipe` |
-| `oast/` | 原生 Go OAST 外带回调管理器（开机按 `ARTEX_OAST_HTTP_ADDR`/`DNS_ADDR` 自动启动内嵌 HTTP/1.x + UDP DNS 监听器并注入 Verifier 第 8 模式 `oob_callback`、HMAC-SHA256 关联令牌、迟到回调标记） | `Manager`, `StartHTTP`, `StartDNS`, `Allocate`, `Poll` |
 | `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |
 | `server/finding_verifier.go`, `server/src_workbench_api.go`, `server/monitors.go` | 异步两段式漏洞筛查、30+ Co-Pilot SRC 工作台 API（含双向 SSE 焦点同步与脱敏诊断日志 `.tar.gz` 打包）、去噪差分持续 ASM 监控引擎 | `EnqueueFindingVerification`, `registerV28SRCWorkbenchRoutes`, `RunAssetMonitorOnce`, `ComputeDenoisedMonitorDiff` |
 | `agent/asset_brief.go`, `agent/artifact_registry.go` | 同资产纯 PG 实时只读投影交接（不再落盘静态 `briefs/asset_<id>.md`，立即剔除 `retracted`/`superseded`，超预算显式返回 `body_delivered: false` 与未展开节点 ID，零写回仅留 `.exit-summary.txt`）与换面提醒、宿主机随机 Nonce 签发不可伪造 `artifact_id` 与 `traffic_id` 强校验（拦截 0 字节及自报产物） | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `SaveIntentExitSummary`, `RenderAssetPivotDirective`, `ArtifactRegistry.Register`, `ArtifactRegistry.VerifyIDs` |
 | `agent/capture.go`, `agent/data_envelope.go` | 信号感知型活动摘要、单消息随机 Nonce 防注入围栏 | `smartToolSummary`, `newDataEnvelope` |
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
-| `evidence/verifier.go`, `evidence/verifier_oob.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 8 模式纯 Go 确定性验真器（含 `oob_callback`）、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |
+| `evidence/verifier.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 7 模式纯 Go 确定性验真器、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |
 | `traffic/` | MITM 录包与归档前脱敏、透明 `X-Bterx-Identity`/`X-Bterx-Mutator` 注入 Hook、去噪 JSON 结构多身份差分、WebSocket/SSE 帧与断线重放探测 | `SetProxyTransformHook`, `CompareJSONStructurally`, `RunActiveIdentityDiff`, `ProbeProtocolStream` |
 | `report/` | 报告冻结前领域证据契约检查、6 套国内外 SRC/赏金模板、Fail-Closed 认证与敏感词脱敏、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP 与抗解压炸弹 `.tar.zst` 团队交接包 | `LintFindingForFreeze`, `RenderFindingTemplate`, `RedactReportFailClosed`, `BuildFindingDOCX`, `ExportHandoffArchive`, `ImportHandoffArchive` |
 | `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |

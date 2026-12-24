@@ -27,7 +27,6 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/notify"
-	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vault"
@@ -231,7 +230,6 @@ type Server struct {
 	distilledFindings sync.Map // findingID -> struct{} (dedup dynamic KB card distillation)
 	vaultKeyring      *vault.Keyring
 	reauthTracker     *vault.ReauthTracker
-	oastMgr           *oast.Manager
 	connectorGuard    *connectors.DispatchGuard
 	monitorWG         sync.WaitGroup
 	workbenchFocus    sync.Map // taskID (int64) -> string (latest human UI "正在看" focus)
@@ -279,9 +277,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		workerContainers: agent.NewTaskContainerManager(m.LoadEffectiveWorkerContainerConfig()),
 		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency),
 		reauthTracker:    vault.NewReauthTracker(),
-		oastMgr:          oast.NewManager(loadOASTConfigFromEnv()),
 		connectorGuard:   connectors.NewDispatchGuard()}
-	s.startOASTListeners()
 	if kr, kerr := vault.LoadOrCreateKeyring(dataDir); kerr == nil {
 		s.vaultKeyring = kr
 	} else {
@@ -418,7 +414,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			cCfg.KnowledgeDirs = agent.ResolveKBDirsForWorkDir(m.dir)
 			_ = s.workerContainers.UpdateConfig(cCfg)
 		}
-		domainReg := buildDomainReg(m.Assets(), m.Traffic(), s.oastMgr)
+		domainReg := buildDomainReg(m.Assets(), m.Traffic())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
@@ -491,9 +487,6 @@ func (s *Server) Close() {
 	}
 	if s.workerContainers != nil {
 		s.workerContainers.CloseAll(context.Background())
-	}
-	if s.oastMgr != nil {
-		s.oastMgr.Close()
 	}
 	s.verifierWG.Wait()
 	s.monitorWG.Wait()

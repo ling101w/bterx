@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -15,45 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/connectors"
 	"github.com/Autumn-27/artex/notify"
-	"github.com/Autumn-27/artex/oast"
 )
-
-func loadOASTConfigFromEnv() oast.Config {
-	httpAddr := strings.TrimSpace(os.Getenv("ARTEX_OAST_HTTP_ADDR"))
-	if httpAddr == "" {
-		httpAddr = "127.0.0.1:0"
-	}
-	return oast.Config{
-		HTTPListenAddr:  httpAddr,
-		PublicHTTPBase:  strings.TrimSpace(os.Getenv("ARTEX_OAST_PUBLIC_HTTP_BASE")),
-		DNSListenAddr:   strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_ADDR")),
-		DNSBaseDomain:   strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_DOMAIN")),
-		DNSAnswerIP:     strings.TrimSpace(os.Getenv("ARTEX_OAST_DNS_ANSWER_IP")),
-		ExternalBaseURL: strings.TrimSpace(os.Getenv("ARTEX_OAST_EXTERNAL_BASE_URL")),
-		HMACKey:         []byte(strings.TrimSpace(os.Getenv("ARTEX_OAST_HMAC_KEY"))),
-	}
-}
-
-func (s *Server) startOASTListeners() {
-	if s == nil || s.oastMgr == nil {
-		return
-	}
-	cfg := loadOASTConfigFromEnv()
-	if addr := strings.TrimSpace(cfg.HTTPListenAddr); addr != "" && !strings.EqualFold(addr, "off") && !strings.EqualFold(addr, "disabled") {
-		if bound, err := s.oastMgr.StartHTTP(addr); err != nil {
-			log.Printf("[oast] HTTP listener start failed (%s): %v", addr, err)
-		} else {
-			log.Printf("[oast] HTTP callback listener active on %s", bound)
-		}
-	}
-	if addr := strings.TrimSpace(cfg.DNSListenAddr); addr != "" && !strings.EqualFold(addr, "off") && !strings.EqualFold(addr, "disabled") {
-		if bound, err := s.oastMgr.StartDNS(addr); err != nil {
-			log.Printf("[oast] DNS listener start failed (%s): %v", addr, err)
-		} else {
-			log.Printf("[oast] DNS callback listener active on %s (domain=%s)", bound, cfg.DNSBaseDomain)
-		}
-	}
-}
 
 const assetMonitorPollInterval = 60 * time.Second
 

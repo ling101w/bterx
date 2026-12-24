@@ -12,7 +12,7 @@ func TestWorkerCLIHintSurfacesSRCDiscoveryGateway(t *testing.T) {
 		t.Fatalf("expected plain hint to omit %s when SRC tools disabled", ToolsDiscoverToolName)
 	}
 	withSRC := workerAvailableCLIHintWithSRC("", false, true)
-	for _, want := range []string{ToolsDiscoverToolName, ToolsCallToolName, "OAST", "CVSS3.1"} {
+	for _, want := range []string{ToolsDiscoverToolName, ToolsCallToolName, "CVSS3.1"} {
 		if !strings.Contains(withSRC, want) {
 			t.Fatalf("expected %q in worker SRC hint, got:\n%s", want, withSRC)
 		}
@@ -21,7 +21,7 @@ func TestWorkerCLIHintSurfacesSRCDiscoveryGateway(t *testing.T) {
 		t.Fatalf("expected empty primitives note when SRC tools off, got %q", got)
 	}
 	note := workerSRCPrimitivesNote(true)
-	for _, want := range []string{"identity_diff", "race_probe", "oast_allocate", "oast_poll", "http_send", "object_lease_acquire", "coverage_record"} {
+	for _, want := range []string{"identity_diff", "race_probe", "ws_probe", "http_send", "object_lease_acquire", "coverage_record"} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("expected %q in worker SRC primitives note, got:\n%s", want, note)
 		}

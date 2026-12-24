@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -37,7 +36,6 @@ const (
 	VerifyModeHTTPReplay   = "http_replay"
 	VerifyModeBooleanBlind = "boolean_blind"
 	VerifyModeTimeBlind    = "time_blind"
-	VerifyModeOOBCallback  = "oob_callback"
 )
 
 const (
@@ -76,8 +74,6 @@ type VerifySpec struct {
 	BooleanRounds    int                `json:"boolean_rounds,omitempty"`
 	TimingRounds     int                `json:"timing_rounds,omitempty"`
 	TimingMinDeltaMs int                `json:"timing_min_delta_ms,omitempty"`
-	OASTToken        string             `json:"oast_token,omitempty"`
-	OASTWaitSeconds  int                `json:"oast_wait_seconds,omitempty"`
 }
 
 // VerifyCheck records one atomic deterministic assertion inside a Verdict.
@@ -101,7 +97,6 @@ type VerificationVerdict struct {
 type Verifier struct {
 	Traffic *traffic.Traffic
 	Client  *http.Client
-	OAST    *oast.Manager
 }
 
 // NewVerifier creates a deterministic verifier backed by recorded traffic and an
@@ -145,8 +140,6 @@ func (v *Verifier) Verify(ctx context.Context, spec VerifySpec) VerificationVerd
 		out = v.verifyBooleanBlind(ctx, spec)
 	case VerifyModeTimeBlind:
 		out = v.verifyTimeBlind(ctx, spec)
-	case VerifyModeOOBCallback:
-		out = v.verifyOOBCallback(ctx, spec)
 	default:
 		out = VerificationVerdict{
 			Status:  VerdictNeedsSemanticReview,
