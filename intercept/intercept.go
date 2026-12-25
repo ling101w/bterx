@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -150,6 +151,12 @@ func (p *pendingManager) remove(id int64) {
 	p.mu.Unlock()
 }
 
+// Reviewer runs the LLM fallback judge for one tool call and returns its verdict
+// as a Decision (Action ∈ allow|ask|deny; empty Action means the reply could not
+// be parsed). It is injected by the server layer so the intercept package stays
+// free of any llm dependency. profileID == 0 means "use the active/default profile".
+type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
+
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
@@ -158,7 +165,15 @@ type Interceptor struct {
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
+	reviewer     Reviewer // nil = LLM fallback judge not wired
 	onPending    func(pendingID int64, taskID, agentName, toolName, reason string)
+}
+
+// SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
+func (i *Interceptor) SetReviewer(r Reviewer) {
+	i.mu.Lock()
+	i.reviewer = r
+	i.mu.Unlock()
 }
 
 // SetOnPending installs a callback fired when a new human approval request
@@ -327,6 +342,282 @@ type Decision struct {
 	TimeoutEnabled   bool
 	TimeoutSeconds   int
 	TimeoutAction    string // "deny" | "allow"
+}
+
+// --- LLM fallback judge ---
+
+// Judge settings keys (stored in the settings KV table). See docs §3.
+const (
+	settingJudgeEnabled          = "llm_judge_enabled"
+	settingJudgeProfileID        = "llm_judge_profile_id"
+	settingJudgePrompt           = "llm_judge_prompt"
+	settingJudgeTimeoutSecs      = "llm_judge_timeout_seconds"
+	settingJudgeRetryCount       = "llm_judge_retry_count"
+	settingJudgeRetryIntervalMS  = "llm_judge_retry_interval_ms"
+	settingJudgeFailAction       = "llm_judge_fail_action"
+	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
+	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
+	settingJudgeIncompleteScript = "llm_judge_incomplete_script_action"
+	settingJudgeConfidence       = "llm_judge_confidence_threshold"
+	settingJudgeSecondaryProfile = "llm_judge_secondary_profile_id"
+)
+
+// Judge default values.
+const (
+	defaultJudgeTimeoutSecs      = 15
+	defaultJudgeRetryCount       = 3
+	defaultJudgeFailAction       = "ask"
+	defaultJudgeAskTimeoutSecs   = 300
+	defaultJudgeAskTimeoutAction = "deny"
+	defaultJudgeConfidence       = 0.55
+	// DefaultIncompleteScriptAction keeps incomplete snapshots with the judge.
+	DefaultIncompleteScriptAction = "model"
+)
+
+// JudgeConfig is the resolved LLM-fallback-judge configuration. Prompt is always
+// non-empty (falls back to DefaultJudgePrompt).
+type JudgeConfig struct {
+	Enabled                bool    `json:"enabled"`
+	ProfileID              int64   `json:"profile_id"` // 0 = follow active/default
+	Prompt                 string  `json:"prompt"`
+	TimeoutSeconds         int     `json:"timeout_seconds"` // per attempt
+	RetryCount             int     `json:"retry_count"`     // additional attempts; 0 = disabled
+	RetryIntervalMS        int     `json:"retry_interval_ms"`
+	FailAction             string  `json:"fail_action"` // allow|ask|deny
+	AskTimeoutSeconds      int     `json:"ask_timeout_seconds"`
+	AskTimeoutAction       string  `json:"ask_timeout_action"`       // allow|deny
+	IncompleteScriptAction string  `json:"incomplete_script_action"` // ask|model
+	ConfidenceThreshold    float64 `json:"confidence_threshold"`     // Jev only; below this becomes ask
+	SecondaryProfileID     int64   `json:"secondary_profile_id"`     // Optional System 2 LLM reviewer when Jev returns ask/borderline/error
+}
+
+// judgeConfig reads the judge configuration from settings, applying defaults for
+// missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
+// follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
+func (i *Interceptor) judgeConfig() JudgeConfig {
+	c := JudgeConfig{
+		Enabled:                i.db.GetBool(settingJudgeEnabled, false),
+		ProfileID:              int64(i.getSettingInt(settingJudgeProfileID, 0)),
+		TimeoutSeconds:         i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		RetryCount:             min(max(i.getSettingInt(settingJudgeRetryCount, defaultJudgeRetryCount), 0), MaxJudgeRetryCount),
+		RetryIntervalMS:        min(max(i.getSettingInt(settingJudgeRetryIntervalMS, defaultJudgeRetryIntervalMS), 0), MaxJudgeRetryIntervalMS),
+		FailAction:             i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
+		AskTimeoutSeconds:      i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		AskTimeoutAction:       i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		IncompleteScriptAction: i.getSettingChoice(settingJudgeIncompleteScript, DefaultIncompleteScriptAction, "ask", "model"),
+		ConfidenceThreshold:    i.getSettingFloat(settingJudgeConfidence, defaultJudgeConfidence),
+		SecondaryProfileID:     int64(i.getSettingInt(settingJudgeSecondaryProfile, 0)),
+	}
+	// Prompt: stored value if non-empty, else the built-in template.
+	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+		c.Prompt = v
+	} else {
+		c.Prompt = DefaultJudgePrompt
+	}
+	if c.TimeoutSeconds <= 0 {
+		c.TimeoutSeconds = defaultJudgeTimeoutSecs
+	}
+	if c.AskTimeoutSeconds <= 0 {
+		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
+	}
+	if c.ConfidenceThreshold < 0 || c.ConfidenceThreshold > 1 {
+		c.ConfidenceThreshold = defaultJudgeConfidence
+	}
+	return c
+}
+
+func (i *Interceptor) getSettingFloat(key string, def float64) float64 {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func (i *Interceptor) getSettingInt(key string, def int) int {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	v = strings.TrimSpace(v)
+	for _, a := range allowed {
+		if v == a {
+			return v
+		}
+	}
+	return def
+}
+
+// GetJudgeConfig returns the resolved judge configuration for the API/UI. Prompt
+// is the effective prompt (built-in template when unset), so the UI can prefill.
+func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
+
+// SetJudgeConfig persists the judge configuration. An empty Prompt clears the
+// override (the built-in template is used again).
+func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	if err := c.ValidateRetry(); err != nil {
+		return err
+	}
+	if c.ConfidenceThreshold < 0 || c.ConfidenceThreshold > 1 {
+		return fmt.Errorf("confidence_threshold 必须在 0 到 1 之间")
+	}
+	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
+		return err
+	}
+	// Store the prompt only when it differs from the built-in template, so version
+	// updates to DefaultJudgePrompt flow through for users who never customized it.
+	promptToStore := ""
+	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+		promptToStore = c.Prompt
+	}
+	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeRetryCount, strconv.Itoa(c.RetryCount)); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeRetryIntervalMS, strconv.Itoa(c.RetryIntervalMS)); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeIncompleteScript, c.IncompleteScriptAction); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingJudgeConfidence, strconv.FormatFloat(c.ConfidenceThreshold, 'f', 4, 64)); err != nil {
+		return err
+	}
+	if c.SecondaryProfileID < 0 {
+		c.SecondaryProfileID = 0
+	}
+	if err := i.db.SetSetting(settingJudgeSecondaryProfile, strconv.FormatInt(c.SecondaryProfileID, 10)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Judge runs the LLM fallback judge for a tool call that matched no rule. It
+// returns (Decision, true) when the judge produced a terminal verdict, or
+// (Decision{}, false) when the fallback is disabled or not wired (caller then
+// keeps the current behavior: allow). On model error or an unparseable reply it
+// retries up to RetryCount times, then falls back to the configured FailAction.
+// Ask verdicts carry the human-approval
+// timeout so the existing HandleAsk consumes them unchanged.
+func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	cfg := i.judgeConfig()
+	i.mu.RLock()
+	rv := i.reviewer
+	i.mu.RUnlock()
+	if !cfg.Enabled || rv == nil {
+		return Decision{}, false
+	}
+
+	cctx := ctx
+	cancel := func() {}
+	if cfg.TimeoutSeconds > 0 {
+		cctx, cancel = context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+	}
+
+	input, contextErr := BuildReviewInput(cctx, tool, arguments)
+	cancel() // Capture once; each model attempt gets its own timeout below.
+	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
+	var out Decision
+	var err error
+	var modelInput []byte
+	if contextErr != nil {
+		// Invalid current arguments cannot be reviewed faithfully, regardless of
+		// the configured model-failure strategy. A human must resolve the input.
+		out = Decision{Action: "ask", ModelFallback: true, Message: "审查上下文不完整，需要人工确认：" + contextErr.Error()}
+	} else {
+		modelInput, _ = json.Marshal(input)
+		out, err = reviewWithRetry(ctx, cfg, rv, input)
+	}
+	if err != nil {
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
+	}
+	// By default the model receives snapshot read errors and its verdict is
+	// honored. Operators may explicitly require human review when an incomplete
+	// snapshot would otherwise be allowed.
+	out = applyIncompleteScriptPolicy(input, out, cfg.IncompleteScriptAction)
+	switch out.Action {
+	case "allow", "ask", "deny":
+		// valid verdict
+	default:
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型输出无法解析,按失败策略处理"}
+	}
+	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
+	out.RuleID = 0
+	if len(modelInput) > 0 {
+		out.ModelInput = modelInput
+		out.ModelInputDigest = digestInput(modelInput)
+	}
+	if out.ProfileID != 0 {
+		cfg.ProfileID = out.ProfileID
+	}
+	out.ProfileID = cfg.ProfileID
+	configJSON, _ := json.Marshal(cfg)
+	out.ConfigDigest = digestInput(configJSON)
+	if out.Message == "" {
+		out.Message = "[模型] " + judgeActionLabel(out.Action)
+	} else if !strings.HasPrefix(out.Message, "[模型]") {
+		out.Message = "[模型] " + out.Message
+	}
+	if out.Action == "ask" {
+		out.TimeoutEnabled = true
+		out.TimeoutSeconds = cfg.AskTimeoutSeconds
+		out.TimeoutAction = cfg.AskTimeoutAction
+	}
+	return out, true
+}
+
+func applyIncompleteScriptPolicy(input ReviewInput, out Decision, policy string) Decision {
+	if input.ScriptCaptureStatus == "incomplete" && policy != "model" && out.Action == "allow" {
+		out.Action = "ask"
+		out.Message = "脚本未能完整附加，无法排除隐藏副作用，需要人工确认"
+	}
+	return out
+}
+
+func judgeActionLabel(action string) string {
+	switch action {
+	case "allow":
+		return "放行"
+	case "deny":
+		return "拦截"
+	case "ask":
+		return "转人工审批"
+	default:
+		return action
+	}
 }
 
 // Match evaluates the rule list (priority DESC) against a tool call.

@@ -167,6 +167,9 @@ func (s *Server) buildApprovalSideSnapshot(ctx context.Context, p sidequestion.P
 	}
 	profileID := detail.Audit.ProfileID
 	if profileID == 0 {
+		profileID = s.m.interceptor.GetJudgeConfig().ProfileID
+	}
+	if profileID == 0 {
 		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
 			profileID = active.ID
 		}

@@ -11,7 +11,7 @@
 | **INV-003** | 任务终态不可被迟到结果覆盖 | 任务一旦进入 `done` / `failed` / `timeout`，迟到的 Worker 返回、探针告警与规划判定不得改写终态。 | 硬控制 | `server/engine.go`, `server/manager.go` |
 | **INV-004** | 外部数据经 Nonce 围栏隔离 | 目标响应、资产元数据、同资产实时投影与终端交接等外部文本注入 Prompt 时，必须包裹单消息随机 Nonce 围栏，禁止与系统指令混写。 | 硬控制 | `agent/data_envelope.go`, `agent/worker.go`, `agent/dreamer.go`, `agent/challenger.go` |
 | **INV-005** | 任务资产与目录严格隔离 | Worker 仅可读写本意图专属 `<workDir>/tasks/<taskID>/i<intentID>/`；`kb_query` 强制校验 `KBScopeAuth`。 | 部分硬控制 | `agent/worker.go`, `agent/kb_query.go`, `guard/guard.go`, `db/assets.go` |
-| **INV-006** | 全工具统一经 Pre/Post 护栏 | 无论 Worker 运行在 `pi --mode rpc` 还是内置 `norma`，所有工具调用必须经过 `PreToolUse`（范围守卫 + 静态规则与人工审批审查）与 `PostToolUse` 审计。 | 硬控制 | `agent/worker_pi.go`, `guard/`, `intercept/` |
+| **INV-006** | 全工具统一经 Pre/Post 护栏 | 无论 Worker 运行在 `pi --mode rpc` 还是内置 `norma`，所有工具调用必须经过 `PreToolUse`（范围守卫 + 静态拦截/模型兜底审批/人工审批审查）与 `PostToolUse` 审计。 | 硬控制 | `agent/worker_pi.go`, `guard/`, `intercept/` |
 | **INV-007** | LLM 密钥与统一并发流控隔离 | Pi 子进程不接触真实上游 API Key，所有 LLM 请求经随机 Token 鉴权的本地 `pi_llm_proxy` 转发，并与 Go 侧 Agent 共享 Profile 级 `max_concurrency` 信号量与 429 冷却闸门；LLM `BaseURL` 主机必须加入 `NO_PROXY`，严禁被目标 MITM 代理劫持。 | 硬控制 | `agent/request_limiter.go`, `server/pi_llm_proxy.go`, `agent/worker_pi.go` |
 | **INV-008** | 当前实测优先与防假阴性 | 离线知识库与资产备注默认不自动注入，仅按需查证；窄范围失败不得封死高价值面；高影响或 `observed` 事实缺实证时自动降级为 `unverified`。 | 部分硬控制 | `agent/worker.go`, `agent/commander.go`, `agent/asset_brief.go` |
 | **INV-009** | 漏洞优先入库，验真与报告后置 | `report_finding` 不以流量绑定完整度、`verify_poc` 或同源去重作为硬阻塞门禁（同源重复仅返回非阻塞软提醒），确保已触发漏洞第一时间落库，由下游 `reporter`/`retester` 完成确定性验真与成文。 | 硬控制 | `agent/tools.go`, `agent/finding_dedup_hint.go`, `server/orchestration.go` |

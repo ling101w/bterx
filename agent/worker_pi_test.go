@@ -1322,6 +1322,72 @@ func TestPiBridgeSetSettlingCancelsInFlightPreToolHook(t *testing.T) {
 	}
 }
 
+func TestPiBridgeParallelWriteThenBashProvidesPendingScriptToPreToolHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDir := t.TempDir()
+	var captured intercept.ReviewInput
+	var captureErr error
+	hooks := &testPiHooks{
+		pre: func(callCtx context.Context, toolName string, input []byte) (bool, string, []byte) {
+			if toolName == "Bash" {
+				callCtx = intercept.WithReviewWorkingDirectory(callCtx, runDir)
+				captured, captureErr = intercept.BuildReviewInput(callCtx, toolName, input)
+			}
+			return false, "", nil
+		},
+	}
+	srv, err := startPiBridgeServerWithOptions(ctx, nil, runDir, nil, hooks)
+	if err != nil {
+		t.Fatalf("startPiBridgeServerWithOptions: %v", err)
+	}
+	defer srv.Close()
+
+	postHook := func(path string, payload map[string]any) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, srv.url+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+srv.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	// Simulate Pi's parallel tool preparation: write pre-tool runs BEFORE write
+	// creates a_corpus.py on disk, and bash pre-tool runs immediately after.
+	scriptBody := "print('hello from parallel write')\n"
+	wResp := postHook("/hook/pre-tool", map[string]any{
+		"tool_name": "write",
+		"input":     map[string]any{"path": "a_corpus.py", "content": scriptBody},
+	})
+	if wResp["block"] != false {
+		t.Fatalf("write pre-tool blocked: %v", wResp)
+	}
+	bResp := postHook("/hook/pre-tool", map[string]any{
+		"tool_name": "bash",
+		"input":     map[string]any{"command": "cd " + runDir + " && python3 a_corpus.py"},
+	})
+	if bResp["block"] != false {
+		t.Fatalf("bash pre-tool blocked: %v", bResp)
+	}
+	if captureErr != nil {
+		t.Fatalf("BuildReviewInput: %v", captureErr)
+	}
+	if captured.ScriptCaptureStatus != "complete" || len(captured.Scripts) != 1 {
+		t.Fatalf("expected complete script snapshot from pending write, got status=%q scripts=%+v", captured.ScriptCaptureStatus, captured.Scripts)
+	}
+	if captured.Scripts[0].Content != scriptBody || !captured.Scripts[0].Complete {
+		t.Fatalf("unexpected staged script content: %+v", captured.Scripts[0])
+	}
+}
+
 func TestExecuteWithPiWallClockSettleAbortsLongInFlightBashAndPersistsFact(t *testing.T) {
 	origGrace, origLead, origMin, origDrain := piSettleGraceDuration, piSettleLeadDuration, piSettleLeadMinBudget, piSettleInFlightDrain
 	piSettleGraceDuration = 5 * time.Second
