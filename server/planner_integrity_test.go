@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 )
 
 func TestPlannerIntegrityToolBindingFailureDeniesTools(t *testing.T) {

@@ -1,10 +1,10 @@
 # BTERX 产品需求文档（PRD）
 
-> **技术栈**：Go 1.27 (`github.com/Autumn-27/artex`) + PostgreSQL (`pgx/v5`) + Next.js 静态嵌入 WebUI（`-tags embedui`）+ 原生 `pi --mode rpc`（默认）与内置 `norma` 双 Worker 运行时
+> **技术栈**：Go 1.27（`module zhixu`）+ PostgreSQL (`pgx/v5`) + Next.js 静态嵌入 WebUI（`-tags embedui`）+ 原生 `pi --mode rpc`（默认）与内置 `norma` 双 Worker 运行时
 
 ## 1. 项目定位
 
-BTERX 是一个面向**企业 SRC 实战挖掘**与授权安全评估的多 Agent 协作系统（Go module 路径沿用 `github.com/Autumn-27/artex`）。用户输入授权目标（单站点或多资产清单）、业务目标与操作约束后，系统自主完成：
+执徐（ZHIXU，原 BTERX）是一个面向**企业 SRC 实战挖掘**与授权安全评估的多 Agent 协作系统（Go module 为 `zhixu`）。用户输入授权目标（单站点或多资产清单）、业务目标与操作约束后，系统自主完成：
 
 1. **目标与范围拆解（Goals）**：通过轻量小工具按需解析批量资产、导入授权范围并提取业务约束与验收目标。
 2. **统一战略调度（Planner）**：单个任务级指挥官统筹全局态势、全并发派单（无意图互斥锁，防限流交由内存探针 WAF 冷却）、模型分级、预算分配、纠偏止损与目标验收。

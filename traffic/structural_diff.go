@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/vault"
+	"zhixu/vault"
 )
 
 // StructuralJSONDiffReport provides denoised structural comparison between two

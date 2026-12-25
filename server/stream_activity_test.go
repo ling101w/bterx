@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"zhixu/db"
 )
 
 func TestStreamActivityLiveAndKindFilterSkipsHistoryReplay(t *testing.T) {

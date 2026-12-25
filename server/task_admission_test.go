@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 )
 
 func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {

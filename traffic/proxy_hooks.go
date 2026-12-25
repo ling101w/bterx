@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/vault"
+	"zhixu/vault"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 

@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Autumn-27/artex/traffic"
+	"zhixu/traffic"
 )
 
 const settingEgressProbeURL = "egress_probe_url"

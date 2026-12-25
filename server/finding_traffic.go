@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/evidence"
+	"zhixu/agent"
+	"zhixu/db"
+	"zhixu/evidence"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

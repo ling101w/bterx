@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/connectors"
-	"github.com/Autumn-27/artex/notify"
+	"zhixu/connectors"
+	"zhixu/notify"
 )
 
 const assetMonitorPollInterval = 60 * time.Second

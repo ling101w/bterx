@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"zhixu/db"
 )
 
 // KBFrontmatter holds optional YAML-style frontmatter metadata at the top of a

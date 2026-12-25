@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 )
 
 type goalSpec struct {

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/llmpool"
+	"zhixu/agent"
+	"zhixu/llmpool"
 	"github.com/Autumn-27/norma/llm"
 )
 

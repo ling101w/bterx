@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/intercept"
+	"zhixu/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

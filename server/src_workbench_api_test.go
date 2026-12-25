@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/connectors"
+	"zhixu/agent"
+	"zhixu/connectors"
 )
 
 func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {

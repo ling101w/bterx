@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 )
 
 // 任务级超时协调器(见 design/modules/scheduler.md)。

@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

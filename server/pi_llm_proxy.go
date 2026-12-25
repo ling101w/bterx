@@ -18,9 +18,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/llmhttp"
-	"github.com/Autumn-27/artex/llmpool"
+	"zhixu/agent"
+	"zhixu/llmhttp"
+	"zhixu/llmpool"
 	"github.com/Autumn-27/norma/llm"
 )
 

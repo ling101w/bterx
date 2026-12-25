@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/vault"
+	"zhixu/vault"
 )
 
 func TestProxyControlHeadersInjectSignHarvestAndRedactBeforeFTS(t *testing.T) {

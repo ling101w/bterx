@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/vault"
+	"zhixu/vault"
 )
 
 func TestRunRaceProbePreConnectedBarrierAndDenoisedClustering(t *testing.T) {

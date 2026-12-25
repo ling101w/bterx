@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Autumn-27/artex/traffic"
+	"zhixu/traffic"
 )
 
 // GraphQLGRPCOperation describes one normalized GraphQL field or gRPC RPC method.

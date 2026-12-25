@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
+	"zhixu/agent"
 )
 
 func TestResolvePostGoalSeedIntentDecisions(t *testing.T) {

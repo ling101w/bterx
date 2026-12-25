@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"zhixu/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

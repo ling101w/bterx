@@ -14,11 +14,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/intercept/jev"
-	"github.com/Autumn-27/artex/llmrec"
+	"zhixu/db"
+	"zhixu/guard"
+	"zhixu/intercept"
+	"zhixu/intercept/jev"
+	"zhixu/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 

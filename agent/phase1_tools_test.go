@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/vault"
+	"zhixu/vault"
 )
 
 func TestOpenAPISpecParsingExternalRefBlockAndShadowDiff(t *testing.T) {

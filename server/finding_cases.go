@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"zhixu/db"
+	"zhixu/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"zhixu/db"
 )
 
 func TestPlannerCompactOverviewPreservesWorkerSlots(t *testing.T) {

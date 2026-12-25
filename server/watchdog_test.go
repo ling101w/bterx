@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"zhixu/agent"
+	"zhixu/db"
 )
 
 func TestWatchdogAuditsWithoutSteeringBeforeHardStop(t *testing.T) {

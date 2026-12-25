@@ -15,10 +15,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/sidequestion"
+	"zhixu/agent"
+	"zhixu/db"
+	"zhixu/intercept"
+	"zhixu/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 )
 
