@@ -529,7 +529,7 @@ func egressWarnings(rep egressReport, pending bool, savedProxy string) []string 
 	// W5 容器里的 127.0.0.1 指容器自己，连不到宿主机上的代理。
 	if isLoopbackProxy(rep.Configured) {
 		out = append(out, "代理地址是回环地址（127.0.0.1 / localhost）。"+
-			"如果 ARTEX 跑在容器里，这里的 127.0.0.1 指容器自身，连不到宿主机上的代理；"+
+			"如果执徐服务端跑在容器里，这里的 127.0.0.1 指容器自身，连不到宿主机上的代理；"+
 			"请改用宿主机的可达 IP（如 http://192.168.x.x:端口）。")
 	}
 

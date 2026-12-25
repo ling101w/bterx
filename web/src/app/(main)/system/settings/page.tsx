@@ -1399,7 +1399,7 @@ export default function SystemSettingsPage() {
                           ) : c.result.ok ? (
                             <span className="font-mono">
                               <span title="外界看到的出口 IP（探测站点回显的客户端地址）">{c.result.exit_ip}</span> ·{" "}
-                              <span title="从 ARTEX 发出请求到拿到响应的完整往返耗时；经代理时包含代理那一跳">
+                              <span title="从执徐服务端发出请求到拿到响应的完整往返耗时；经代理时包含代理那一跳">
                                 {c.result.latency_ms}ms
                               </span>
                               {c.result.via && c.result.via !== "direct" && !viaCapture && (
@@ -1894,7 +1894,7 @@ export default function SystemSettingsPage() {
                       通过 DeepSeek 独立 Search / Fetch API 提供搜索与网页提取，使用当前 Agent 选择的模型生成查询和整理结果。
                     </p>
                     <p className="text-muted-foreground text-xs leading-relaxed">
-                      搜索请求由 ARTEX 服务端发往 DeepSeek，可使用上方独立出口代理。API Key 只保存于服务端设置，不会回显。
+                      搜索请求由执徐服务端发往 DeepSeek，可使用上方独立出口代理。API Key 只保存于服务端设置，不会回显。
                     </p>
                     <div className="flex items-center gap-2">
                       <Input

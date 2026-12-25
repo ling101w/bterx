@@ -116,7 +116,7 @@ function synthesizePythonFromTraffic(
   const script = `#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ARTEX 漏洞复现脚本 — Finding #${findingId}: ${findingTitle.replace(/"""/g, "'''")}
+执徐（ZHIXU）漏洞复现脚本 — Finding #${findingId}: ${findingTitle.replace(/"""/g, "'''")}
 由已绑定的真实 HTTP 流量证据自动生成，仅限在授权范围内用于复现与修复验证。
 """
 import argparse
