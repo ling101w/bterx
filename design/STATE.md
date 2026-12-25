@@ -15,7 +15,8 @@
     - `CHG-017`：按负责人指令从 `2c47b99~1` 完整恢复模型兜底审批体系（`intercept/jev`、Shell/Python/Sed 零执行 AST 脚本源码快照链与 `mvdan.cc/sh/v3`、`/api/intercept/judge*` 接口、前端 `JudgeCard` 与 `jev` Provider、以及 `WithReviewContext`/`WithPendingScripts` 全链路接线），同时严格保持 `CHG-014` 其余 4 项清理、`CHG-015` 离线 CVE 移除与 `CHG-016` 静默 MITM/PoC 报告改造不变（非测试 Go 代码 `113,905` 行）；
     - `CHG-018`：按负责人指令移除企业级 SRC 模板/冻结契约/Fail-Closed 脱敏/DOCX/交接包（删除 `report/{docx,handoff,redact,rules,templates,src_report_test}.go`）与 SRC 平台提交/复审反馈台账（移除 `finding_report_versions`/`finding_submissions`/`finding_platform_feedback` 3 张表、10 条 API 与前端 `FindingSrcDeliveryPanel` 面板），漏洞详情页仅在「概览」保留 CVSS 3.1 评分展示与内联重算；同步修复 10 分钟实跑暴露的 3 个 Bug：① Pi 桥接与 `fireToolCalls` 双重守卫禁止失败/被拒 `report_finding` 误触 Reporter；② `UpdateFindingCVSS` 按 FIRST CVSS 3.1 自动校准 `findings.severity` 及节点危级；③ `finding_dedup_hint.go` 修复 `evidence` JSON 对象解析并升级跨语言同主机+同端点软去重（非测试 Go 代码 `112,615` 行、Schema 降至 `69` 表）；
     - `CHG-019`：按负责人指令拆分收口前端 5 合 1 `SRC 工作台` 外壳（删除 1,315 行 `src-workbench-tab.tsx`），将有用能力以白话命名归位到自然入口：① 顶栏 `SRC 工作台` 升级为直达的 **`身份与加签`**（`identities-tab.tsx`，无二级嵌套，兼容旧 `?tab=src-workbench` 与 SSE 焦点自动映射）；② **`测试资产`** 内新增轻量三切换（`资产列表` / `导入与接口` / `持续监控`，拆分为 `assets-import-panel.tsx` 与 `assets-monitor-panel.tsx`，同步修正 `ConnectorManifest` 字段类型匹配后端 JSON）；③ **`总览`** 新增默认折叠「测试偏好与技术备注」与严格条件浮现的「接口契约实测进度」（0/0 时零像素隐藏，消除双重覆盖率冲突）；④ **`报告`** 新增 `uncleaned > 0` 脏对象条件提醒条与一键恢复/豁免；下线重复「协议探测实验室」与空账本 UI，后端全部 API、69 张表与 Worker 懒加载 SRC 工具 100% 保持不变；
-    - `CHG-020`：按负责人拍板完成前端品牌升级为 **`执徐 · ZHIXU`** 与「玄墨朱砂」统一视觉体系：① 自绘「伏蛰出隙」几何徽标与玄墨圆形头像（`zhixu-logo.tsx`、`logo.svg`/`logo.png`/`icon.svg`）；② 左右画布与卡片层级彻底统一（浅色 `#f5f5f4` 石灰底 + `#ffffff` 悬浮白卡 + `#e6e4e0` 细边框；深色 `#121215` 玄墨底 + `#19191d` 悬浮卡）；③ 侧边栏升级为可折叠「功能」「系统」白色圆角卡 + 全套 23 项自绘玄墨朱砂双色 SVG 图标（`zhixu-nav-icons.tsx`，激活态单点亮 `#c84b31` 朱砂红）；④ 重构深玄墨 `/login` 与 `/setup` 品牌页（`auth-brand-panel.tsx`），底层登录认证与 JWT `sub` 100% 向下兼容 `ARTEX`。
+    - `CHG-020`：按负责人拍板完成前端品牌升级为 **`执徐 · ZHIXU`** 与「玄墨朱砂」统一视觉体系：① 自绘「伏蛰出隙」几何徽标与玄墨圆形头像（`zhixu-logo.tsx`、`logo.svg`/`logo.png`/`icon.svg`）；② 左右画布与卡片层级彻底统一（浅色 `#f5f5f4` 石灰底 + `#ffffff` 悬浮白卡 + `#e6e4e0` 细边框；深色 `#121215` 玄墨底 + `#19191d` 悬浮卡）；③ 侧边栏升级为可折叠「功能」「系统」白色圆角卡 + 全套 23 项自绘玄墨朱砂双色 SVG 图标（`zhixu-nav-icons.tsx`，激活态单点亮 `#c84b31` 朱砂红）；④ 重构深玄墨 `/login` 与 `/setup` 品牌页（`auth-brand-panel.tsx`），底层登录认证与 JWT `sub` 100% 向下兼容 `ARTEX`，并补扫统一前后端残留用户可见 `ARTEX` 文案；
+    - `CHG-021`：按负责人指令彻底移除前后端实验性 `noa` 上下文压缩（删除 `agent/noa.go`、四类 Agent `SetNoaEnabled` 接线、`server` 的 `noa_compaction` 设置读写与前端系统设置页「实验功能」卡片），统一保留内置上下文压缩。
 - **最后更新**：2026-12-25
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -41,6 +42,7 @@
 
 - [ ] **实机热更 `design-v2.8.8` 与 Benchmark/SRC 长跑评测**：确认时机后将 `design-v2.8.8` 热更至 `lanxu-cf`（`18919`/`18929`），并在真实目标与 Benchmark 上实测全并发无锁调度、Dreamer+Challenger 双后台协作、自动密封 Vault 桥接与 CVSS 落库全链路。
 - [ ] **补充 `design-v2.8` 线上长跑与评测数据**：验证渐进式工具披露对 Worker Token 消耗的影响、SourceMap 还原命中率及 CVSS/报告冻结闭环效率。
+- [ ] **修复 `agent/finding_dedup_hint.go` 端点正则与 map 顺序偶发抖动**：`reFindingEndpoint` 会把 `https://host:port` 的 `/host` 误提取为 endpoint，导致 `TestDetectSameOriginFindingHintCrossLanguageSameHostEndpoint` 因 Go map 遍历随机顺序偶发选中 `/api.target.example` 而失败（已观察到，待独立修复）。
 - [ ] **P2 结构性代码拆分（独立 PR）**：按领域拆分 `server/server.go`、`server/server_mgmt.go` 与 `server/orchestration.go` 巨型文件。
 
 > 历史版本演进、架构决策原因与完整变更流水已拆分至 `design/decisions/`（ADR）、`design/changes/`（CHG）与 `design/experiments/`（EXP）。

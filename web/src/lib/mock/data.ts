@@ -3365,7 +3365,6 @@ export const settings: Settings = {
   worker_pools: [],
   llm_pool_enabled: true,
   llm_pool_bind_fallback: false,
-  noa_compaction: false,
 };
 
 // ── LLM 轮询（故障转移）──────────────────────────────────────────────────────

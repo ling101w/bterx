@@ -43,7 +43,6 @@ type Planner struct {
 	workDir           string        // shared work dir (surfaced in prompt as artifact-output target)
 	injectConstraints func() bool   // resolver: inject task operation constraints into system prompt? (nil = yes)
 	nonStreamingFn    func() bool   // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool   // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int    // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                       // cold-node compaction (§7); nil = disabled
 	srcSummaryFn      func(ctx context.Context) string // read-only SRC workbench summary (INV-001)
@@ -65,11 +64,6 @@ func (p *Planner) SetCompactor(c *Compactor) { p.compactor = c }
 func (p *Planner) SetNonStreaming(fn func() bool) { p.nonStreamingFn = fn }
 
 func (p *Planner) nonStreaming() bool { return p.nonStreamingFn != nil && p.nonStreamingFn() }
-
-// SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
-// context-compression mechanism. nil/unset = off (built-in compaction). Read per
-// run so the settings toggle takes effect without rebuilding the agent.
-func (p *Planner) SetNoaEnabled(fn func() bool) { p.noaEnabledFn = fn }
 
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
@@ -525,9 +519,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		opts.Transcript = p.tx
 		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
 	}
-	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
-	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
 	// Final review must not reconcile the playbook or request new work.
 	// ADR-001: frame target/worker-derived overview, triggers, and playbook data
 	// inside a per-message crypto/rand nonce envelope so untrusted responses
