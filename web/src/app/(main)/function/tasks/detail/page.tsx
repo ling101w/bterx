@@ -48,16 +48,16 @@ import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
+import { IdentitiesTab } from "./_tabs/identities-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
-import { SrcWorkbenchTab } from "./_tabs/src-workbench-tab";
 
 const TABS = [
   { value: "sessions", label: "会话" },
-  { value: "src-workbench", label: "SRC 工作台" },
+  { value: "identities", label: "身份与加签" },
   { value: "overview", label: "总览" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
@@ -70,6 +70,12 @@ const TABS = [
   { value: "intercept", label: "拦截审批" },
   { value: "report", label: "报告" },
 ];
+
+function normalizeTaskTab(raw: string): string {
+  if (raw === "http-history") return "traffic";
+  if (raw === "src-workbench") return "identities";
+  return raw;
+}
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -218,7 +224,7 @@ function TaskDetailInner() {
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const requestedTab = searchParams.get("tab") ?? "sessions";
-  const normalizedRequestedTab = requestedTab === "http-history" ? "traffic" : requestedTab;
+  const normalizedRequestedTab = normalizeTaskTab(requestedTab);
   const [tab, setTab] = React.useState(
     TABS.some((item) => item.value === normalizedRequestedTab) ? normalizedRequestedTab : "sessions",
   );
@@ -244,8 +250,9 @@ function TaskDetailInner() {
           setWorkbenchRefreshSeq((n) => n + 1);
         } else if (act.kind === "workbench_focus" && act.detail) {
           const focus = JSON.parse(act.detail) as { tab?: string };
-          if (focus.tab && TABS.some((item) => item.value === focus.tab)) {
-            setTab(focus.tab);
+          const targetTab = focus.tab ? normalizeTaskTab(focus.tab) : "";
+          if (targetTab && TABS.some((item) => item.value === targetTab)) {
+            setTab(targetTab);
           }
         }
       } catch {
@@ -515,20 +522,14 @@ function TaskDetailInner() {
         <TabsContent value="sessions" className="mt-0">
           <SessionsTab key={id} taskId={id} requestedSession={searchParams.get("session") ?? ""} />
         </TabsContent>
-        <TabsContent value="src-workbench" className="mt-0">
-          <SrcWorkbenchTab
-            taskId={id}
-            refreshSignal={workbenchRefreshSeq}
-            onFocusChange={(sub) => {
-              void srcWorkbenchApi.syncWorkbenchFocus(id, { tab: "src-workbench", ref_kind: "section", ref_id: sub }).catch(() => {});
-            }}
-          />
+        <TabsContent value="identities" className="mt-0">
+          <IdentitiesTab taskId={id} refreshSignal={workbenchRefreshSeq} />
         </TabsContent>
         <TabsContent value="traffic" className="mt-0">
           <TrafficHistory taskId={id} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab taskId={id} refreshSignal={workbenchRefreshSeq} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />
@@ -546,7 +547,13 @@ function TaskDetailInner() {
           <RetestsTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
+          <AssetsTab
+            taskId={id}
+            refreshSignal={workbenchRefreshSeq}
+            onSubViewChange={(sub) => {
+              void srcWorkbenchApi.syncWorkbenchFocus(id, { tab: "assets", ref_kind: "section", ref_id: sub }).catch(() => {});
+            }}
+          />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
@@ -555,7 +562,7 @@ function TaskDetailInner() {
           <InterceptTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
+          <ReportTab taskId={id} refreshSignal={workbenchRefreshSeq} />
         </TabsContent>
       </div>
     </Tabs>

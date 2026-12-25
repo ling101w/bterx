@@ -213,13 +213,13 @@ export interface ProjectMemory {
 }
 
 export interface ConnectorManifest {
-  id: string;
-  name: string;
-  kind: string;
-  category: string;
-  supports_online: boolean;
-  supports_import: boolean;
-  description: string;
+  connector_id: string;
+  kind: "file" | "online" | string;
+  source_schema: string;
+  capabilities?: string[];
+  credential_required?: boolean;
+  retry_policy?: string;
+  default_base_url?: string;
 }
 
 export interface AssetMonitorRow {

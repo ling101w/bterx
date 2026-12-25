@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  ActivityIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   GlobeIcon,
@@ -11,6 +12,7 @@ import {
   LinkIcon,
   type LucideIcon,
   NetworkIcon,
+  PlugIcon,
   PlusIcon,
   SmartphoneIcon,
   Trash2Icon,
@@ -43,6 +45,11 @@ import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { AssetsImportPanel } from "./assets-import-panel";
+import { AssetsMonitorPanel } from "./assets-monitor-panel";
+
+type AssetsSubView = "list" | "import" | "monitors";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -339,7 +346,16 @@ function AddTaskAssetsSheet({
   );
 }
 
-export function AssetsTab({ taskId }: { taskId: string }) {
+export function AssetsTab({
+  taskId,
+  refreshSignal = 0,
+  onSubViewChange,
+}: {
+  taskId: string;
+  refreshSignal?: number;
+  onSubViewChange?: (sub: string) => void;
+}) {
+  const [view, setView] = React.useState<AssetsSubView>("list");
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
@@ -421,7 +437,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       clearTimeout(debounce);
       clearInterval(timer);
     };
-  }, [page, query, refreshKey, size, tab, taskId]);
+  }, [page, query, refreshKey, refreshSignal, size, tab, taskId]);
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);
@@ -473,6 +489,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     />
   );
 
+  const handleViewChange = (next: AssetsSubView) => {
+    setView(next);
+    onSubViewChange?.(next);
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -480,12 +501,60 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           <h2 className="font-medium text-sm">测试资产</h2>
           <p className="text-muted-foreground text-xs">当前任务共关联 {totalAll} 项资产</p>
         </div>
-        <Button size="sm" onClick={() => setAddOpen(true)}>
-          <PlusIcon data-icon="inline-start" />
-          新增测试资产
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center rounded-lg bg-muted p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => handleViewChange("list")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
+                view === "list"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <GlobeIcon className="size-3.5" />
+              资产列表
+            </button>
+            <button
+              type="button"
+              onClick={() => handleViewChange("import")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
+                view === "import"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <PlugIcon className="size-3.5" />
+              导入与接口
+            </button>
+            <button
+              type="button"
+              onClick={() => handleViewChange("monitors")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
+                view === "monitors"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <ActivityIcon className="size-3.5" />
+              持续监控
+            </button>
+          </div>
+          <Button size="sm" onClick={() => setAddOpen(true)}>
+            <PlusIcon data-icon="inline-start" />
+            新增测试资产
+          </Button>
+        </div>
       </div>
 
+      {view === "import" ? (
+        <AssetsImportPanel taskId={taskId} refreshSignal={refreshSignal} onImported={refresh} />
+      ) : view === "monitors" ? (
+        <AssetsMonitorPanel taskId={taskId} refreshSignal={refreshSignal} />
+      ) : (
       <Tabs
         value={tab}
         onValueChange={(value) => setTab(value as NewAssetType)}
@@ -679,6 +748,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           </AssetCard>
         </TabsContent>
       </Tabs>
+      )}
 
       <AddTaskAssetsSheet onAttached={refresh} onOpenChange={setAddOpen} open={addOpen} taskId={taskId} />
 

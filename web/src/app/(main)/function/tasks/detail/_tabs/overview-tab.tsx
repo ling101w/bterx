@@ -5,10 +5,14 @@ import * as React from "react";
 import {
   ActivityIcon,
   AlertTriangleIcon,
+  BookOpenIcon,
   BugIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   ClockIcon,
   CoinsIcon,
+  LayersIcon,
   ListChecksIcon,
   PencilIcon,
   PlusIcon,
@@ -19,15 +23,21 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { type CoverageAuditReport, type ProjectMemory, srcWorkbenchApi } from "@/lib/src-workbench-api";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -103,7 +113,7 @@ function StatCard({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({ taskId, refreshSignal = 0 }: { taskId: string; refreshSignal?: number }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
@@ -701,6 +711,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskInterceptRulesCard taskId={taskId} />
+      <TaskPreferencesCard taskId={taskId} refreshSignal={refreshSignal} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -734,6 +745,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
+      <ContractCoverageCard taskId={taskId} refreshSignal={refreshSignal} />
       {/* LLM Token 用量：按模型分组，数据来自 llm_records（需开启 LLM 录制）。 */}
       <Card>
         <CardHeader>
@@ -1315,6 +1327,254 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           <p className="text-muted-foreground text-sm">
             暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+// TaskPreferencesCard：折叠式任务级测试偏好与长期技术备注（project_memory），
+// 写入后会透传给每个新启动的 Worker 和 Planner，仅作策略/背景参考（INV-008）。
+function TaskPreferencesCard({ taskId, refreshSignal = 0 }: { taskId: string; refreshSignal?: number }) {
+  const scopeKey = `task:${taskId}`;
+  const [open, setOpen] = React.useState(false);
+  const [memory, setMemory] = React.useState<ProjectMemory | null>(null);
+  const [pref, setPref] = React.useState("");
+  const [notes, setNotes] = React.useState("");
+  const [mode, setMode] = React.useState<"append" | "replace">("append");
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    void srcWorkbenchApi
+      .getProjectMemory(scopeKey)
+      .then((res) => {
+        if (!active) return;
+        const m = res.memory ?? null;
+        setMemory(m);
+        setPref(m?.preferences ?? "");
+        setNotes(m?.notes ?? "");
+      })
+      .catch(() => {
+        // best-effort load
+      });
+    return () => {
+      active = false;
+    };
+  }, [scopeKey, refreshSignal]);
+
+  const hasContent = Boolean((memory?.preferences ?? "").trim() || (memory?.notes ?? "").trim());
+
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const saved = await srcWorkbenchApi.saveProjectMemory({
+        scope_key: scopeKey,
+        task_id: Number(taskId),
+        mode,
+        preferences: pref,
+        notes,
+        updated_by: "operator",
+        base_revision: memory?.revision ?? 0,
+      });
+      setMemory(saved);
+      setPref(saved.preferences ?? "");
+      setNotes(saved.notes ?? "");
+      toast.success(`测试偏好已保存 (rev ${saved.revision})`);
+    } catch (e) {
+      toast.error(`保存失败：${(e as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader className="py-3">
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-2 text-left"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <BookOpenIcon className="size-4 text-primary" />
+            测试偏好与技术备注
+            <span className="text-muted-foreground text-xs font-normal">（透传给所有 Worker）</span>
+            {hasContent ? (
+              <Badge variant="secondary" className="text-[11px] font-normal">
+                已配置 · rev {memory?.revision ?? 0}
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-[11px] font-normal">
+                未配置
+              </Badge>
+            )}
+          </CardTitle>
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            {open ? "收起" : "展开编辑"}
+            {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
+          </span>
+        </button>
+        {!open && hasContent && memory?.preferences?.trim() && (
+          <p className="mt-1 truncate text-xs text-muted-foreground">{memory.preferences.trim()}</p>
+        )}
+      </CardHeader>
+      {open && (
+        <CardContent className="space-y-3 border-t pt-3 text-xs">
+          <p className="text-muted-foreground">
+            写入这里的约定会自动拼进每个新启 Worker 和 Planner 的上下文，不会随单次对话清空（仅作策略与背景参考，严禁写明文凭据；也可以直接在会话里告诉主 Agent 自动记下）。
+          </p>
+          <div className="space-y-1">
+            <Label className="text-xs">评估偏好 / 测试约定</Label>
+            <Textarea
+              rows={2}
+              value={pref}
+              onChange={(e) => setPref(e.target.value)}
+              placeholder="如：优先测试多租户 B 端接口；忽略静态官网；单主机并发 ≤5"
+              className="text-xs"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">长期技术备注</Label>
+            <Textarea
+              rows={3}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="如：网关统一校验 X-Signature；SSO 回调在 /oauth/cb"
+              className="text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Select value={mode} onValueChange={(v) => setMode(v as "append" | "replace")}>
+              <SelectTrigger className="h-8 w-36 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="append">按行去重追加</SelectItem>
+                <SelectItem value="replace">整体覆盖</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button size="sm" disabled={saving} onClick={() => void save()}>
+              {saving ? "保存中…" : "保存偏好"}
+            </Button>
+          </div>
+        </CardContent>
+      )}
+    </Card>
+  );
+}
+
+// ContractCoverageCard：仅在导入过 OpenAPI/GraphQL 契约或存在覆盖率记录/阻塞项时才展示，
+// 自主挖洞 0/0 时完全隐藏，避免与「资产测试覆盖度」产生双重口径冲突。
+function ContractCoverageCard({ taskId, refreshSignal = 0 }: { taskId: string; refreshSignal?: number }) {
+  const [audit, setAudit] = React.useState<CoverageAuditReport | null>(null);
+  const [detailsOpen, setDetailsOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    void srcWorkbenchApi
+      .coverageAudit(taskId)
+      .then((res) => {
+        if (active) setAudit(res);
+      })
+      .catch(() => {
+        if (active) setAudit(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [taskId, refreshSignal]);
+
+  const openBlockers = audit?.open_blockers ?? [];
+  const unresolvedItems = audit?.critical_unresolved_items ?? [];
+  if (!audit || (audit.total === 0 && openBlockers.length === 0)) {
+    return null;
+  }
+
+  const pct = Math.round((audit.verified_coverage_ratio ?? 0) * 100);
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <LayersIcon className="size-4 text-indigo-500" />
+            接口契约实测进度
+            <span className="text-muted-foreground text-xs font-normal">（来自已导入接口文档 / 实测打卡）</span>
+            {openBlockers.length > 0 && (
+              <Badge variant="outline" className="border-amber-500/50 text-amber-600 text-[11px] dark:text-amber-400">
+                阻塞 {openBlockers.length}
+              </Badge>
+            )}
+          </CardTitle>
+          {(openBlockers.length > 0 || unresolvedItems.length > 0) && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => setDetailsOpen((v) => !v)}
+            >
+              {detailsOpen ? "收起明细" : `查看待测/阻塞 (${unresolvedItems.length + openBlockers.length})`}
+              {detailsOpen ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
+            </button>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+          <span className="text-2xl font-semibold tabular-nums">{pct}%</span>
+          <span className="text-muted-foreground text-sm">
+            已实测 {audit.verified} / 总契约 {audit.total}
+          </span>
+          <span className="text-muted-foreground">
+            已导入 {audit.claimed} · 待测 {audit.pending} · 阻塞 {audit.blocked}
+          </span>
+        </div>
+        <Progress value={pct} />
+        {audit.low_denominator_warning && (
+          <p className="text-amber-600 dark:text-amber-400">
+            提示：当前契约总数仅 {audit.total} 条，分母较小，可在「测试资产 → 导入与接口」继续补全接口文档。
+          </p>
+        )}
+        {detailsOpen && (
+          <div className="space-y-2 border-t pt-2">
+            {openBlockers.length > 0 && (
+              <div className="space-y-1">
+                <div className="font-medium text-muted-foreground">环境阻塞 ({openBlockers.length})</div>
+                {openBlockers.map((b) => (
+                  <div key={b.id} className="flex items-center justify-between gap-2 rounded border px-2 py-1">
+                    <span className="min-w-0 truncate">
+                      <code className="mr-1.5 font-mono text-[11px]">{b.blocker_key}</code>
+                      {b.summary}
+                    </span>
+                    <Badge variant="outline" className="shrink-0 text-[10px]">
+                      {b.category}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+            {unresolvedItems.length > 0 && (
+              <div className="space-y-1">
+                <div className="font-medium text-muted-foreground">未完成关键接口 ({unresolvedItems.length})</div>
+                <div className="max-h-48 space-y-1 overflow-auto">
+                  {unresolvedItems.map((it) => (
+                    <div key={it.id} className="flex items-center justify-between gap-2 rounded border px-2 py-1">
+                      <div className="min-w-0 truncate font-mono">
+                        <Badge variant="outline" className="mr-1.5 text-[10px]">
+                          {it.priority}
+                        </Badge>
+                        {it.item_key}
+                      </div>
+                      <Badge variant={it.state === "verified" ? "default" : "secondary"} className="shrink-0 text-[10px]">
+                        {it.state}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>

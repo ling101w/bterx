@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-    User["用户 / WebUI (Next.js embedui + Co-Pilot SRC 工作台)"] --> API["HTTP Server & Manager<br/>server/server.go · server/src_workbench_api.go"]
+    User["用户 / WebUI (Next.js embedui · 身份与加签 · 资产导入/监控)"] --> API["HTTP Server & Manager<br/>server/server.go · server/src_workbench_api.go"]
     API --> Goals["目标拆解 Goals<br/>parse_scope_targets / batch_import_scope<br/>agent/goals.go"]
     Goals --> PG[("PostgreSQL 黑板 & SRC 台账<br/>探索图 · 资产 · 密封身份 · 覆盖率 · 脏对象 · 记忆 · 报告版本 · 监控")]
 
@@ -130,4 +130,4 @@ stateDiagram-v2
 | `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |
 | `guard/`, `intercept/` | 目录与目标范围守卫、静态拦截规则引擎、模型兜底审批（`intercept/jev` + Shell/Python/Sed AST 零执行脚本源码快照）、人工审批队列（审批期间冻结 Worker 墙钟）与待审批通知回调 | `Guard`, `Interceptor`, `BuildReviewInput`, `SetOnPending`, `ObserveApprovalWait` |
 | `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 8 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
-| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）、漏洞详情页概览内置 CVSS 3.1 评分、离线知识库浏览页 `/system/knowledge` | `SrcWorkbenchTab`, `KnowledgeBasePage`, `srcWorkbenchApi` |
+| `web/src/` | Next.js 嵌入式 WebUI：任务详情去嵌套拆壳重构（顶栏独立「身份与加签」Tab、`测试资产` 内置「资产列表 / 导入与接口 / 持续监控」、总览折叠「测试偏好」与条件浮现「接口契约实测进度」、报告页 `uncleaned > 0` 条件提醒条、兼容旧 `?tab=src-workbench` 自动跳转、双向 SSE 增量刷新与脱敏日志导出）、漏洞详情页概览内置 CVSS 3.1 评分、离线知识库浏览页 `/system/knowledge` | `IdentitiesTab`, `AssetsImportPanel`, `AssetsMonitorPanel`, `KnowledgeBasePage`, `srcWorkbenchApi` |
