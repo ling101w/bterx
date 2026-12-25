@@ -403,7 +403,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		agent.WorkerFullMITMCaptureEnabled = m.WorkerFullMITMCaptureEnabled
 		agent.WorkerRuntimeOverride = m.WorkerRuntimeSetting
-		agent.AdvisoryDBPathOverride = m.CVEDBPathSetting
 		agent.KBDirsOverride = m.KBDirSetting
 		if s.workerContainers != nil {
 			cCfg := s.workerContainers.Config()
@@ -3895,7 +3894,6 @@ func (s *Server) settingsPayload() map[string]any {
 		"worker_full_mitm_capture": s.m.WorkerFullMITMCaptureEnabled(),
 		// 运行环境与隔离配置（支持设置页热修改，对后续新建 Worker/任务生效）。
 		"worker_runtime": s.m.WorkerRuntimeSetting(),
-		"cve_db_path":    s.m.CVEDBPathSetting(),
 		"kb_dir":         s.m.KBDirSetting(),
 		// 运行态摘要：供系统设置页展示生效中的 Worker 执行模式、容器隔离与离线索引状态。
 		"runtime_info": s.runtimeInfoPayload(),
@@ -3922,8 +3920,6 @@ func (s *Server) runtimeInfoPayload() map[string]any {
 		"worker_container_pids":    containerCfg.PidsLimit,
 		"worker_container_network": containerCfg.Network,
 		"docker_available":         agent.DockerBinaryAvailable(containerCfg.DockerBin),
-		"cve_index":                agent.ResolveAdvisoryIndexInfo(s.m.dir),
-		"cve_db_path_setting":      s.m.CVEDBPathSetting(),
 		"kb_index":                 agent.ResolveKnowledgeIndexInfo(s.m.dir),
 		"kb_dir_setting":           s.m.KBDirSetting(),
 		"auto_verify_env_override": strings.TrimSpace(os.Getenv("ARTEX_AUTO_VERIFY_FINDINGS")) != "",
@@ -4038,7 +4034,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WorkerContainerCPUs    *string `json:"worker_container_cpus"`
 		WorkerContainerPids    *int    `json:"worker_container_pids"`
 		WorkerContainerNetwork *string `json:"worker_container_network"`
-		CVEDBPath              *string `json:"cve_db_path"`
 		KBDir                  *string `json:"kb_dir"`
 		// 异步 Finding Verifier 开关(默认关 false);开启后 report_finding 先进两段式筛查,仅 confirmed 触发 Reporter。
 		AutoVerifyFindings *bool `json:"auto_verify_findings"`
@@ -4092,20 +4087,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.WorkerRuntime != nil {
 		if err := s.m.SetWorkerRuntimeSetting(*req.WorkerRuntime); err != nil {
 			writeErr(w, 400, err.Error())
-			return
-		}
-	}
-	if req.CVEDBPath != nil {
-		p := strings.TrimSpace(*req.CVEDBPath)
-		if p != "" {
-			st, statErr := os.Stat(p)
-			if statErr != nil || st.IsDir() {
-				writeErr(w, 400, fmt.Sprintf("指定的离线 CVE 索引文件不存在或不是文件：%s", p))
-				return
-			}
-		}
-		if err := s.m.SetCVEDBPathSetting(p); err != nil {
-			writeErr(w, 500, err.Error())
 			return
 		}
 	}

@@ -1004,15 +1004,6 @@ export interface TrafficHost {
   count: number;
 }
 
-export interface AdvisoryIndexInfo {
-  ready: boolean;
-  mode: "sqlite" | "jsonl" | "none" | string;
-  db_path?: string;
-  jsonl_count?: number;
-  record_count?: number;
-  file_size_bytes?: number;
-}
-
 export interface KnowledgeBucketStat {
   name: string;
   count: number;
@@ -1046,8 +1037,6 @@ export interface RuntimeInfo {
   worker_container_pids?: number;
   worker_container_network?: string;
   docker_available?: boolean;
-  cve_index?: AdvisoryIndexInfo;
-  cve_db_path_setting?: string;
   kb_index?: KnowledgeIndexInfo;
   kb_dir_setting?: string;
   auto_verify_env_override?: boolean;
@@ -1068,9 +1057,8 @@ export interface Settings {
   worker_container_cpus?: string;
   worker_container_pids?: number;
   worker_container_network?: string;
-  cve_db_path?: string;
   kb_dir?: string;
-  /** 运行态摘要（Worker 运行时、容器隔离、离线 CVE 索引状态）。 */
+  /** 运行态摘要（Worker 运行时、容器隔离、离线知识库状态）。 */
   runtime_info?: RuntimeInfo;
   /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认关闭。 */
   browser_screenshot_enabled?: boolean;

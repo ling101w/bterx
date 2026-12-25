@@ -52,7 +52,6 @@ export default function SystemSettingsPage() {
   const [containerCpus, setContainerCpus] = React.useState("1");
   const [containerPids, setContainerPids] = React.useState("256");
   const [containerNetwork, setContainerNetwork] = React.useState("bridge");
-  const [cveDbPath, setCveDbPath] = React.useState("");
   const [kbDir, setKbDir] = React.useState("");
   const [reindexingKB, setReindexingKB] = React.useState(false);
   const [savingRuntime, setSavingRuntime] = React.useState(false);
@@ -146,7 +145,6 @@ export default function SystemSettingsPage() {
     setContainerCpus(s.runtime_info?.worker_container_cpus || "1");
     setContainerPids(String(s.runtime_info?.worker_container_pids ?? 256));
     setContainerNetwork(s.runtime_info?.worker_container_network || "bridge");
-    setCveDbPath(s.cve_db_path ?? s.runtime_info?.cve_db_path_setting ?? "");
     setKbDir(s.kb_dir ?? s.runtime_info?.kb_dir_setting ?? "");
     setBrowserScreenshot(!!s.browser_screenshot_enabled);
     setBrowserScreenshotTimestamp(!!s.browser_screenshot_timestamp_enabled);
@@ -336,7 +334,6 @@ export default function SystemSettingsPage() {
         worker_container_cpus: containerCpus.trim() || "1",
         worker_container_pids: pidsNum,
         worker_container_network: containerNetwork.trim() || "bridge",
-        cve_db_path: cveDbPath.trim(),
         kb_dir: kbDir.trim(),
       })
       .then((s) => {
@@ -838,7 +835,7 @@ export default function SystemSettingsPage() {
             {isSettingVisible("system", "基础认证 登录 用户名 密码") ? <BasicAuthCard /> : null}
 
             <Card
-              className={`${isSettingVisible("system", "运行环境 隔离 容器 docker pi runtime cve 索引 知识库 kb 工具") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
+              className={`${isSettingVisible("system", "运行环境 隔离 容器 docker pi runtime 知识库 kb 工具") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
             >
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
@@ -846,9 +843,8 @@ export default function SystemSettingsPage() {
                   运行环境与隔离配置
                 </CardTitle>
                 <CardDescription>
-                  配置 Worker 执行运行时、按任务轻型 Docker 容器隔离参数、宿主机共享离线 CVE 索引（
-                  <code>cve_lookup</code>）与离线安全知识库（<code>kb_query</code>）路径；保存后对后续新启动的
-                  Worker/任务生效，无需重启。
+                  配置 Worker 执行运行时、按任务轻型 Docker 容器隔离参数与宿主机共享离线安全知识库（
+                  <code>kb_query</code>）路径；保存后对后续新启动的 Worker/任务生效，无需重启。
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4 text-sm">
@@ -979,56 +975,6 @@ export default function SystemSettingsPage() {
                       </div>
                     </div>
                   ) : null}
-                </div>
-
-                <div className="space-y-2 border-t pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <Label htmlFor="cve-db-path" className="text-sm font-medium">
-                        离线 CVE 索引（<code>cve_lookup</code>）
-                      </Label>
-                      {runtimeInfo?.cve_index?.ready ? (
-                        <p
-                          className="mt-0.5 truncate font-mono text-xs text-muted-foreground"
-                          title={runtimeInfo.cve_index.db_path}
-                        >
-                          {runtimeInfo.cve_index.mode === "sqlite"
-                            ? `SQLite FTS5 · ${
-                                runtimeInfo.cve_index.record_count
-                                  ? `${runtimeInfo.cve_index.record_count.toLocaleString()} 条 CVE`
-                                  : "已挂载"
-                              }${
-                                runtimeInfo.cve_index.file_size_bytes
-                                  ? ` (${(runtimeInfo.cve_index.file_size_bytes / (1024 * 1024)).toFixed(1)} MB)`
-                                  : ""
-                              } · ${runtimeInfo.cve_index.db_path}`
-                            : `JSONL 目录 · ${runtimeInfo.cve_index.jsonl_count ?? 0} 个索引文件`}
-                        </p>
-                      ) : (
-                        <p className="mt-0.5 text-xs text-muted-foreground">
-                          未挂载离线索引（运行 <code>./cve-sync</code> 生成 <code>knowledge/cve-index.db</code> 或填写路径）
-                        </p>
-                      )}
-                    </div>
-                    <Badge
-                      variant="outline"
-                      className={
-                        runtimeInfo?.cve_index?.ready
-                          ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-                          : ""
-                      }
-                    >
-                      {runtimeInfo?.cve_index?.ready ? "索引已就绪" : "未挂载"}
-                    </Badge>
-                  </div>
-                  <Input
-                    id="cve-db-path"
-                    className="h-8 font-mono text-xs"
-                    value={cveDbPath}
-                    disabled={!settingsLoaded || savingRuntime}
-                    onChange={(e) => setCveDbPath(e.target.value)}
-                    placeholder="自定义 cve-index.db 路径（留空=自动探测 knowledge/cve-index.db）"
-                  />
                 </div>
 
                 <div className="space-y-2 border-t pt-3">

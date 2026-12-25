@@ -5,26 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestJSExtractSourceMapUnpackAndAutoCVEMatch(t *testing.T) {
+func TestJSExtractSourceMapUnpackAndPackageObservations(t *testing.T) {
 	workDir := t.TempDir()
-	dbPath := filepath.Join(workDir, "cve-index.db")
-	if err := BuildAdvisoryIndex([]AdvisoryRecord{
-		{
-			ID:               "CVE-2024-99999",
-			Product:          "lodash",
-			Vendor:           "lodash",
-			Severity:         "high",
-			Summary:          "Prototype Pollution in lodash",
-			AffectedVersions: "<4.17.21",
-		},
-	}, dbPath); err != nil {
-		t.Fatalf("BuildAdvisoryIndex: %v", err)
-	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -73,8 +59,8 @@ func TestJSExtractSourceMapUnpackAndAutoCVEMatch(t *testing.T) {
 		"/api/trpc/billing.getInvoice",
 		"/admin/export-users?org=1",
 		"/api/v2/secret-internal/delete/",
-		"CVE-2024-99999",
 		"lodash",
+		"4.17.15",
 		"/.vite/manifest.json",
 	} {
 		if !strings.Contains(out, want) {

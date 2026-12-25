@@ -255,11 +255,6 @@ func TestFindingVerifierStage2AsyncReporterGateAndPlannerTriggersPG(t *testing.T
 	if badNetW.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for forbidden host network, got %d %s", badNetW.Code, badNetW.Body.String())
 	}
-	badCVEW := httptest.NewRecorder()
-	s.putSettings(badCVEW, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"cve_db_path":"/nonexistent/path/cve-index.db"}`))))
-	if badCVEW.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for missing cve_db_path, got %d %s", badCVEW.Code, badCVEW.Body.String())
-	}
 	prevKBDir := m.KBDirSetting()
 	t.Cleanup(func() {
 		_ = m.SetKBDirSetting(prevKBDir)

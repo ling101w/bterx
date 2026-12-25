@@ -31,7 +31,7 @@ flowchart TD
     Guard --> Tools["核心黑板/JS-SourceMap/资产工具 + 6子域懒加载 SRC 工具<br/>agent/src_tools.go · http_send.go · openapi_ingest.go · graphql_grpc.go"]
     Tools --> PG
     Tools --> LocalFiles[("<taskDir>/i<id>/ (脚本产物 + .tool-results/ + .exit-summary.txt)")]
-    Tools -. "宿主机共享只读知识库 / CVE" .-> KB[("宿主机共享离线知识库<br/>cmd/kb-sync · KNOWLEDGE_INDEX.txt<br/>/system/knowledge · knowledge/learned/")]
+    Tools -. "宿主机共享只读知识库" .-> KB[("宿主机共享离线知识库<br/>cmd/kb-sync · KNOWLEDGE_INDEX.txt<br/>/system/knowledge · knowledge/learned/")]
     Tools -. "透明身份/加签注入 + 归档前脱敏" .-> MITM["MITM 流量录制 · 身份加签 Hook · WS/SSE 探测<br/>traffic/ · vault/"]
     API -. "14 源离线/在线资产摄取" .-> Conn["统一连接器层<br/>connectors/"]
     Engine -. "6 类运维告警 + 漏洞推送" .-> Notify["统一通知出站<br/>notify/ · server/notifier.go"]
@@ -116,7 +116,7 @@ stateDiagram-v2
 | `agent/planner.go`, `agent/planner_policy.go`, `agent/planner_memo.go` | Planner 提示词（≤2,200 字符）、工具白名单、硬规则 Hook、三段滚动备忘与 `PARKED:` 唤醒 | `plannerDefaultTmpl`, `plannerToolNames`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | `agent/commander.go` | 全局态势分层视图、跨资产线索抽取、墓碑汇总、防幻觉写门禁 | `buildLayeredChainView`, `extractCrossAssetClues`, `classifyFactInitialState` |
 | `agent/worker.go`, `agent/worker_pi.go`, `agent/worker_container.go`, `agent/budget.go` | Worker 双运行时、可选每任务轻量容器与 UDS 桥接、路径映射、工具次数预算主控与压缩检查点 | `Worker.execute`, `executeWithPi`, `TaskContainerManager`, `startPiBridgeServerWithSocket`, `IntentToolCallBudget` |
-| `agent/advisory_lookup.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go`, `cmd/kb-sync/`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go` | 宿主机共享离线 CVE 与离线知识库（`cmd/kb-sync` 稀疏同步 16,628 篇、`KNOWLEDGE_INDEX.txt` mtime 毫秒缓存、`/system/knowledge` 只读浏览页、`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/`）、批量指纹探活与 JS 构建清单/SourceMap 还原 | `NewCVELookupTool`, `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard`, `NewJSExtractToolWithWorkDir` |
+| `agent/recon_tools.go`, `agent/js_extract_sourcemap.go`, `cmd/kb-sync/`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go` | 宿主机共享离线知识库（`cmd/kb-sync` 稀疏同步 16,628 篇、`KNOWLEDGE_INDEX.txt` mtime 毫秒缓存、`/system/knowledge` 只读浏览页、`confirmed` 漏洞自动脱敏沉淀机理卡至 `knowledge/learned/`）、批量指纹探活与 JS 构建清单/SourceMap 还原及依赖版本提取 | `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard`, `NewReconProbeTool`, `NewJSExtractToolWithWorkDir` |
 | `agent/tool_disclosure.go`, `agent/src_tools.go`, `agent/http_send.go`, `agent/openapi_ingest.go`, `agent/graphql_grpc.go`, `agent/refusal_guard.go` | 混合渐进式工具披露网关（`bterx_tools_discover`/`bterx_tools_call`，6 个 SRC 子域，含全套 `INV-006` 护栏）、托管单步发包、OpenAPI 影子 API 差分、GraphQL/gRPC BFLA 矩阵与 LLM 拒答单次澄清状态机 | `NewToolDisclosureGateway`, `PartitionToolsForDisclosure`, `NewWorkerSRCTools`, `ExecuteManagedHTTPSend`, `CompareOpenAPIWithTraffic`, `BuildGraphQLGRPCBFLAMatrix`, `RefusalAuditGuard` |
 | `vault/` | AES-256-GCM 密封多身份保险箱（Cookie 域/路径/过期匹配 + RFC 6238 TOTP）、零 LLM 确定性凭据桥接（`save_material` 自动密封入 `task_identities`）、声明式 + 纯 Go `goja` 沙箱动态加签器、401/403 单飞自动重登（已接入 `http_send`） | `LoadOrCreateKeyring`, `SessionJar`, `ExtractSessionFromCredentialText`, `RequestMutator`, `ReauthTracker`, `ExecuteLoginRecipe` |
 | `connectors/` | 14 个统一多源连接器清单（8 类文件导入 HAR/Burp XML/Caido/Postman/BBOT/BBRF/ReconFTW/Cloud Inventory + 6 类在线引擎 FOFA/Quake/Shodan/ZoomEye/GitHub/GitLab）与单飞幂等派发守卫 | `ListManifests`, `ParseFile`, `VerifyConnectivity`, `QueryOnline`, `DispatchGuard` |

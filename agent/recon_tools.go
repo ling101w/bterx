@@ -283,7 +283,7 @@ type reconProbeOpts struct {
 // upserts discovered live services into the task's assets table.
 func NewReconProbeTool(as *db.AssetStore, taskID int64, proxyFn func() string) actool.CoreTool {
 	return writeTool(ReconProbeToolName,
-		"批量 HTTP 存活、Wappalyzer+Fingers+EHole+Favicon 多引擎指纹识别与证书探测并自动入库（最多 20 个目标/次）：缺协议自动 https→http 回退，每跳重定向均校验资产拦截闸门，提取精确组件版本号（可直接喂给 cve_lookup）、Favicon Hash、安全响应头与 TLS SAN，并合并写入 assets 资产台账。",
+		"批量 HTTP 存活、Wappalyzer+Fingers+EHole+Favicon 多引擎指纹识别与证书探测并自动入库（最多 20 个目标/次）：缺协议自动 https→http 回退，每跳重定向均校验资产拦截闸门，提取精确组件版本号、Favicon Hash、安全响应头与 TLS SAN，并合并写入 assets 资产台账。",
 		obj(map[string]any{
 			"targets": map[string]any{
 				"type":        "array",
@@ -666,12 +666,9 @@ func workerAvailableCLIHintWithSRC(workDir string, inContainer, hasSRCTools bool
 	if wordlists != "" {
 		parts = append(parts, "精简词典目录: "+wordlists)
 	}
-	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST/SourceMap路由与依赖CVE线索提取)"
+	builtinDesc := "内置工具: recon_probe(批量探活+多引擎指纹+版本号入库), js_extract(JS AST/SourceMap路由与依赖提取)"
 	if ResolveKnowledgeIndexInfo(workDir).Ready {
 		builtinDesc += ", kb_query(离线知识库检索)"
-	}
-	if ResolveAdvisoryIndexInfo(workDir).Ready {
-		builtinDesc += ", cve_lookup(离线组件版本检索)"
 	}
 	if hasSRCTools {
 		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/WS-SSE探测/真并发竞态/OpenAPI-GraphQL-gRPC差分/覆盖率/脏对象租约/长期记忆/CVSS3.1)"

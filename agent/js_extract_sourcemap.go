@@ -49,20 +49,6 @@ type jsPkgObservation struct {
 	Source        string `json:"source"`
 }
 
-// jsCVEMatchHint links an extracted SourceMap package.json dependency to a
-// host-shared offline advisory match (INV-008: verification reference only).
-type jsCVEMatchHint struct {
-	Package          string `json:"package"`
-	ObservedVersion  string `json:"observed_version"`
-	IsRangeSpec      bool   `json:"is_range_spec,omitempty"`
-	AdvisoryID       string `json:"advisory_id"`
-	Severity         string `json:"severity,omitempty"`
-	KEV              bool   `json:"kev,omitempty"`
-	Summary          string `json:"summary,omitempty"`
-	AffectedVersions string `json:"affected_versions,omitempty"`
-	VerificationNote string `json:"verification_note"`
-}
-
 // isVendorBundleURL detects third-party vendor chunks so business chunks are
 // always fetched and parsed ahead of vendor bundles.
 func isVendorBundleURL(rawURL string) bool {
@@ -237,18 +223,17 @@ type sourceMapV3 struct {
 // unpackAccessibleSourceMaps downloads accessible .js.map files, extracts
 // non-node_modules sourcesContent into the AST analyzer (tagging endpoints as
 // sourcemap_verified), and parses embedded package.json files into dependency
-// observations for deterministic CVE lookup.
+// observations.
 func unpackAccessibleSourceMaps(
 	ctx context.Context,
 	maps []jsSourceMapInfo,
 	as *db.AssetStore,
 	taskID int64,
-	workDir string,
 	proxyURL string,
 	headers map[string]string,
 	cookie string,
 	acc *jsExtractAccumulator,
-) (verifiedEndpoints []string, pkgObs []jsPkgObservation, cveMatches []jsCVEMatchHint) {
+) (verifiedEndpoints []string, pkgObs []jsPkgObservation) {
 	client := buildGatedInventoryHTTPClient(proxyURL, reconProbeTimeout, false, as, taskID, nil)
 	verifiedSet := make(map[string]bool)
 	pkgSeen := make(map[string]bool)
@@ -341,10 +326,7 @@ func unpackAccessibleSourceMaps(
 	}
 
 	verifiedEndpoints = sortedCappedKeys(verifiedSet, jsExtractMaxItemsPerCat)
-	if len(pkgObs) > 0 && strings.TrimSpace(workDir) != "" {
-		cveMatches = matchSourceMapPackagesToAdvisories(ctx, workDir, pkgObs)
-	}
-	return verifiedEndpoints, pkgObs, cveMatches
+	return verifiedEndpoints, pkgObs
 }
 
 func isUnpackableSourceFile(lowName string) bool {
@@ -418,57 +400,28 @@ func normalizePackageSemVer(raw string) (ver string, isRange bool, ok bool) {
 		s = s[:idx]
 		isRange = true
 	}
-	if _, parsedOK := parseComparableVersion(s); !parsedOK {
+	if !isSimpleSemVer(s) {
 		return "", isRange, false
 	}
 	return s, isRange, true
 }
 
-func matchSourceMapPackagesToAdvisories(ctx context.Context, workDir string, obs []jsPkgObservation) []jsCVEMatchHint {
-	const maxPackagesToQuery = 25
-	const maxMatches = 20
-	var matches []jsCVEMatchHint
-	seen := make(map[string]bool)
-
-	for i, pkg := range obs {
-		if i >= maxPackagesToQuery || len(matches) >= maxMatches || ctx.Err() != nil {
-			break
+func isSimpleSemVer(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts[:2] {
+		if len(p) == 0 {
+			return false
 		}
-		recs, _, err := queryLocalAdvisories(ctx, workDir, advisoryQueryParams{
-			Product: pkg.Name,
-			Version: pkg.ParsedVersion,
-			Limit:   5,
-		})
-		if err != nil {
-			continue
-		}
-		for _, r := range recs {
-			key := pkg.Name + "|" + r.ID
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			note := "INV-008：仅作 SourceMap 依赖版本线索，严禁凭版本号直接报洞，须实测验证受影响接口/功能后再 report_finding"
-			if pkg.IsRangeSpec {
-				note = "INV-008：package.json 为范围声明(" + pkg.RawSpec + ")，实际运行版本可能已打补丁，须实测确认"
-			}
-			matches = append(matches, jsCVEMatchHint{
-				Package:          pkg.Name,
-				ObservedVersion:  pkg.ParsedVersion,
-				IsRangeSpec:      pkg.IsRangeSpec,
-				AdvisoryID:       r.ID,
-				Severity:         r.Severity,
-				KEV:              r.KEV,
-				Summary:          r.Summary,
-				AffectedVersions: r.AffectedVersions,
-				VerificationNote: note,
-			})
-			if len(matches) >= maxMatches {
-				break
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
 			}
 		}
 	}
-	return matches
+	return true
 }
 
 // autoInsertJSEndpointAssets optionally upserts discovered endpoints into the

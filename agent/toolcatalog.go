@@ -38,7 +38,6 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"planner":   ts.PlannerTools(),
 		"worker": append(
 			ts.WorkerTools(),
-			NewCVELookupTool(""),
 			NewReconProbeTool(nil, 0, nil),
 			NewJSExtractTool(nil, 0, nil),
 		),

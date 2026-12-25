@@ -851,9 +851,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		NewReconProbeTool(as, taskID, func() string { return egressAddr }),
 		NewJSExtractToolWithWorkDir(as, taskID, w.workDir, func() string { return egressAddr }),
 	)
-	if ResolveAdvisoryIndexInfo(w.workDir).Ready {
-		base = append(base, NewCVELookupTool(w.workDir))
-	}
 	var activeSRCDeps *SRCToolDeps
 	if w.srcToolDeps != nil {
 		depsCopy := *w.srcToolDeps

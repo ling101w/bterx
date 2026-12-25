@@ -40,7 +40,7 @@
 | Worker 装配、预算接入与退出落盘 | `agent/worker.go` | `workerDefaultTmpl`, `renderIntentTask`, `Worker.execute`, `renderObjectiveTerminalHandoff` |
 | Pi RPC 适配、UDS 桥接、预算收尾与检查点 | `agent/worker_pi.go` | `bterxPiBridgeJS`, `startPiBridgeServerWithSocket`, `executeWithPi`, `buildPiCheckpoint`, `buildPiEnv` |
 | 轻量容器化隔离运行器与路径映射 | `agent/worker_container.go`, `docker/Dockerfile.worker`, `docker/uds-forwarder.mjs` | `WorkerContainerConfig`, `TaskContainerManager`, `containerPathMap` |
-| 宿主机共享离线 CVE 检索与信息收集工具 | `agent/advisory_lookup.go`, `agent/recon_tools.go` | `NewCVELookupTool`, `BuildAdvisoryIndex`, `VersionMatchesRange`, `NewReconProbeTool`, `NewJSExtractTool` |
+| 宿主机共享离线知识库与信息收集工具 | `agent/kb_index.go`, `agent/kb_browse.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go` | `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `NewReconProbeTool`, `NewJSExtractToolWithWorkDir` |
 | 同源多别名非阻塞去重软提醒 | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
 | 工具调用预算与墙钟安全上限 | `agent/budget.go` | `MinToolBudget`(30), `MaxToolBudget`(600), `NormalizeToolBudget`, `IntentToolCallBudget`, `graceForToolBudget` |
 | 同资产纯 PG 实时投影交接、防静默截断与换面提醒 | `agent/asset_brief.go` | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `SaveIntentExitSummary`, `listRunDirArtifacts`, `RenderAssetPivotDirective` |
@@ -50,9 +50,9 @@
 - **按任务轻量常驻容器（`ARTEX_WORKER_CONTAINER=1` 按需开启）**：
   - 每个任务懒启动 1 个共享只读镜像层的轻量容器（`--memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges`，硬禁止 `--network=host`），各意图通过 `docker exec -i` 跑 `pi --mode rpc`，任务清理或 `Server.Close()` 时统一回收。
   - **Unix Domain Socket 零端口桥接**：宿主机在短路径 `/tmp/bterx-uds/<hash>` 创建 Unix Socket 并挂载到容器 `/run/bterx-bridge`，容器内 `uds-forwarder.mjs` 复用本地环回端口转发至宿主机 Bridge 与 `pi_llm_proxy`，不向容器暴露任何宿主机 TCP 端口；Bridge 层自动执行 `/work <-> <hostTaskDir>` 双向路径映射，保证宿主机 `guard` 边界校验完全一致。
-  - **只读共享低内存设计**：精简词典以 `:ro` 共享挂载；离线 CVE 索引留存在宿主机 Go 进程单份共享，不打进容器镜像；通用镜像不含 Chromium/Playwright。
+  - **只读共享低内存设计**：宿主机共享离线知识库（`/opt/knowledge/*`）与精简词典均以 `:ro` 只读共享挂载，不打进容器镜像；通用镜像不含 Chromium/Playwright。
 - **混合渐进式工具披露与内置顺手工具（仅绑定 `worker`，遵守 `INV-001` / `INV-006` / `INV-008`）**：
-  - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与依赖包离线 CVE 联动）、`cve_lookup`（宿主机共享只读 SQLite FTS5 SemVer 检索）；
+  - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与 `package_observations` 依赖版本提取）、`kb_query`（宿主机共享离线知识库秒级索引检索）；
   - 扩展 SRC 工具（全部 17 个均折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，零常驻 Schema 膨胀，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`ws_probe`、`mutator_list`/`mutator_test`、`identity_list`/`identity_diff`、`openapi_ingest`/`openapi_compare`、`graphql_grpc_ingest`/`graphql_bfla_matrix`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`（另 `cvss_evaluate` 绑定下游 Reporter/Retester）；
   - 宿主机 `ArtifactRegistry` 拒绝 0 字节及自报类产物，强校验真实落盘 `artifact_id` 与 `traffic_id`。
 

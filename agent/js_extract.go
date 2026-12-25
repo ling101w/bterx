@@ -393,20 +393,19 @@ func NewJSExtractToolWithWorkDir(as *db.AssetStore, taskID int64, workDir string
 			backfillCrossBundleEndpoints(acc)
 
 			// Optional: Probe discovered sourceMappingURLs via gated HEAD, and unpack
-			// accessible sourcemaps into verified endpoints + package.json -> CVE matches.
+			// accessible sourcemaps into verified endpoints + package.json observations.
 			var (
 				sourceMaps        []jsSourceMapInfo
 				sourcemapVerified []string
 				pkgObservations   []jsPkgObservation
-				cveMatches        []jsCVEMatchHint
 			)
 			mapCandidates := sortedCappedKeys(acc.sourceMapURLs, jsExtractMaxSourceMaps)
 			if len(mapCandidates) > 0 {
 				if checkMaps {
 					sourceMaps = checkSourceMapAvailability(ctx, mapCandidates, as, taskID, proxyURL, a.Headers, a.Cookie)
 					if unpackMaps {
-						sourcemapVerified, pkgObservations, cveMatches = unpackAccessibleSourceMaps(
-							ctx, sourceMaps, as, taskID, workDir, proxyURL, a.Headers, a.Cookie, acc,
+						sourcemapVerified, pkgObservations = unpackAccessibleSourceMaps(
+							ctx, sourceMaps, as, taskID, proxyURL, a.Headers, a.Cookie, acc,
 						)
 					}
 				} else {
@@ -441,7 +440,6 @@ func NewJSExtractToolWithWorkDir(as *db.AssetStore, taskID int64, workDir string
 				"secret_hints":                acc.secretHints,
 				"sourcemaps":                  sourceMaps,
 				"package_observations":        pkgObservations,
-				"cve_matches":                 cveMatches,
 				"auto_inserted_assets":        insertedAssets,
 				"blocked_urls":                acc.blocked,
 				"errors":                      acc.errors,

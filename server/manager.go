@@ -347,8 +347,6 @@ const (
 	settingWorkerRuntime = "worker_runtime"
 	// Worker 轻型容器隔离配置 JSON（覆盖环境变量默认）。保存后对后续新建的任务容器生效。
 	settingWorkerContainerCfg = "worker_container_config"
-	// 宿主机共享离线 CVE 索引文件路径覆盖（""=自动探测 ARTEX_CVE_DB / knowledge/cve-index.db）。
-	settingCVEDBPath = "cve_db_path"
 	// 宿主机共享离线知识库目录覆盖（支持冒号或逗号分隔多目录；""=跟随 ARTEX_KB_DIR / 自动探测）。
 	settingKBDir = "kb_dir"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
@@ -804,23 +802,6 @@ func (m *Manager) SetWorkerRuntimeSetting(mode string) error {
 	default:
 		return fmt.Errorf("worker_runtime 必须是空（跟随环境变量）、pi 或 norma")
 	}
-}
-
-// CVEDBPathSetting returns the UI-persisted CVE index file path override (empty = auto-detect).
-func (m *Manager) CVEDBPathSetting() string {
-	if m == nil || m.pg == nil {
-		return ""
-	}
-	v, ok, err := m.pg.GetSetting(settingCVEDBPath)
-	if err != nil || !ok {
-		return ""
-	}
-	return strings.TrimSpace(v)
-}
-
-// SetCVEDBPathSetting persists the optional CVE index file path override.
-func (m *Manager) SetCVEDBPathSetting(p string) error {
-	return m.pg.SetSetting(settingCVEDBPath, strings.TrimSpace(p))
 }
 
 // KBDirSetting returns the UI-persisted read-only offline knowledge directory

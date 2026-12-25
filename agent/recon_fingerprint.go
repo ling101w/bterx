@@ -20,8 +20,7 @@ import (
 
 // DetectedTech captures a structured component fingerprint result combining
 // Wappalyzer, chainreactors/fingers (+ EHole + Favicon hash), and deterministic
-// header/cookie/meta version extraction. Designed so exact name+version pairs
-// can be passed directly into cve_lookup.
+// header/cookie/meta version extraction.
 type DetectedTech struct {
 	Name       string   `json:"name"`
 	Version    string   `json:"version,omitempty"`
