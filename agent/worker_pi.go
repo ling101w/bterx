@@ -1075,6 +1075,9 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 		}
 		callCtx, cancel := context.WithCancel(runCtx)
 		defer cancel()
+		if b.pathMap != nil {
+			callCtx = intercept.WithReviewPathResolver(callCtx, b.pathMap.ToHost)
+		}
 		if pending := b.pendingWritesSnapshot(); len(pending) > 0 {
 			callCtx = intercept.WithPendingScripts(callCtx, pending)
 		}

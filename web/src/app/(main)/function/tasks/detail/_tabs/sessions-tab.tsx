@@ -882,9 +882,9 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
     let alive = true;
     const load = () =>
       api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+        .interceptTaskPage(taskId, 1, 100, { status: "pending" })
+        .then((page) => {
+          if (alive) setPendingIntercepts(page.items);
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.

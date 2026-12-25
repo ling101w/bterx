@@ -50,12 +50,23 @@ func staticParts(parts []syntax.WordPart) (string, bool) {
 	return literalShellParts(parts)
 }
 
-func scriptReferences(command, dir string, depth int, pending map[string][]byte) []scriptReference {
-	remaining := maxInlineParses
-	return scriptReferencesBounded(command, dir, depth, &remaining, pending)
+func mapReviewPath(path string, resolve func(string) string) string {
+	if resolve == nil || strings.TrimSpace(path) == "" {
+		return path
+	}
+	if mapped := strings.TrimSpace(resolve(path)); mapped != "" {
+		return mapped
+	}
+	return path
 }
 
-func scriptReferencesBounded(command, dir string, depth int, remaining *int, pending map[string][]byte) []scriptReference {
+func scriptReferences(command, dir string, depth int, pending map[string][]byte, pathResolver func(string) string) []scriptReference {
+	remaining := maxInlineParses
+	return scriptReferencesBounded(command, dir, depth, &remaining, pending, pathResolver)
+}
+
+func scriptReferencesBounded(command, dir string, depth int, remaining *int, pending map[string][]byte, pathResolver func(string) string) []scriptReference {
+	dir = mapReviewPath(dir, pathResolver)
 	if *remaining <= 0 || len(command) > maxReviewScriptBytes {
 		return []scriptReference{{problem: "Shell 内联执行内容超过静态解析总量限制"}}
 	}
@@ -115,6 +126,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 			}
 		}
 		for _, ref := range generatedScriptWrites(stmt, args, dir, topStatements[stmt], generated, sedKnown) {
+			ref.path = mapReviewPath(ref.path, pathResolver)
 			generated[ref.path] = ref
 		}
 	}
@@ -147,6 +159,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 			refs = append(refs, scriptReference{path: path, problem: "无法解析绝对路径"})
 			return
 		}
+		absolute = mapReviewPath(absolute, pathResolver)
 		if ref, ok := generated[absolute]; ok {
 			ref.direct = direct
 			refs = append(refs, ref)
@@ -214,9 +227,9 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 				path, known := staticWord(args[1])
 				if known && path != "-" {
 					if filepath.IsAbs(path) {
-						dir = path
+						dir = mapReviewPath(path, pathResolver)
 					} else if dir != "" {
-						dir = filepath.Join(dir, path)
+						dir = mapReviewPath(filepath.Join(dir, path), pathResolver)
 					}
 				} else {
 					dir = ""
@@ -269,7 +282,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 						variants, known := inlineShellWords(args[i+1], inlineBindingsAt(args[i+1], bindings, constants))
 						if known {
 							for _, inline := range variants {
-								refs = append(refs, scriptReferencesBounded(inline, dir, depth+1, remaining, pending)...)
+								refs = append(refs, scriptReferencesBounded(inline, dir, depth+1, remaining, pending, pathResolver)...)
 							}
 						} else {
 							refs = append(refs, scriptReference{problem: "Shell 内联执行内容不确定"})
@@ -361,7 +374,7 @@ func knownScriptExtension(path string) bool {
 	return false
 }
 
-func captureScripts(workingDir, tool string, arguments json.RawMessage, pending map[string][]byte) ([]ReviewScript, string) {
+func captureScripts(workingDir, tool string, arguments json.RawMessage, pending map[string][]byte, pathResolver func(string) string) ([]ReviewScript, string) {
 	switch tool {
 	case "Bash", "shell_open", "shell_send", "command", "script":
 	default:
@@ -387,7 +400,7 @@ func captureScripts(workingDir, tool string, arguments json.RawMessage, pending 
 	if strings.TrimSpace(command) == "" {
 		return nil, "not_applicable"
 	}
-	refs := scriptReferences(command, workingDir, 0, pending)
+	refs := scriptReferences(command, workingDir, 0, pending, pathResolver)
 	var files []ReviewScript
 	seen := map[string]bool{}
 	status := "complete"

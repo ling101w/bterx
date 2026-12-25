@@ -53,6 +53,7 @@ type reviewEnvironment struct {
 	workingDir     string
 	background     ReviewBackground
 	pendingScripts map[string][]byte
+	pathResolver   func(string) string
 }
 
 // WithReviewContext explicitly binds the permitted background for one run. Never
@@ -71,6 +72,19 @@ func WithReviewContext(ctx context.Context, workingDir string, background Review
 func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.Context {
 	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
 	env.workingDir = workingDir
+	return context.WithValue(ctx, reviewContextKey{}, env)
+}
+
+// WithReviewPathResolver binds an optional container-to-host path translator
+// (e.g. Docker /work/i544/out/poc.py -> /data/bterx/data/tasks/2/i544/out/poc.py)
+// so AST script snapshot capture reads real host-mounted files when Workers run
+// inside isolated containers.
+func WithReviewPathResolver(ctx context.Context, fn func(string) string) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
+	env.pathResolver = fn
 	return context.WithValue(ctx, reviewContextKey{}, env)
 }
 
@@ -113,9 +127,11 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 	}
 	in := ReviewInput{Version: 5, Tool: tool, Arguments: append(json.RawMessage(nil), arguments...)}
 	var pending map[string][]byte
+	var pathResolver func(string) string
 	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
 		in.WorkingDir = env.workingDir
 		pending = env.pendingScripts
+		pathResolver = env.pathResolver
 		background := env.background
 		if background.Source == BackgroundUserMessage && strings.TrimSpace(background.Text) != "" {
 			var cut bool
@@ -124,6 +140,6 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 			in.Background = &background
 		}
 	}
-	in.Scripts, in.ScriptCaptureStatus = captureScripts(in.WorkingDir, tool, arguments, pending)
+	in.Scripts, in.ScriptCaptureStatus = captureScripts(in.WorkingDir, tool, arguments, pending, pathResolver)
 	return in, nil
 }

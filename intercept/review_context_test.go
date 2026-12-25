@@ -363,3 +363,68 @@ func TestBuildReviewInputUsesPendingScriptsForParallelWriteBash(t *testing.T) {
 		t.Fatalf("staged overwrite did not take precedence over stale disk file: %+v", in2.Scripts)
 	}
 }
+
+func TestBuildReviewInputResolvesContainerPathsForScriptSnapshots(t *testing.T) {
+	hostTaskDir := t.TempDir()
+	hostRunDir := filepath.Join(hostTaskDir, "i544")
+	outDir := filepath.Join(hostRunDir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptBody := "print('readonly probe from container')\n"
+	hostScript := filepath.Join(outDir, "h2raw2.py")
+	if err := os.WriteFile(hostScript, []byte(scriptBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	toHost := func(p string) string {
+		clean := filepath.Clean(p)
+		if clean == "/work" {
+			return hostTaskDir
+		}
+		if strings.HasPrefix(clean, "/work/") {
+			rel := strings.TrimPrefix(clean, "/work/")
+			joined := filepath.Clean(filepath.Join(hostTaskDir, filepath.FromSlash(rel)))
+			if check, err := filepath.Rel(hostTaskDir, joined); err == nil && check != ".." && !strings.HasPrefix(check, ".."+string(filepath.Separator)) {
+				return joined
+			}
+		}
+		return p
+	}
+
+	ctx := WithReviewWorkingDirectory(t.Context(), hostRunDir)
+	ctx = WithReviewPathResolver(ctx, toHost)
+
+	// Exact jkt-236 container pattern: cd /work/i544 && timeout 540 python3 out/h2raw2.py
+	args1 := json.RawMessage(`{"command":"cd /work/i544 && unset SSL_CERT_FILE CURL_CA_BUNDLE && timeout 540 python3 out/h2raw2.py > out/h2raw2_summary.txt 2>&1"}`)
+	in1, err := BuildReviewInput(ctx, "Bash", args1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in1.ScriptCaptureStatus != "complete" || len(in1.Scripts) != 1 || !in1.Scripts[0].Complete || in1.Scripts[0].Content != scriptBody {
+		t.Fatalf("container cd+relative script not captured: status=%q scripts=%+v", in1.ScriptCaptureStatus, in1.Scripts)
+	}
+
+	// Direct absolute container path without cd: python3 /work/i544/out/h2raw2.py
+	args2 := json.RawMessage(`{"command":"python3 /work/i544/out/h2raw2.py"}`)
+	in2, err := BuildReviewInput(ctx, "Bash", args2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in2.ScriptCaptureStatus != "complete" || len(in2.Scripts) != 1 || !in2.Scripts[0].Complete || in2.Scripts[0].Content != scriptBody {
+		t.Fatalf("container absolute script not captured: status=%q scripts=%+v", in2.ScriptCaptureStatus, in2.Scripts)
+	}
+
+	// Container path combined with WithPendingScripts (staged host write path)
+	stagedHost := filepath.Join(outDir, "staged.py")
+	stagedContent := []byte("print('staged inside container')\n")
+	ctxStaged := WithPendingScripts(ctx, map[string][]byte{stagedHost: stagedContent})
+	args3 := json.RawMessage(`{"command":"cd /work/i544 && python3 out/staged.py"}`)
+	in3, err := BuildReviewInput(ctxStaged, "Bash", args3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in3.ScriptCaptureStatus != "complete" || len(in3.Scripts) != 1 || !in3.Scripts[0].Complete || in3.Scripts[0].Content != string(stagedContent) {
+		t.Fatalf("container staged pending script not captured: status=%q scripts=%+v", in3.ScriptCaptureStatus, in3.Scripts)
+	}
+}
