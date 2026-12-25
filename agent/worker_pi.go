@@ -1735,6 +1735,7 @@ func buildPiEnv(baseEnv []string, egressAddr, recordAddr, recordCA, captureBinDi
 		"ARTEX_RECORD_PROXY": true, "ARTEX_RECORD_CA": true,
 		"PI_CODING_AGENT_DIR": true, "PI_OFFLINE": true, "PI_TELEMETRY": true,
 		"BTERX_BRIDGE_URL": true, "BTERX_BRIDGE_TOKEN": true,
+		intentTagEnvKey: true,
 	}
 	env := make([]string, 0, len(baseEnv)+20)
 	basePath := ""
@@ -2025,7 +2026,10 @@ func (w *Worker) executeWithPiSummary(
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
-	var cmd *exec.Cmd
+	var (
+		cmd        *exec.Cmd
+		procHandle intentProcHandle
+	)
 	if useContainer {
 		containerRunDir := pathMap.ToContainer(runDir)
 		containerAgentDir := pathMap.ToContainer(agentDir)
@@ -2057,6 +2061,7 @@ func (w *Worker) executeWithPiSummary(
 			kbDirEnv,
 			kbIndexEnv,
 		)
+		containerEnv = appendIntentTagEnv(containerEnv, newIntentProcessTag(fmt.Sprintf("%d", taskID), intent.ID))
 		dockerBin, execArgs := w.containerMgr.BuildExecArgs(containerName, containerRunDir, containerEnv, args)
 		cmd = exec.Command(dockerBin, execArgs...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -2081,10 +2086,8 @@ func (w *Worker) executeWithPiSummary(
 			piContextFilesEnabled(),
 		)
 
-		cmd = exec.Command(piBin, args...)
-		cmd.Dir = runDir
-		cmd.Env = buildPiEnv(os.Environ(), egressAddr, recordAddr, recordCA, captureBinDir, piCfg.BaseURL, agentDir, bridge.url, bridge.token)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		env := buildPiEnv(os.Environ(), egressAddr, recordAddr, recordCA, captureBinDir, piCfg.BaseURL, agentDir, bridge.url, bridge.token)
+		cmd, procHandle = prepareHostPiCommand(piBin, args, runDir, env, fmt.Sprintf("%d", taskID), intent.ID)
 	}
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -2107,10 +2110,11 @@ func (w *Worker) executeWithPiSummary(
 	}
 
 	pidNum := cmd.Process.Pid
+	var killMu sync.Mutex
 	killGroup := func() {
-		if pidNum > 0 {
-			_ = syscall.Kill(-pidNum, syscall.SIGKILL)
-		}
+		killMu.Lock()
+		defer killMu.Unlock()
+		procHandle.Cleanup(pidNum)
 	}
 	defer func() {
 		_ = stdinPipe.Close()

@@ -18,7 +18,8 @@
     - `CHG-020`：按负责人拍板完成前端品牌升级为 **`执徐 · ZHIXU`** 与「玄墨朱砂」统一视觉体系：① 自绘「伏蛰出隙」几何徽标与玄墨圆形头像（`zhixu-logo.tsx`、`logo.svg`/`logo.png`/`icon.svg`）；② 左右画布与卡片层级彻底统一（浅色 `#f5f5f4` 石灰底 + `#ffffff` 悬浮白卡 + `#e6e4e0` 细边框；深色 `#121215` 玄墨底 + `#19191d` 悬浮卡）；③ 侧边栏升级为可折叠「功能」「系统」白色圆角卡 + 全套 23 项自绘玄墨朱砂双色 SVG 图标（`zhixu-nav-icons.tsx`，激活态单点亮 `#c84b31` 朱砂红）；④ 重构深玄墨 `/login` 与 `/setup` 品牌页（`auth-brand-panel.tsx`），底层登录认证与 JWT `sub` 100% 向下兼容 `ARTEX`，并补扫统一前后端残留用户可见 `ARTEX` 文案；
     - `CHG-021`：按负责人指令彻底移除前后端实验性 `noa` 上下文压缩（删除 `agent/noa.go`、四类 Agent `SetNoaEnabled` 接线、`server` 的 `noa_compaction` 设置读写与前端系统设置页「实验功能」卡片），统一保留内置上下文压缩；
     - `CHG-022`：根据蓝旭 Task `#168` 线上实跑排查完成 3 项稳定性加固：① `ArtifactRegistry` 持久化宿主机 HMAC 签名 `runDir/.artifacts/manifest.json`，修复代理暂停续跑或热更重启后旧 `art-xxxx` 被拒收的问题；② `defaultEgressProbes` 增补 AWS/icanhazip 备用探测站并为 `proxy_autoresume` 增加 `2.5s` 两次连续失败防抖（同时避免空池重复探针）；③ 修复 `finding_dedup_hint.go` 误抽 `https://host` 为 endpoint 的正则与 map 遍历随机抖动；
-    - `CHG-023`：将 `go.mod` 模块名由 `github.com/Autumn-27/artex` 正式更名为短路径 `zhixu`，并同步批量替换全仓 235 个 `.go` 文件的 390 处内部 import 为 `zhixu/...`（保留外部第三方依赖 `github.com/Autumn-27/norma` 不动）。
+    - `CHG-023`：将 `go.mod` 模块名由 `github.com/Autumn-27/artex` 正式更名为短路径 `zhixu`，并同步批量替换全仓 235 个 `.go` 文件的 390 处内部 import 为 `zhixu/...`（保留外部第三方依赖 `github.com/Autumn-27/norma` 不动）；
+    - `CHG-024`：补齐宿主机 Pi Worker 意图级防孤儿进程双保险收割（`agent/intent_reap*.go` + `agent/worker_pi.go`）：① 唯一 `ARTEX_INTENT_TAG` 环境变量染色 + 退出 `/proc/<pid>/environ` 精确扫杀脱离 PGID 的 Chromium / `@playwright/cli` / `setsid` 孤儿；② Linux 自动探测启用 `systemd-run --user --scope` cgroup v2 独立作用域（默认 `MemoryMax=2G`、`TasksMax=512`，不可用静默降级），意图结束/超时/取消时原子连根拔起整棵 cgroup 进程树（已在蓝旭 Linux 真机实测通过 `setsid + env -i` 逃逸收割测试）。
 - **最后更新**：2026-12-25
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）

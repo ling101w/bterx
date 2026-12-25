@@ -27,6 +27,7 @@
 | 大输出溢出 | `>24KB` 自动落盘 `.tool-results/`（上下文仅留头 600 + 尾 400 字符预览） | SDK `ToolOutputDir` 落 `cmd-output/` |
 | 上下文压缩 | `session_before_compact` 调本地 `/checkpoint` 走确定性 `buildPiCheckpoint` | `compactionConfig` 摘要压缩 |
 | 实时时间感知 | `tool_result` 在 `PostToolUse` 审计后追加 `⏱ 现在(UTC+8) HH:MM` | System Prompt 注入启动时间 |
+| 进程树防孤儿收割 | 宿主机模式默认双保险：① 注入唯一 `ARTEX_INTENT_TAG` 环境变量，退出/取消/超时扫 `/proc/<pid>/environ` 强杀脱离 PGID 的孤儿（Chromium/`@playwright/cli`/`nohup`）；② Linux 下自动启用 `systemd-run --user --scope`（默认 `MemoryMax=2G`、`TasksMax=512`，不可用时静默降级），退出时原子终止整棵 cgroup v2 进程树 | Go 协程内执行，工具调用独立上下文取消 |
 
 ## 5. 上下游依赖关系
 
@@ -38,7 +39,7 @@
 | 能力 | 源码位置 | 关键符号 |
 |---|---|---|
 | Worker 装配、预算接入与退出落盘 | `agent/worker.go` | `workerDefaultTmpl`, `renderIntentTask`, `Worker.execute`, `renderObjectiveTerminalHandoff` |
-| Pi RPC 适配、UDS 桥接、预算收尾与检查点 | `agent/worker_pi.go` | `bterxPiBridgeJS`, `startPiBridgeServerWithSocket`, `executeWithPi`, `buildPiCheckpoint`, `buildPiEnv` |
+| Pi RPC 适配、UDS 桥接、预算收尾、防孤儿收割与检查点 | `agent/worker_pi.go`, `agent/intent_reap*.go` | `bterxPiBridgeJS`, `startPiBridgeServerWithSocket`, `executeWithPi`, `prepareHostPiCommand`, `reapTaggedProcesses`, `buildPiCheckpoint`, `buildPiEnv` |
 | 轻量容器化隔离运行器与路径映射 | `agent/worker_container.go`, `docker/Dockerfile.worker`, `docker/uds-forwarder.mjs` | `WorkerContainerConfig`, `TaskContainerManager`, `containerPathMap` |
 | 宿主机共享离线知识库与信息收集工具 | `agent/kb_index.go`, `agent/kb_browse.go`, `agent/recon_tools.go`, `agent/js_extract_sourcemap.go` | `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `NewReconProbeTool`, `NewJSExtractToolWithWorkDir` |
 | 同源多别名非阻塞去重软提醒 | `agent/finding_dedup_hint.go` | `detectSameOriginFindingHint` |
