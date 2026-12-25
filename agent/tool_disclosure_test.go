@@ -345,6 +345,7 @@ func TestSubdomainForToolHasNoGhostNames(t *testing.T) {
 		"http_send":           "traffic-exploit",
 		"ws_probe":            "traffic-exploit",
 		"identity_diff":       "identity",
+		"diff_identity":       "identity",
 		"openapi_compare":     "surface-ingest",
 		"coverage_audit":      "coverage-objects",
 		"project_memory_read": "memory-intel",

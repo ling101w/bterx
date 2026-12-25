@@ -186,8 +186,8 @@ func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string
 				names = append(names, r.ContextID)
 			}
 		}
-		parts = append(parts, fmt.Sprintf("已配 %d 个密封身份[%s]（可用 bterx_tools_call 调 identity_diff / http_send，或在录包代理请求头传 X-Bterx-Identity:%d:<id> 透明注入）",
-			len(ids), strings.Join(names, ","), deps.TaskID))
+		parts = append(parts, fmt.Sprintf("已配 %d 个密封身份[%s]（可用 bterx_tools_discover(domain=\"identity\") / bterx_tools_call 调 identity_diff 或 http_send，零明文凭据）",
+			len(ids), strings.Join(names, ",")))
 	}
 	if muts, err := deps.PG.ListTaskMutators(ctx, deps.TaskID); err == nil && len(muts) > 0 {
 		names := make([]string, 0, min(len(muts), 4))
@@ -197,8 +197,8 @@ func BuildWorkerSRCWorkbenchIndex(ctx context.Context, deps *SRCToolDeps) string
 			}
 			names = append(names, fmt.Sprintf("%s(%s)", m.MutatorID, m.Mode))
 		}
-		parts = append(parts, fmt.Sprintf("已配 %d 个动态加签器[%s]（可传 mutator_id 或 X-Bterx-Mutator:%d:<id> 自动重算签名）",
-			len(muts), strings.Join(names, ","), deps.TaskID))
+		parts = append(parts, fmt.Sprintf("已配 %d 个动态加签器[%s]（可通过 http_send / mutator_test 传 mutator_id 自动重算签名）",
+			len(muts), strings.Join(names, ",")))
 	}
 	if cov, err := deps.PG.AuditTaskCoverage(ctx, deps.TaskID); err == nil && cov != nil && (cov.Total > 0 || len(cov.OpenBlockers) > 0) {
 		unverified := cov.Pending + cov.Claimed

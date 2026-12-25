@@ -2,7 +2,7 @@
 
 - **当前开发基线**：双轨演进至 `design-v2.8`
   - 基线分支 `fix/v2.6-hardening-and-cleanup`（`design-v2.8.0-6a2f16b`）：补齐 6 项纯 Go 核心能力（审批冻结墙钟、不可伪造 `artifact_id`/`traffic_id` 溯源、探索图 6 项治理、一手证据透视 `peek_intent_evidence` + 盲点破局官、宿主机共享 15,452 篇离线知识库 + `cmd/kb-sync` + 秒级索引、确认漏洞动态脱敏经验沉淀）
-  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.8`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 8 轮精益化改造与全仓复查：
+  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.9`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 9 轮精益化改造与全仓复查：
     - `CHG-008`：懒加载 SRC 工具补齐 + 同资产 PG 实时投影交接；
     - `CHG-009`：OOS 禁测域名过滤 + `cvss_evaluate` 自动落库 + Reporter 强制评分与精炼规范；
     - `CHG-010`：彻底删除意图互斥锁实现 100% 全并发无锁调度、删除 `workpad`/`playbook`/`subtask`、取消静态磁盘 `briefs/` 收口为纯 PG 实时投影；
@@ -10,7 +10,8 @@
     - `CHG-012`：内置 Prompt 与内置工具升级为「代码即真相（Code as Source of Truth）」（删除 `server/orchestration.go` 中 18 个历史 `v1..v21` 迁移补丁，净减 548 行，100% 保留用户 UI 定制覆盖），并补齐 `save_material` → AES-256-GCM 密封 `vault`/`task_identities` 零 LLM 确定性桥接；
     - `CHG-013`：按负责人指令彻底移除原生 OAST 模块（删除 `oast/` 包、`evidence/verifier_oob.go`、`oast_allocate`/`oast_poll` 懒加载工具、3 条 OAST API 路由与前端 OAST 控制台，确定性验真器收口为 7 模式、披露工具收口为 23 个 0 幽灵、开机零 OAST 监听）；
     - `CHG-014`：按负责人指令完成第一档 5 项高确定性冗余清理（移除后台 LLM 凭据整理 Agent + 30s 轮询、将 `pitfall_cards.go` 迁移至 `knowledge/04-false-positive-pitfalls.md`、移除工作台 `workbench_suggestions`/`workbench_todos`、移除 `selfupdate/` 在线自更新框架、移除命令拦截 LLM-as-a-Judge / `intercept/jev` 与附属脚本快照 AST 链并卸载 `mvdan.cc/sh/v3`），非测试 Go 代码净减 6,841 行（`118,773` → `111,932`）、Schema 降至 `72` 表；
-    - `CHG-015`：按负责人指令彻底移除离线 SQLite CVE 索引与同步器（删除 `agent/advisory_lookup.go`、`cmd/cve-sync/`、`cve_lookup` 工具、系统设置页 `cve_db_path` 配置与 `js_extract` SourceMap CVE 联动；严格保留宿主机共享离线知识库 `knowledge/`、`cmd/kb-sync/`、`kb_query`、`/system/knowledge` 与 SourceMap `package_observations` 依赖版本提取），非测试 Go 代码再减 1,760 行（`111,932` → `110,172`）、内置系统工具 `77` → `76`。
+    - `CHG-015`：按负责人指令彻底移除离线 SQLite CVE 索引与同步器（删除 `agent/advisory_lookup.go`、`cmd/cve-sync/`、`cve_lookup` 工具、系统设置页 `cve_db_path` 配置与 `js_extract` SourceMap CVE 联动；严格保留宿主机共享离线知识库 `knowledge/`、`cmd/kb-sync/`、`kb_query`、`/system/knowledge` 与 SourceMap `package_observations` 依赖版本提取），非测试 Go 代码再减 1,760 行（`111,932` → `110,172`）、内置系统工具 `77` → `76`；
+    - `CHG-016`：按负责人指令将 MITM 录包收口为纯平台静默基础设施（`traffic_capture` 保持默认关闭，彻底移除 Worker 的 `workerTrafficBlock` 450 字注入）；精简 Reporter 提示词与触发词移除 `get_finding_traffic`/`evidence_version`/绑定流量仪式，聚焦真实证据 + CVSS 3.1 + 独立可运行 Python 复现 PoC；将 `diff_identity` 补收进 `identity` 懒加载子域，并移除无条件常驻 `workerSRCPrimitivesNote`（改为由 `BuildWorkerSRCWorkbenchIndex` 在任务实际配置密封身份/加签器等时条件注入，空时 0 字）。
 - **最后更新**：2026-12-25
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -20,11 +21,11 @@
 
 | 维度 | 当前状态 | 说明 |
 |---|---|---|
-| Go 静态检查与竞态测试 | `已通过测试` | `go mod tidy && go vet ./...` 0 警告；全新 PG 库 `bterx_v288_nocve_test` 上全仓 `go test -p 1 -race -count=1 ./...` **19/19 有测试包全绿**（`agent` 22.4s、`cmd/kb-sync` 2.3s、`db` 21.2s、`evidence` 5.3s、`server` 90.0s、`traffic` 8.7s、`vault` 2.8s，0 failures，0 data races） |
-| 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `72/72` 张表 0 幽灵表；`23/23` 披露工具 0 幽灵名；`oast/`、`selfupdate/`、`intercept/jev/`、`cmd/cve-sync/`、`advisory_lookup`、后台 LLM 凭据整理、`pitfall_cards` 与建议/待办 0 残留 |
+| Go 静态检查与竞态测试 | `已通过测试` | `go vet ./...` 0 警告；全新 PG 库 `bterx_v289_silent_mitm_test` 上全仓 `go test -p 1 -race -count=1 ./...` **19/19 有测试包全绿**（`agent` 23.4s、`cmd/kb-sync` 2.3s、`db` 20.3s、`evidence` 5.3s、`server` 91.6s、`traffic` 8.3s、`vault` 2.7s，0 failures，0 data races） |
+| 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `72/72` 张表 0 幽灵表；`24/24` 披露工具（含 `diff_identity`）0 幽灵名；`workerTrafficBlock` 与静态 `workerSRCPrimitivesNote` 0 残留 |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 35/35 静态页全绿通过并同步至 `server/webui/dist` |
-| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.8'` 成功（63M）；临时 PG 库实机启动验证 `/`、`/system/settings/`、`/system/knowledge/` 均 HTTP `200`、`/api/health` `{"ok":true}`、`cve_lookup=0`、`system_tools=76`、`SIGTERM` 退出码 `0` |
-| 远端实例升级部署 | `v2.8.7 已双端运行；v2.8.8 待热更` | 蓝旭服务器（`lanxu-cf`）双入口——主入口 `https://artex.nenuctf.pw`（`18919`）与预览实例（`18929`）——当前均已热更运行 `design-v2.8.7-2c47b99`；`design-v2.8.8` 待负责人确认后按需热更 |
+| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.9'` 成功（63M）；临时 PG 库实机启动验证 `/` HTTP `200`、`/api/health` `{"ok":true}`、`traffic_capture` 默认关、Reporter 提示词与触发词均无 `get_finding_traffic` 且含独立 Python PoC、`SIGTERM` 退出码 `0` |
+| 远端实例升级部署 | `v2.8.7 已双端运行；v2.8.9 待热更` | 蓝旭服务器（`lanxu-cf`）双入口——主入口 `https://artex.nenuctf.pw`（`18919`）与预览实例（`18929`）——当前均运行 `design-v2.8.7-2c47b99`；`design-v2.8.9` 待负责人确认后按需热更 |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）

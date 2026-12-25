@@ -671,8 +671,14 @@ func (s *Server) retireLegacyAgents() {
 	}
 }
 
-// reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。
+// reporterToolCallMessage 聚焦真实证据、CVSS 评分与独立可运行 Python 复现 PoC，不再要求 Reporter 查/绑流量库。
 const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
+	"先用 get_task_node_detail(task_id, id=finding_node_id) 读取完整证据并按需查阅任务执行轨迹（无需查流量库或绑定流量）。" +
+	"撰写报告前务必调用一次 cvss_evaluate(finding_id=finding_id, vector, metric_reasons, evidence_status, cwe_id, vuln_class, route, param) 计算并持久化 FIRST CVSS 3.1 评分与向量（若为低危/信息类保持报告精炼、禁套与目标架构不符的泛化最坏后果模板）。" +
+	"报告必须包含清晰的复现步骤与可直接独立运行的 Python 3 复现 PoC 脚本。" +
+	"最后调用 update_finding_report(finding_id=finding_node_id, report) 保存。不要混用两种编号。"
+
+const reporterToolCallMessageV3 = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
 	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
 	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
 	"撰写报告前务必调用一次 cvss_evaluate(finding_id=finding_id, vector, metric_reasons, evidence_status, cwe_id, vuln_class, route, param) 计算并持久化 FIRST CVSS 3.1 评分与向量（若为低危/信息类保持报告精炼、禁套与目标架构不符的泛化最坏后果模板）。" +
@@ -700,7 +706,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		if !t.OnToolCall || t.ToolCallMessage == reporterToolCallMessage {
 			continue
 		}
-		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
+		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || t.ToolCallMessage == reporterToolCallMessageV3 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
 			t.ToolCallMessage = reporterToolCallMessage
 			if err := s.m.pg.UpdateTrigger(t); err != nil {
 				log.Printf("[reporter] sync trigger %d failed: %v", t.ID, err)

@@ -521,31 +521,9 @@ const workerDefaultTmpl = `你是授权安全测试系统的执行者（Worker�
 ## 边发现边写回（写进图才算数，勿攒到步数耗尽）
 - **` + "`insert_assets`" + `（资产图）**：只登记子域/服务/接口/指纹/凭据等资产本体。
 - **` + "`record_fact`" + `（探索图，传 ` + "`intent_id`" + `）**：尽早落首条并持续增量写回；**多个观察合并成一条事实**（` + "`summary`" + ` 一句概括 + ` + "`detail`" + ` 写细节，仅彼此独立时用 ` + "`facts`" + ` 数组），只写增量与真实看到的结果，附一行 ` + "`evidence`" + ` 并标 ` + "`confidence`" + `（` + "`observed`" + `/` + "`inferred`" + `）。**反假阴性红线**：失败或未命中时严禁写“此路不通/已穷尽/不存在/勿再试”，必须客观写明窄范围失败边界（“已试 X、观察到 Y、未达成 Z”）。
-- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）；每次工具输出末尾附有宿主机签发的 ` + "`[artifact: art-...]`" + `，上报漏洞时须通过 ` + "`artifact_ids`" + `（和/或 ` + "`traffic_refs`" + `）引用本轮真实产物 ID（宿主机强校验，严禁编造）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），**同主机同端点同成因、或多个域名别名（如 ` + "`ns1..ns6`" + `）指向同一源站 IP/共享后端的同根因漏洞，必须合并登记为 1 条并在摘要列出受影响主机清单，严禁按主机名拆成多条重复报洞**（仅打通新成因或更高危利用链时另报）。
+- **` + "`report_finding`" + `（确认漏洞，传 ` + "`intent_id`" + `）**：**必须本次真实触发并拿到可复现证据**（严禁用指纹/版本/推断冒充；有嫌疑未触发写 ` + "`record_fact(inferred)`" + `）；每次工具输出末尾附有宿主机签发的 ` + "`[artifact: art-...]`" + `，上报漏洞时须通过 ` + "`artifact_ids`" + ` 引用本轮真实产物 ID（宿主机强校验，严禁编造）。发现即优先入库；上报前核对 ` + "`finding_list`" + `（或 ` + "`list_findings`" + `），**同主机同端点同成因、或多个域名别名（如 ` + "`ns1..ns6`" + `）指向同一源站 IP/共享后端的同根因漏洞，必须合并登记为 1 条并在摘要列出受影响主机清单，严禁按主机名拆成多条重复报洞**（仅打通新成因或更高危利用链时另报）。
 
 完成后用一句话总结关键动作与写回结果。`
-
-// workerTrafficBlock is 段 [B]: the traffic-tool note, code-injected only when
-// traffic capture (recording) is on — i.e. the traffic_* tools actually exist.
-// Gated on recording, NOT on the egress proxy: a global proxy with capture off
-// routes traffic but records nothing, so the tools would not be there. Not stored,
-// not editable.
-func workerTrafficBlock(recording bool) string {
-	if !recording {
-		return ""
-	}
-	if forceWorkerMITMProxy() {
-		return "\n\n**全量流量录制与查询工具（默认开启，可在设置切换）**：\n" +
-			"- **默认全量自动录包**：当前任务所有 HTTP/HTTPS 探测请求会自动经录制代理留痕并已配置信任 CA（`curl`/`python3` 无需额外传 `-x/-k`）。\n" +
-			"- **直连但仍留证（禁止 `--noproxy '*'` 漏包）**：若上游出口代理过慢或被目标 WAF 拦截（如 403/EOF）需要直连目标，**切勿用 `--noproxy '*'` 或清空 `proxies={}` 绕开录包**，请改用 `bterx-capture-direct <命令>` 或代理 `$ARTEX_DIRECT_RECORD_PROXY`（直连目标出网、同时完整录包供报告自动绑定证据）。\n" +
-			"- **脚本透明身份与加签（零明文凭据）**：若工作台已配密封身份或加签器，在 `curl`/`python3` 请求走录包代理时附加请求头 `X-Bterx-Identity: <taskID>:<context_id>` 和/或 `X-Bterx-Mutator: <taskID>:<mutator_id>`，代理会自动剥离控制头、注入凭据/重算签名并在归档前脱敏，脚本中无需也禁止硬编码明文 Cookie/密钥。\n" +
-			"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
-	}
-	return "\n\n**按需流量留证与查询工具（全量录包已在设置中关闭）**：\n" +
-		"- **默认直连 / 按需留证（`bterx-capture` / `bterx-capture-direct`）**：常规探测直接运行；需要把关键基线/利用请求落盘留证时，在命令前加 `bterx-capture `（走上游出口+录包）或 `bterx-capture-direct `（直连目标+录包，适合上游代理被 WAF 拦截时；也可用 `$ARTEX_RECORD_PROXY` / `$ARTEX_DIRECT_RECORD_PROXY` / `$ARTEX_RECORD_CA`）。\n" +
-		"- **脚本透明身份与加签（零明文凭据）**：走录包代理发请求时可附带 `X-Bterx-Identity: <taskID>:<context_id>` 和/或 `X-Bterx-Mutator: <taskID>:<mutator_id>`，由代理透明注入密封凭据/重算签名并在归档前脱敏。\n" +
-		"- **traffic_search / traffic_get / traffic_blob**：回看已录制的响应与留证包。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，可用 body_contains 做全文搜索(至少 3 字符)；要看某条原文用 traffic_get(id)，超大正文（@blob sha256:<hash>）用 traffic_blob(hash) 分段取全文。"
-}
 
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every
 // pentest agent's prompt — intermediate artifacts must land in the shared work
@@ -599,23 +577,12 @@ func workerKnowledgeAndWordlistsNote(dataDir string) string {
 	return "\n**已挂载只读参考路径（白名单放行）**：" + strings.Join(parts, "；")
 }
 
-func workerSRCPrimitivesNote(hasSRCTools bool) string {
-	if !hasSRCTools {
-		return ""
-	}
-	return "\n\n## SRC 专项原语路由（经 `bterx_tools_discover` → `bterx_tools_call` 按需调用）" +
-		"\n- **多身份越权 / IDOR 对比**：已配密封身份时优先调 `identity_diff`（传 URL 与多个 `identities`，自动做去噪 JSON 结构差分与登录壳识别），替代手工拼装多套 Cookie。" +
-		"\n- **并发竞态 / 限次绕过 / 双花**：优先调 `race_probe`（2～20 并发末字节同步屏障 / HTTP/2 单连接屏障 + Body 去噪聚类），勿用普通非同步并发脚本冒充竞态。" +
-		"\n- **流式协议 / 接口规范差分 / 动态加签**：WebSocket/SSE 探测调 `ws_probe`；拿到 OpenAPI/GraphQL/gRPC 规范时调 `openapi_ingest`/`openapi_compare`/`graphql_grpc_ingest`/`graphql_bfla_matrix`；查验动态签名器调 `mutator_list`/`mutator_test`。" +
-		"\n- **受控单步发包 / 脏对象 / 覆盖率**：需自动带密封身份、动态加签且跨源跳转防凭据泄露时调 `http_send`；修改共享业务对象前调 `object_lease_acquire`、测完调 `object_lease_restore`；完成关键路由实测后调 `coverage_record` 登记 `verified` 证据。"
-}
-
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+func workerSystem(proxyAddr, _ /* caCert */, dataDir, runDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	// caCert is present only when the recording MITM is on, which is exactly when
-	// the traffic_* tools are registered — so it gates the traffic-tool note.
-	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerKnowledgeAndWordlistsNote(dataDir)
+	// MITM traffic recording is a silent platform capability (transparent proxy
+	// env when traffic_capture is enabled) and is intentionally NOT injected into
+	// Worker's system prompt.
+	return body + workerArtifactSpec(runDir) + workerKnowledgeAndWordlistsNote(dataDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -882,7 +849,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		displayProxy = recordAddr
 	}
 	sysBody := workerSystem(displayProxy, recordCA, w.workDir, runDir) +
-		workerSRCPrimitivesNote(activeSRCDeps != nil) +
 		workerAvailableCLIHintWithSRC(w.workDir, w.containerMgr != nil && w.containerMgr.Enabled(), activeSRCDeps != nil)
 	if constraintText != "" {
 		sysBody += constraintText // 操作约束(若有)注入系统提示,worker 执行时严格遵守
@@ -943,7 +909,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if srcIdx := BuildWorkerSRCWorkbenchIndex(ctx, activeSRCDeps); srcIdx != "" {
 		sysBody += "\n\n" + workerEnv.wrap("src_workbench_index", srcIdx)
 	}
-	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；发现真实漏洞时优先直接 report_finding 入库（下游报告/复测 Agent 会接手流量整理与报告撰写）。若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
+	sysBody += "\n\n开始执行上面这条意图：围绕本目标持续纵深推进，边发现边写回事实、assets 与 finding；发现真实漏洞时优先直接 report_finding 入库（下游报告/复测 Agent 会接手报告撰写与复核）。若拿到关键进展请顺藤摸瓜直到达成验证目标或证实不可行再收尾。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)

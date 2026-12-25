@@ -53,7 +53,8 @@
   - **只读共享低内存设计**：宿主机共享离线知识库（`/opt/knowledge/*`）与精简词典均以 `:ro` 只读共享挂载，不打进容器镜像；通用镜像不含 Chromium/Playwright。
 - **混合渐进式工具披露与内置顺手工具（仅绑定 `worker`，遵守 `INV-001` / `INV-006` / `INV-008`）**：
   - 核心常驻工具：`recon_probe`（并发探活+指纹+TLS SAN 入库）、`js_extract`（10 类构建清单探测、业务优先队列、tRPC/跨包 `baseURL` 回填、`.js.map` SourceMap 还原与 `package_observations` 依赖版本提取）、`kb_query`（宿主机共享离线知识库秒级索引检索）；
-  - 扩展 SRC 工具（全部 17 个均折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，零常驻 Schema 膨胀，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`ws_probe`、`mutator_list`/`mutator_test`、`identity_list`/`identity_diff`、`openapi_ingest`/`openapi_compare`、`graphql_grpc_ingest`/`graphql_bfla_matrix`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`（另 `cvss_evaluate` 绑定下游 Reporter/Retester）；
+  - 扩展 SRC 与流量/身份工具（均折叠在 `bterx_tools_discover` / `bterx_tools_call` 6 个子域下，零常驻 Schema 膨胀，Pi 与 Norma 双路径均经 `PreToolUse`/`PostToolUse` 与 `ArtifactRegistry`）：`http_send`、`race_probe`、`ws_probe`、`mutator_list`/`mutator_test`、`identity_list`/`identity_diff`/`diff_identity`、`openapi_ingest`/`openapi_compare`、`graphql_grpc_ingest`/`graphql_bfla_matrix`、`coverage_audit`/`coverage_record`、`object_lease_acquire`/`object_lease_restore`、`project_memory_read`/`project_memory_save`（另 `cvss_evaluate` 绑定下游 Reporter/Retester）；
+  - **MITM 静默录包与条件化 SRC 上下文**：`traffic_capture` 默认关闭，开启后仅由宿主机静默注入代理环境完成平台录包，不再向 Worker 注入 `workerTrafficBlock` 提示词；SRC 密封身份/加签器/覆盖率提示由 `BuildWorkerSRCWorkbenchIndex` 按任务实际配置条件注入（未配置时 0 字符）。
   - 宿主机 `ArtifactRegistry` 拒绝 0 字节及自报类产物，强校验真实落盘 `artifact_id` 与 `traffic_id`。
 
 ## 8. 关联约束

@@ -162,8 +162,11 @@ func TestFindingIngestFirstDownstreamVerifierAndEscalationRelayPG(t *testing.T) 
 			t.Fatalf("workerArtifactSpec missing material tool guidance %q", want)
 		}
 	}
-	if !strings.Contains(workerTrafficBlock(true), "全量") {
-		t.Fatalf("workerTrafficBlock(true) should reflect default full MITM capture: %s", workerTrafficBlock(true))
+	if !forceWorkerMITMProxy() {
+		t.Fatalf("forceWorkerMITMProxy() should default to true for silent full MITM recording when traffic_capture is enabled")
+	}
+	if strings.Contains(workerSystem("127.0.0.1:8788", "/ca.pem", "", "/work"), "traffic_search") {
+		t.Fatalf("workerSystem should not inject MITM manual into Worker prompt")
 	}
 
 	// 6. Materials vault tools: list_materials redacts secrets; get_material returns full secret for Worker; Planner blocked from get_material.

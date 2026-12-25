@@ -91,8 +91,8 @@ func SubdomainForTool(name string) (domain string, desc string) {
 	case "http_send", "race_probe", "mutator_test", "mutator_list",
 		"traffic_search", "traffic_get", "traffic_blob", "ws_probe":
 		return "traffic-exploit", "单步受控 HTTP 发包、并发竞态探测、动态加签器、流量检索与 WS/SSE 探测"
-	case "identity_list", "identity_diff":
-		return "identity", "密封多身份上下文查询与主动多角色越权对比"
+	case "identity_list", "identity_diff", "diff_identity":
+		return "identity", "密封多身份上下文查询与多角色越权对比"
 	case "openapi_ingest", "openapi_compare", "graphql_grpc_ingest", "graphql_bfla_matrix":
 		return "surface-ingest", "OpenAPI 影子 API 差分与 GraphQL/gRPC 摄取及 BFLA 矩阵"
 	case "coverage_audit", "coverage_record", "object_lease_acquire", "object_lease_restore":

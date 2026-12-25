@@ -17,19 +17,14 @@ func TestWorkerCLIHintSurfacesSRCDiscoveryGateway(t *testing.T) {
 			t.Fatalf("expected %q in worker SRC hint, got:\n%s", want, withSRC)
 		}
 	}
-	if got := workerSRCPrimitivesNote(false); got != "" {
-		t.Fatalf("expected empty primitives note when SRC tools off, got %q", got)
-	}
-	note := workerSRCPrimitivesNote(true)
-	for _, want := range []string{"identity_diff", "race_probe", "ws_probe", "http_send", "object_lease_acquire", "coverage_record"} {
-		if !strings.Contains(note, want) {
-			t.Fatalf("expected %q in worker SRC primitives note, got:\n%s", want, note)
-		}
-	}
-	tb := workerTrafficBlock(true)
-	for _, want := range []string{"X-Bterx-Identity", "X-Bterx-Mutator"} {
-		if !strings.Contains(tb, want) {
-			t.Fatalf("expected %q in workerTrafficBlock, got:\n%s", want, tb)
+	// MITM recording is silent platform infrastructure: workerSystem must not
+	// inject traffic_search / bterx-capture / X-Bterx-Identity boilerplate, and
+	// static SRC primitives notes are no longer injected unconditionally (dynamic
+	// BuildWorkerSRCWorkbenchIndex emits 0 chars when nothing is configured).
+	sys := workerSystem("127.0.0.1:8788", "/ca.pem", "", "/work")
+	for _, forbidden := range []string{"X-Bterx-Identity", "X-Bterx-Mutator", "bterx-capture", "traffic_search", "SRC 专项原语路由"} {
+		if strings.Contains(sys, forbidden) {
+			t.Fatalf("expected silent MITM and conditional SRC hints, found %q in:\n%s", forbidden, sys)
 		}
 	}
 }
