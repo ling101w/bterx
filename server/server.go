@@ -3530,6 +3530,20 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			intentPtr = &n
 		}
 	}
+	// Optional server-side kind filter (comma-separated, e.g. kind=workbench_changed,workbench_focus)
+	// and live=1 mode (skip DB history replay, push only newly broadcast events) so lightweight
+	// UI listeners never trigger multi-megabyte full-history SSE replays on large tasks.
+	var kindFilter map[string]bool
+	if rawKinds := strings.TrimSpace(r.URL.Query().Get("kind")); rawKinds != "" {
+		kindFilter = make(map[string]bool)
+		for _, part := range strings.Split(rawKinds, ",") {
+			if k := strings.TrimSpace(part); k != "" {
+				kindFilter[k] = true
+			}
+		}
+	}
+	liveOnly := r.URL.Query().Get("live") == "1" || strings.EqualFold(r.URL.Query().Get("live"), "true")
+
 	// Cursor precedence: the browser's automatic reconnect sends Last-Event-ID (the
 	// last id it received) — trust it over the query so an auto-reconnect resumes
 	// exactly where it dropped. A fresh/manual connect has no header and passes
@@ -3554,36 +3568,46 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
 	sendSSE := func(a db.Activity) {
+		if len(kindFilter) > 0 && !kindFilter[a.Kind] {
+			return
+		}
 		b, _ := json.Marshal(activityDTO(a))
 		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
 		flusher.Flush()
 	}
 
-	// Compensate the DB backlog after `since` in batches until caught up. This is the
-	// gap between the history snapshot and the live tail — NOT the first-page history
-	// (that's the /activity/history endpoint). A long task can have far more than one
-	// batch, so loop instead of a single fixed read; on a query error log it and close
-	// so the client reconnects and retries from its last id (broadcast is lossy — the
-	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
-	// the id<=since skip below drops any that this replay already covered.
-	const replayBatch = 500
-	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
-		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
+	if liveOnly {
+		// Flush headers immediately so EventSource transitions to OPEN without
+		// waiting for the first broadcast or heartbeat ping.
+		fmt.Fprint(w, ": live\n\n")
+		flusher.Flush()
+	} else {
+		// Compensate the DB backlog after `since` in batches until caught up. This is the
+		// gap between the history snapshot and the live tail — NOT the first-page history
+		// (that's the /activity/history endpoint). A long task can have far more than one
+		// batch, so loop instead of a single fixed read; on a query error log it and close
+		// so the client reconnects and retries from its last id (broadcast is lossy — the
+		// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
+		// the id<=since skip below drops any that this replay already covered.
+		const replayBatch = 500
+		for {
+			items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+			if err != nil {
+				log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
+				return
+			}
+			for _, a := range items {
+				sendSSE(a)
+			}
+			if cursor > since {
+				since = cursor
+			}
+			if len(items) < replayBatch {
+				break
+			}
 		}
-		for _, a := range items {
-			sendSSE(a)
-		}
-		if cursor > since {
-			since = cursor
-		}
-		if len(items) < replayBatch {
-			break
-		}
+		flusher.Flush()
 	}
-	flusher.Flush()
 
 	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)

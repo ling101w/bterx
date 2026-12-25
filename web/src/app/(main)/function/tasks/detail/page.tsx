@@ -237,11 +237,15 @@ function TaskDetailInner() {
   const [workbenchRefreshSeq, setWorkbenchRefreshSeq] = React.useState(0);
   const [exportingDebug, setExportingDebug] = React.useState(false);
 
-  // Bidirectional Co-Pilot SSE focus & incremental domain refresh (no polling storm)
+  // Bidirectional Co-Pilot SSE focus & incremental domain refresh.
+  // Use live=1 + kind allowlist so opening any task detail tab never replays
+  // megabytes of historical tool/thinking activity frames into the UI thread.
   React.useEffect(() => {
     if (!id) return;
     let alive = true;
-    const es = openSSE(`/api/exploration/activity/stream?task=${encodeURIComponent(id)}`);
+    const es = openSSE(
+      `/api/exploration/activity/stream?task=${encodeURIComponent(id)}&live=1&kind=workbench_changed,workbench_focus`,
+    );
     es.onmessage = (e) => {
       if (!alive) return;
       try {
@@ -273,12 +277,13 @@ function TaskDetailInner() {
   }, []);
 
   React.useEffect(() => {
+    if (!id) return;
     let alive = true;
     const load = () =>
       api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+        .interceptTaskPage(id, 1, 1, { status: "pending" })
+        .then((page) => {
+          if (alive) setInterceptPendingCount(page.total);
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
