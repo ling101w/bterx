@@ -377,7 +377,12 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 	if err = s.m.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(last, 10)); err != nil {
 		t.Fatal(err)
 	}
-	id, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{Kind: "tool_result", Tool: "report_finding", ToolUseID: "failure-fixture", IsError: true, Detail: "body missing"})
+	if _, err = s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{Kind: "tool_result", Tool: "report_finding", ToolUseID: "failure-fixture", IsError: true, Detail: "body missing"}); err != nil {
+		t.Fatal(err)
+	}
+	// Also cover Pi-bridge errors where IsError was false but tool output was a
+	// rejection (no "finding recorded:" prefix), such as invalid artifact_id.
+	id, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{Kind: "tool_result", Tool: "report_finding", ToolUseID: "reject-artifact-fixture", IsError: false, Detail: `artifact_id "art-0031" 不属于本轮宿主机真实落盘产物`})
 	if err != nil {
 		t.Fatal(err)
 	}

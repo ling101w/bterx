@@ -185,19 +185,6 @@ export function SrcWorkbenchTab({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              void srcWorkbenchApi
-                .downloadHandoffArchive(taskId)
-                .then((r) => toast.success(`已导出团队交接包 ${r.filename}${r.sha256 ? ` (SHA256: ${r.sha256.slice(0, 12)}…)` : ""}`))
-                .catch((e) => toast.error(`导出失败：${(e as Error).message}`))
-            }
-          >
-            <DownloadIcon data-icon="inline-start" />
-            导出交接包 (.tar.zst)
-          </Button>
           <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
             <RefreshCwIcon data-icon="inline-start" className={loading ? "animate-spin" : ""} />
             刷新

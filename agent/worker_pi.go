@@ -2578,6 +2578,10 @@ func (w *Worker) executeWithPiSummary(
 					}
 					var resWrap struct {
 						Content json.RawMessage `json:"content"`
+						Details struct {
+							IsError bool `json:"isError"`
+						} `json:"details"`
+						IsError bool `json:"isError"`
 					}
 					resText := ""
 					if json.Unmarshal(ev.Result, &resWrap) == nil && len(resWrap.Content) > 0 {
@@ -2585,12 +2589,13 @@ func (w *Worker) executeWithPiSummary(
 					} else {
 						resText = extractPiContentText(ev.Result)
 					}
+					toolIsErr := ev.IsError || resWrap.IsError || resWrap.Details.IsError
 					emitWrap(db.Activity{
 						Kind:      "tool_result",
 						Tool:      ev.ToolName,
 						ToolUseID: ev.ToolCallID,
-						IsError:   ev.IsError,
-						Summary:   smartToolSummary(resText, ev.IsError, 240),
+						IsError:   toolIsErr,
+						Summary:   smartToolSummary(resText, toolIsErr, 240),
 						Detail:    resText,
 					})
 				case "message_end":

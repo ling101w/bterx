@@ -233,77 +233,6 @@ export interface AssetMonitorRow {
   next_run_at?: string;
 }
 
-export interface ReportTemplateMeta {
-  id: string;
-  name: string;
-  locale: string;
-  description: string;
-}
-
-export interface LintResult {
-  passed: boolean;
-  blocking_count: number;
-  warning_count: number;
-  violations: Array<{
-    code: string;
-    severity: string;
-    message: string;
-  }>;
-}
-
-export interface FindingReportVersion {
-  id: number;
-  finding_id: number;
-  version_no: number;
-  template_id: string;
-  state: string;
-  content_md: string;
-  evidence_version: number;
-  cvss_vector: string;
-  cvss_score: number;
-  created_at: string;
-}
-
-export interface FindingFeedbackRow {
-  id: number;
-  finding_id: number;
-  platform: string;
-  category: string;
-  summary: string;
-  action_taken: string;
-  created_at: string;
-}
-
-export interface CanonicalFindingDocPayload {
-  finding_id: number;
-  title: string;
-  vulnclass: string;
-  severity: string;
-  status: string;
-  target_url: string;
-  asset_label?: string;
-  summary: string;
-  impact?: string;
-  remediation?: string;
-  reproduction_steps?: string[];
-  cvss_vector?: string;
-  cvss_score?: number;
-  cwe_id?: string;
-  evidence_version?: number;
-  identities_tested?: string[];
-  has_runtime_dom_proof?: boolean;
-  uncleaned_object_count?: number;
-  unreviewed_image_count?: number;
-  exchanges?: Array<{
-    role?: string;
-    method: string;
-    url: string;
-    status_code?: number;
-    request_raw: string;
-    response_raw: string;
-  }>;
-}
-
 export const srcWorkbenchApi = {
   // Identities & Mutators
   listIdentities: (taskId: string) => http<{ identities: TaskIdentityRow[] }>(`/tasks/${taskId}/identities`),
@@ -425,11 +354,8 @@ export const srcWorkbenchApi = {
     }),
   downloadDebugLogs: (taskId: string) =>
     downloadBinary(`/tasks/${taskId}/debug-logs`, { method: "GET" }, `bterx-task-${taskId}-debug.tar.gz`),
-  downloadHandoffArchive: (taskId: string) =>
-    downloadBinary(`/tasks/${taskId}/handoff-archive`, { method: "GET" }, `task-${taskId}-handoff.tar.zst`),
 
-  // Finding SRC Reporting & CVSS
-  listReportTemplates: () => http<{ templates: ReportTemplateMeta[] }>(`/report/templates`),
+  // Finding CVSS 3.1 Scoring
   evaluateFindingCVSS: (findingId: string, body: Record<string, unknown>) =>
     http<{
       cvss: {
@@ -440,6 +366,7 @@ export const srcWorkbenchApi = {
         environmental_score: number;
         metric_reasons?: Record<string, string>;
       };
+      calibrated_severity?: string;
       effective_severity: {
         assessed_score: number;
         assessed_severity: string;
@@ -454,50 +381,6 @@ export const srcWorkbenchApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  lintFinding: (findingId: string, body: { doc: CanonicalFindingDocPayload; profile: string }) =>
-    http<LintResult>(`/findings/${findingId}/lint`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  listFindingVersions: (findingId: string) =>
-    http<{ versions: FindingReportVersion[] }>(`/findings/${findingId}/versions`),
-  createFindingVersion: (
-    findingId: string,
-    body: { template_id: string; state: "draft" | "frozen"; profile: string; doc: CanonicalFindingDocPayload },
-  ) =>
-    http<FindingReportVersion>(`/findings/${findingId}/versions`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  addFindingSubmission: (findingId: string, body: Record<string, unknown>) =>
-    http<Record<string, unknown>>(`/findings/${findingId}/submissions`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  listFindingFeedback: (findingId: string) =>
-    http<{ feedback: FindingFeedbackRow[] }>(`/findings/${findingId}/feedback`),
-  addFindingFeedback: (findingId: string, body: Record<string, unknown>) =>
-    http<FindingFeedbackRow>(`/findings/${findingId}/feedback`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  exportFindingMarkdown: (findingId: string, body: Record<string, unknown>) =>
-    http<{ content: string; replacements: number; auth_redacted: number }>(`/findings/${findingId}/export-src`, {
-      method: "POST",
-      body: JSON.stringify({ ...body, format: "md" }),
-    }),
-  downloadFindingSRC: (
-    findingId: string,
-    format: "docx" | "docx_zip" | "har" | "raw",
-    body: Record<string, unknown>,
-  ) => {
-    const ext = format === "docx_zip" ? "docx.zip" : format === "raw" ? "http" : format;
-    return downloadBinary(
-      `/findings/${findingId}/export-src`,
-      { method: "POST", body: JSON.stringify({ ...body, format }) },
-      `finding-${findingId}.${ext}`,
-    );
-  },
 
   // Read-only Offline Knowledge Base Browser
   browseKnowledge: (params: { q?: string; bucket?: string; offset?: number; limit?: number }) => {

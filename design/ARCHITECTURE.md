@@ -42,7 +42,7 @@ flowchart TD
     PG -. "连续≥3条意图无漏洞/突破原语" .-> Challenger["停滞盲点破局官 Challenger<br/>peek_intent_evidence -> supersede_fact / 正交破局<br/>server/challenger.go · agent/challenger.go"]
     Challenger -. "淘汰毒Fact + 新开正交意图" .-> PG
 
-    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 7模式纯Go验真器 + CVSS/DOCX/Fail-Closed交付<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
+    PG -. "report_finding 触发" .-> Downstream["Reporter / Retester + 7模式纯Go验真器 + CVSS 3.1/Markdown报告<br/>evidence/{verifier,cvss,race_probe}.go · report/"]
     Downstream -. "confirmed 动态脱敏沉淀" .-> KB
 ```
 
@@ -126,8 +126,8 @@ stateDiagram-v2
 | `agent/tools.go`, `agent/tools_insert.go`, `agent/finding_dedup_hint.go` | 黑板与资产工具集、`get_worker_trace` 执行轨迹钻取、同源漏洞非阻塞软提醒 | `graphOverviewData`, `addIntent`, `addFinding`, `detectSameOriginFindingHint`, `insertAssets` |
 | `evidence/verifier.go`, `evidence/cvss.go`, `evidence/race_probe.go` | 7 模式纯 Go 确定性验真器、FIRST CVSS 3.1 精确评分器（8 指标强制理由 + 置信度封顶）、真并发竞态探测（末字节屏障 / HTTP/2 单连接屏障 + Body SHA-256 聚类） | `Verifier.Verify`, `EvaluateCVSS31`, `EffectiveSeverityCap`, `RunRaceProbe` |
 | `traffic/` | MITM 录包与归档前脱敏、透明 `X-Bterx-Identity`/`X-Bterx-Mutator` 注入 Hook、去噪 JSON 结构多身份差分、WebSocket/SSE 帧与断线重放探测 | `SetProxyTransformHook`, `CompareJSONStructurally`, `RunActiveIdentityDiff`, `ProbeProtocolStream` |
-| `report/` | 报告冻结前领域证据契约检查、6 套国内外 SRC/赏金模板、Fail-Closed 认证与敏感词脱敏、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP 与抗解压炸弹 `.tar.zst` 团队交接包 | `LintFindingForFreeze`, `RenderFindingTemplate`, `RedactReportFailClosed`, `BuildFindingDOCX`, `ExportHandoffArchive`, `ImportHandoffArchive` |
+| `report/` | 基础 Markdown 漏洞汇总报告与报告拼装导出 | `BuildTaskReport`, `BuildFindingsReport` |
 | `notify/`, `server/notifier.go` | 漏洞推送与 6 类运维事件告警（审批等待、协调者暂停、任务完成/超时、代理耗尽、监控变更）统一出站 | `EnqueueOperationalNotify`, `IsOperationalEvent` |
 | `guard/`, `intercept/` | 目录与目标范围守卫、静态拦截规则引擎、模型兜底审批（`intercept/jev` + Shell/Python/Sed AST 零执行脚本源码快照）、人工审批队列（审批期间冻结 Worker 墙钟）与待审批通知回调 | `Guard`, `Interceptor`, `BuildReviewInput`, `SetOnPending`, `ObserveApprovalWait` |
-| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 11 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、报告版本、提交反馈、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
-| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）、漏洞详情页 SRC 交付与评分面板、离线知识库浏览页 `/system/knowledge` | `SrcWorkbenchTab`, `FindingSrcDeliveryPanel`, `KnowledgeBasePage`, `srcWorkbenchApi` |
+| `db/` | PostgreSQL 表结构与探索图/资产/流量/配置及 8 张 v2.8 SRC 关系表（身份、加签器、覆盖率、阻塞项、对象租约、长期记忆、监控） | `db/schema.sql`, `db/src_modules.go`, `ExplorationStore`, `AssetStore` |
+| `web/src/` | Next.js 嵌入式 WebUI：Co-Pilot SRC 协同工作台 Tab（双向 SSE 焦点同步、“正在看”胶囊、脱敏日志导出）、漏洞详情页概览内置 CVSS 3.1 评分、离线知识库浏览页 `/system/knowledge` | `SrcWorkbenchTab`, `KnowledgeBasePage`, `srcWorkbenchApi` |

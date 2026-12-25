@@ -358,8 +358,11 @@ type FindingDTO struct {
 	Status               string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	Summary              string `json:"summary"`
 	Evidence             string `json:"evidence"`
-	Report               string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
-	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
+	Report               string   `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	ReportConversationID *int64   `json:"report_conversation_id,omitempty"`
+	CVSSVector           string   `json:"cvss_vector,omitempty"`
+	CVSSScore            *float64 `json:"cvss_score,omitempty"`
+	CWEID                string   `json:"cwe_id,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -520,6 +523,9 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Evidence:             f.Evidence,
 		Report:               f.Report,
 		ReportConversationID: f.ReportConversationID,
+		CVSSVector:           f.CVSSVector,
+		CVSSScore:            f.CVSSScore,
+		CWEID:                f.CWEID,
 		TS:                   rfc3339(f.CreatedAt),
 	}
 	if f.ExportCaseID > 0 {

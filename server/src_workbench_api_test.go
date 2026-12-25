@@ -102,7 +102,7 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("coverage audit: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Finding CVSS 3.1 + Templates + DOCX export + Handoff .tar.zst + Debug logs .tar.gz.
+	// 6. Finding CVSS 3.1 (with severity auto-calibration) + Debug logs .tar.gz.
 	fid, err := ts.m.pg.AddFinding(task.ID, 0, "IDOR", "Order IDOR", "high", "summary", "ev", "worker", nil)
 	if err != nil {
 		t.Fatalf("AddFinding: %v", err)
@@ -119,28 +119,8 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"base_score":6.5`) {
 		t.Fatalf("evaluate CVSS: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-
-	rec = doJSON("POST", "/api/findings/"+fidStr+"/export-src", map[string]any{
-		"format":      "docx",
-		"template_id": "bsrc",
-		"redact_auth": true,
-		"doc": map[string]any{
-			"title":              "Order IDOR",
-			"vulnclass":          "IDOR",
-			"severity":           "high",
-			"affected_asset":     "target.example.com",
-			"reproduction_steps": []string{"Step 1"},
-			"impact_summary":     "Data leak",
-			"remediation":        "Check owner",
-		},
-	})
-	if rec.Code != 200 || rec.Body.Len() < 200 {
-		t.Fatalf("DOCX export failed: code=%d len=%d", rec.Code, rec.Body.Len())
-	}
-
-	rec = doJSON("GET", "/api/tasks/"+tid+"/handoff-archive", nil)
-	if rec.Code != 200 || rec.Header().Get("X-Bterx-Archive-SHA256") == "" {
-		t.Fatalf("handoff archive export failed: code=%d", rec.Code)
+	if updated, err := ts.m.pg.GetFinding(fid); err != nil || updated == nil || updated.Severity != "medium" || updated.CVSSScore == nil || *updated.CVSSScore != 6.5 {
+		t.Fatalf("expected CVSS 6.5 to calibrate severity to medium, got err=%v f=%+v", err, updated)
 	}
 
 	rec = doJSON("GET", "/api/tasks/"+tid+"/debug-logs", nil)

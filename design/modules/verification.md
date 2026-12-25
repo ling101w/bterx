@@ -18,13 +18,13 @@ flowchart LR
     RP --> FT
     RP --> VP["7 模式纯 Go 确定性验真器<br/>evidence/verifier.go"]
     RT --> VP
-    RP --> MD["CVSS 3.1 + 6模板 / DOCX / Fail-Closed 交付<br/>evidence/cvss.go · report/"]
+    RP --> MD["FIRST CVSS 3.1 评分 + 独立 Python PoC / Markdown 报告<br/>evidence/cvss.go · report/"]
     FV -. "confirmed 自动脱敏沉淀" .-> KB["knowledge/learned/<br/>通用机理卡 + KNOWLEDGE_INDEX.txt"]
 ```
 
 ## 3. 核心能力
 
-1. **优先入库与同源软提醒（Ingest-First）**：`report_finding` 在 Worker 端不以流量绑定完整度或 `verify_poc` 作为阻塞门禁，避免 Worker 耗尽步数丢洞；落库后通过 `detectSameOriginFindingHint`（[agent/finding_dedup_hint.go](../../agent/finding_dedup_hint.go)）检测本任务是否存在同源 IP/端点同类漏洞，返回非阻塞 `possible_same_origin_hint` 软提醒。
+1. **优先入库与跨语言同主机同端点软去重（Ingest-First）**：`report_finding` 在 Worker 端不阻塞入库；落库后通过 `detectSameOriginFindingHint`（[agent/finding_dedup_hint.go](../../agent/finding_dedup_hint.go)）按同源 IP、**同主机+同 API 端点（无视中英文 `vulnclass` 差异）**或同端点+同类返回非阻塞 `possible_same_origin_hint` 软提醒；同时 `server/scheduler.go` 与 `agent/worker_pi.go` 双重守卫确保校验失败或未实际落库（非 `finding recorded:`）的 `report_finding` 严禁误触 Reporter。
 2. **异步两段式 Finding Verifier（`server/finding_verifier.go` · 通过 `auto_verify_findings` 开关启用）**：
    - 独立小并发池（上限 `2` 槽，`Server.Close()` 优雅排空），不阻塞 Worker 也不抢占主循环配额；开启后仅 `confirmed` 漏洞触发 `Reporter` 写报告。
    - **第 1 层（纯 Go 0-Token 快筛）**：同任务同源 IP/端点/漏洞类自动标记 `duplicate`；读取节点 `verify_spec` 或由绑定流量自动推导规约，跑 `evidence/verifier.go` 确定性正负对照，直接裁决 `confirmed` 或 `false_positive`。
@@ -34,11 +34,10 @@ flowchart LR
    - 专属绑定给下游 `reporter` / `retester`；
    - 支持 **7 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`；
    - 配套 **真并发竞态探测（`evidence/race_probe.go`）**：支持 `http1_last_byte_barrier` 与 `http2_single_conn_barrier` 同步屏障及 Body-only SHA-256 去噪聚类。
-4. **FIRST CVSS 3.1 评分自动落库与企业级 SRC 交付体系（`evidence/cvss.go` + `agent/src_tools.go` + `report/`）**：
-   - `cvss_evaluate`（`NewCVSSEvaluateToolWithPG`）按 FIRST 精确整型 5 位小数 Roundup 计算、强制 8 项基础指标理由，并在传入 `finding_id`（兼容 `finding_node_id` 回退）时自动将 `cvss_vector`/`cvss_score`/`cvss_reasons`/`cwe_id`/`strong_signature` 持久化至 `findings` 表并即时返回跨任务重洞碰撞预警；有效严重度按验证状态自动封顶（`confirmed` 10.0 / `pending` 6.9 / `possible` 3.9）；
-   - Reporter 默认提示词与触发消息（`reporter_prompt_inline_poc_v4` / `reporter_trigger_cvss_v2`）强制写报告前先调用 `cvss_evaluate` 落库，同时约束 `low`/`info` 保持精炼、影响评估严格受限于目标真实部署架构与实测边界（禁套用公有云抢注模板或拿空列表/JS推断夸大定级）；
-   - 冻结前领域证据契约 Lint（国内/海外双档：IDOR ≥2 身份、JSON-only XSS 运行时证明、未清理脏对象阻断）；
-   - 6 套国内外 SRC/赏金模板、版本历史（Draft → Freeze）、平台提交与复审反馈台账、Fail-Closed 认证与自定义规则脱敏（0 命中阻断）、纯 Go 原生 `.docx` / 一洞一 Word `.zip` / HAR 1.2 / Raw HTTP，以及抗解压炸弹/软链穿越/密钥剥离的 `.tar.zst` 团队交接包。
+4. **FIRST CVSS 3.1 评分自动落库与危级自动校准（`evidence/cvss.go` + `agent/src_tools.go`）**：
+   - `cvss_evaluate`（`NewCVSSEvaluateToolWithPG`）按 FIRST 精确整型 5 位小数 Roundup 计算、强制 8 项基础指标理由，并在传入 `finding_id`（兼容 `finding_node_id` 回退）时自动将 `cvss_vector`/`cvss_score`/`cvss_reasons`/`cwe_id`/`strong_signature` 持久化至 `findings` 表，**并按官方 CVSS 3.1 分段自动同步校准 `findings.severity` 与关联探索节点危级**，同时返回跨任务重洞碰撞预警；
+   - 漏洞详情页已移除冗余「SRC 交付与评分」Tab 及企业模板/冻结契约/DOCX/交接包/平台提交反馈台账，**CVSS 3.1 分数、向量与轻量评分入口直接集成在「概览」右侧状态区**；
+   - Reporter 默认提示词与触发消息强制写报告前先调用 `cvss_evaluate` 落库，聚焦真实证据、清晰复现步骤与独立可运行的 Python 3 复现 PoC。
 5. **确认漏洞动态脱敏经验沉淀（`agent/kb_distill.go`）**：漏洞状态变为 `confirmed` 后，自动回溯探索图因果链并脱敏域名/IP/JWT/Cookie/Token，提炼 `scope: generic` 通用机理卡写入 `knowledge/learned/` 并刷新 `KNOWLEDGE_INDEX.txt`。
 6. **跨身份响应差异比对（`diff_identity` / `identity_diff`）**：既支持离线已录流量比对，也支持 v2.8 主动多密封身份重放与去噪 JSON 结构差分（`traffic/structural_diff.go`）。
 7. **可切换 MITM 全量录包与透明身份/加签脱敏 Hook**：默认开启全量 MITM 录包；`traffic/proxy_hooks.go` 支持 `X-Bterx-Identity` / `X-Bterx-Mutator` 透明注入并在归档与 FTS5 写入前完成敏感值脱敏。

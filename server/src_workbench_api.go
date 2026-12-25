@@ -19,7 +19,6 @@ import (
 	"github.com/Autumn-27/artex/connectors"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vault"
 )
@@ -59,18 +58,8 @@ func (s *Server) registerV28SRCWorkbenchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/project-memory", s.v28GetProjectMemory)
 	mux.HandleFunc("POST /api/project-memory", s.v28SaveProjectMemory)
 
-	// 5. Enterprise SRC Reporting (CVSS, Lint, 6 Templates, Versions, Diff, Feedback, DOCX/HAR/Raw/Handoff)
-	mux.HandleFunc("GET /api/report/templates", s.v28ListReportTemplates)
+	// 5. CVSS 3.1 Deterministic Scoring
 	mux.HandleFunc("POST /api/findings/{id}/cvss", s.v28EvaluateFindingCVSS)
-	mux.HandleFunc("POST /api/findings/{id}/lint", s.v28LintFinding)
-	mux.HandleFunc("GET /api/findings/{id}/versions", s.v28ListFindingVersions)
-	mux.HandleFunc("POST /api/findings/{id}/versions", s.v28CreateFindingVersion)
-	mux.HandleFunc("POST /api/findings/{id}/submissions", s.v28AddFindingSubmission)
-	mux.HandleFunc("GET /api/findings/{id}/feedback", s.v28ListFindingFeedback)
-	mux.HandleFunc("POST /api/findings/{id}/feedback", s.v28AddFindingFeedback)
-	mux.HandleFunc("POST /api/findings/{id}/export-src", s.v28ExportFindingSRC)
-	mux.HandleFunc("GET /api/tasks/{id}/handoff-archive", s.v28ExportHandoffArchive)
-	mux.HandleFunc("POST /api/tasks/{id}/handoff-archive/preview", s.v28PreviewHandoffArchive)
 
 	// 6. Continuous ASM Monitors, Bidirectional Workbench Focus Sync & Scrubbed Debug Log Export
 	mux.HandleFunc("GET /api/tasks/{id}/monitors", s.v28ListMonitors)
@@ -905,11 +894,7 @@ func (s *Server) v28SaveProjectMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, mem)
 }
 
-// --- 5. Enterprise SRC Reporting ---
-
-func (s *Server) v28ListReportTemplates(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, map[string]any{"templates": report.BuiltinTemplates})
-}
+// --- 5. CVSS 3.1 Deterministic Scoring ---
 
 func (s *Server) v28EvaluateFindingCVSS(w http.ResponseWriter, r *http.Request) {
 	findingID, err := parsePathTaskID(r)
@@ -942,233 +927,12 @@ func (s *Server) v28EvaluateFindingCVSS(w http.ResponseWriter, r *http.Request) 
 	collisions, _ := s.m.pg.FindStrongSignatureCollisions(r.Context(), sig, findingID, 10)
 	eff := evidence.EffectiveSeverityCap(res.BaseScore, req.Status)
 	writeJSON(w, 200, map[string]any{
-		"cvss":               res,
-		"effective_severity": eff,
-		"strong_signature":   sig,
-		"cross_task_dups":    collisions,
+		"cvss":                res,
+		"calibrated_severity": db.CVSSSeverityFromScore(res.BaseScore),
+		"effective_severity":  eff,
+		"strong_signature":    sig,
+		"cross_task_dups":     collisions,
 	})
-}
-
-func (s *Server) v28LintFinding(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Doc     report.CanonicalFindingDoc `json:"doc"`
-		Profile string                     `json:"profile"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	writeJSON(w, 200, report.LintFindingForFreeze(req.Doc, req.Profile))
-}
-
-func (s *Server) v28ListFindingVersions(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	list, err := s.m.pg.ListFindingReportVersions(r.Context(), findingID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"versions": list})
-}
-
-func (s *Server) v28CreateFindingVersion(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var req struct {
-		TemplateID string                     `json:"template_id"`
-		State      string                     `json:"state"` // draft | frozen
-		Profile    string                     `json:"profile"`
-		Doc        report.CanonicalFindingDoc `json:"doc"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	req.Doc.FindingID = findingID
-	if req.State == "frozen" {
-		lr := report.LintFindingForFreeze(req.Doc, req.Profile)
-		if !lr.Passed {
-			writeJSON(w, 409, map[string]any{"error": "freeze_lint_failed", "lint": lr})
-			return
-		}
-	}
-	md := report.RenderFindingTemplate(req.TemplateID, req.Doc)
-	canon, _ := json.Marshal(req.Doc)
-	ver := &db.FindingReportVersion{
-		FindingID:       findingID,
-		TemplateID:      report.NormalizeTemplateID(req.TemplateID),
-		State:           req.State,
-		ContentMD:       md,
-		CanonicalJSON:   canon,
-		EvidenceVersion: req.Doc.EvidenceVersion,
-		CVSSVector:      req.Doc.CVSSVector,
-		CVSSScore:       req.Doc.CVSSScore,
-	}
-	if err := s.m.pg.CreateFindingReportVersion(r.Context(), ver); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, ver)
-}
-
-func (s *Server) v28AddFindingSubmission(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var sub db.FindingSubmission
-	if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&sub); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	sub.FindingID = findingID
-	if err := s.m.pg.AddFindingSubmission(r.Context(), &sub); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	writeJSON(w, 200, sub)
-}
-
-func (s *Server) v28ListFindingFeedback(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	list, err := s.m.pg.ListFindingFeedback(r.Context(), findingID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"feedback": list})
-}
-
-func (s *Server) v28AddFindingFeedback(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var fb db.FindingPlatformFeedback
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&fb); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	fb.FindingID = findingID
-	if err := s.m.pg.AddFindingFeedback(r.Context(), &fb); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	writeJSON(w, 200, fb)
-}
-
-func (s *Server) v28ExportFindingSRC(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var req struct {
-		Format       string                     `json:"format"` // md | docx | docx_zip | har | raw
-		TemplateID   string                     `json:"template_id"`
-		RedactAuth   bool                       `json:"redact_auth"`
-		Rules        []report.RedactionRule     `json:"redactions"`
-		HasRawImages bool                       `json:"has_raw_images"`
-		Doc          report.CanonicalFindingDoc `json:"doc"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	req.Doc.FindingID = findingID
-	switch strings.ToLower(strings.TrimSpace(req.Format)) {
-	case "docx":
-		raw, err := report.BuildFindingDOCX(req.Doc, report.DOCXExportOptions{
-			TemplateID: req.TemplateID, RedactAuth: req.RedactAuth, Rules: req.Rules, HasRawImages: req.HasRawImages,
-		})
-		if err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"finding-%d.docx\"", findingID))
-		_, _ = w.Write(raw)
-	case "docx_zip":
-		raw, err := report.BuildPerFindingDOCXZip([]report.CanonicalFindingDoc{req.Doc}, report.DOCXExportOptions{
-			TemplateID: req.TemplateID, RedactAuth: req.RedactAuth, Rules: req.Rules, HasRawImages: req.HasRawImages,
-		})
-		if err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"finding-%d-docx.zip\"", findingID))
-		_, _ = w.Write(raw)
-	case "har":
-		raw, err := report.BuildHAR12(req.Doc.Exchanges, req.RedactAuth)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(raw)
-	case "raw":
-		txt := report.BuildRawHTTP(req.Doc.Exchanges, req.RedactAuth)
-		w.Header().Set("Content-Type", "message/http; charset=utf-8")
-		_, _ = w.Write([]byte(txt))
-	default:
-		md := report.RenderFindingTemplate(req.TemplateID, req.Doc)
-		red, err := report.RedactReportFailClosed(md, req.Doc, req.Rules, req.RedactAuth)
-		if err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-		writeJSON(w, 200, red)
-	}
-}
-
-func (s *Server) v28ExportHandoffArchive(w http.ResponseWriter, r *http.Request) {
-	taskID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	audit, _ := s.m.pg.AuditTaskCoverage(r.Context(), taskID)
-	records := map[string][]any{}
-	if audit != nil {
-		records["coverage_items"] = []any{audit}
-	}
-	raw, sha, err := report.ExportHandoffArchive(taskID, map[string]any{"task_id": taskID}, records)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/zstd")
-	w.Header().Set("X-Bterx-Archive-SHA256", sha)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"task-%d-handoff.tar.zst\"", taskID))
-	_, _ = w.Write(raw)
-}
-
-func (s *Server) v28PreviewHandoffArchive(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	bundle, err := report.ImportHandoffArchive(raw)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"manifest": bundle.Manifest, "sha256": bundle.SHA256})
 }
 
 // --- 6. Continuous Monitors, Bidirectional Focus Sync & Scrubbed Debug Logs ---

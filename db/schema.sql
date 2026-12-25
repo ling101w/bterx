@@ -1824,49 +1824,6 @@ CREATE TABLE IF NOT EXISTS project_memories (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS finding_report_versions (
-    id               BIGSERIAL PRIMARY KEY,
-    finding_id       BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
-    version_seq      INTEGER NOT NULL,
-    template_id      TEXT NOT NULL DEFAULT 'generic-zh-v1',
-    state            TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','frozen')),
-    content_md       TEXT NOT NULL DEFAULT '',
-    canonical_json   JSONB NOT NULL DEFAULT '{}',
-    evidence_version BIGINT NOT NULL DEFAULT 0,
-    cvss_vector      TEXT NOT NULL DEFAULT '',
-    cvss_score       DOUBLE PRECISION,
-    frozen_at        TIMESTAMPTZ,
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE(finding_id, version_seq)
-);
-CREATE INDEX IF NOT EXISTS idx_finding_report_versions_finding ON finding_report_versions(finding_id, version_seq DESC);
-
-CREATE TABLE IF NOT EXISTS finding_submissions (
-    id                BIGSERIAL PRIMARY KEY,
-    finding_id        BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
-    report_version_id BIGINT REFERENCES finding_report_versions(id) ON DELETE SET NULL,
-    platform          TEXT NOT NULL DEFAULT '',
-    external_id       TEXT NOT NULL DEFAULT '',
-    status            TEXT NOT NULL DEFAULT 'not_submitted',
-    bounty_amount     DOUBLE PRECISION NOT NULL DEFAULT 0,
-    bounty_currency   TEXT NOT NULL DEFAULT 'CNY',
-    notes             TEXT NOT NULL DEFAULT '',
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_finding_submissions_finding ON finding_submissions(finding_id, id DESC);
-
-CREATE TABLE IF NOT EXISTS finding_platform_feedback (
-    id                   BIGSERIAL PRIMARY KEY,
-    finding_id           BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
-    kind                 TEXT NOT NULL DEFAULT 'general',
-    content              TEXT NOT NULL,
-    status               TEXT NOT NULL DEFAULT 'unresolved' CHECK (status IN ('unresolved','answered')),
-    response_version_seq INTEGER NOT NULL DEFAULT 0,
-    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_finding_platform_feedback_finding ON finding_platform_feedback(finding_id, id DESC);
-
 CREATE TABLE IF NOT EXISTS asset_monitors (
     id                 BIGSERIAL PRIMARY KEY,
     task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

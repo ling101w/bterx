@@ -38,6 +38,9 @@ func TestV28SRCModulesStoreLifecycle(t *testing.T) {
 	if err := d.UpdateFindingCVSS(ctx, f1, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 6.5, map[string]string{"AV": "net"}, "CWE-639", sig); err != nil {
 		t.Fatalf("UpdateFindingCVSS: %v", err)
 	}
+	if gotF1, err := d.GetFinding(f1); err != nil || gotF1 == nil || gotF1.Severity != SeverityMedium || gotF1.CVSSScore == nil || *gotF1.CVSSScore != 6.5 || gotF1.CWEID != "CWE-639" {
+		t.Fatalf("expected CVSS 6.5 to auto-calibrate severity high->medium and populate fields, got err=%v f=%+v", err, gotF1)
+	}
 	if err := d.UpdateFindingCVSS(ctx, f2, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 6.5, nil, "CWE-639", sig); err != nil {
 		t.Fatalf("UpdateFindingCVSS 2: %v", err)
 	}
@@ -111,15 +114,5 @@ func TestV28SRCModulesStoreLifecycle(t *testing.T) {
 	}
 	if _, err := d.SaveProjectMemory(ctx, "company:demo", nil, &task.ID, "append", "", "stale write", "agent", 1); err == nil {
 		t.Fatalf("expected revision_conflict on stale baseRevision=1")
-	}
-
-	// 5. Report versions + platform feedback.
-	rv := &FindingReportVersion{FindingID: f1, TemplateID: "enterprise-src-v1", State: "frozen", ContentMD: "# Report v1", EvidenceVersion: 1}
-	if err := d.CreateFindingReportVersion(ctx, rv); err != nil || rv.VersionSeq != 1 {
-		t.Fatalf("CreateFindingReportVersion: %v / %+v", err, rv)
-	}
-	fb := &FindingPlatformFeedback{FindingID: f1, Kind: "supplement_request", Content: "请补充复现视频或脱敏报文"}
-	if err := d.AddFindingFeedback(ctx, fb); err != nil {
-		t.Fatalf("AddFindingFeedback: %v", err)
 	}
 }

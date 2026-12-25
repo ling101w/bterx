@@ -298,14 +298,14 @@ func TestCVSSEvaluateToolPersistsToFindingPG(t *testing.T) {
 	if !strings.Contains(res1.Flatten(), `"persisted": true`) || !strings.Contains(res1.Flatten(), `"base_score": 4.3`) {
 		t.Fatalf("unexpected cvss_evaluate result #1:\n%s", res1.Flatten())
 	}
-	var gotVec, gotCWE, gotSig string
+	var gotVec, gotCWE, gotSig, gotSeverity string
 	var gotScore float64
-	if err := d.QueryRow(`SELECT COALESCE(cvss_vector,''), COALESCE(cvss_score,0), COALESCE(cwe_id,''), COALESCE(strong_signature,'') FROM findings WHERE id=$1`, f1ID).
-		Scan(&gotVec, &gotScore, &gotCWE, &gotSig); err != nil {
+	if err := d.QueryRow(`SELECT COALESCE(cvss_vector,''), COALESCE(cvss_score,0), COALESCE(cwe_id,''), COALESCE(strong_signature,''), COALESCE(severity,'') FROM findings WHERE id=$1`, f1ID).
+		Scan(&gotVec, &gotScore, &gotCWE, &gotSig, &gotSeverity); err != nil {
 		t.Fatalf("query persisted finding CVSS: %v", err)
 	}
-	if gotVec != "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N" || gotScore != 4.3 || gotCWE != "CWE-639" || gotSig == "" {
-		t.Fatalf("persisted CVSS mismatch: vec=%q score=%v cwe=%q sig=%q", gotVec, gotScore, gotCWE, gotSig)
+	if gotVec != "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N" || gotScore != 4.3 || gotCWE != "CWE-639" || gotSig == "" || gotSeverity != "medium" {
+		t.Fatalf("persisted CVSS mismatch: vec=%q score=%v cwe=%q sig=%q severity=%q", gotVec, gotScore, gotCWE, gotSig, gotSeverity)
 	}
 
 	// 2. Persist #2 using finding_node_id fallback AND verify cross-finding duplicate_collisions returned.

@@ -64,6 +64,9 @@ type DBFinding struct {
 	Status               string
 	Report               string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
+	CVSSVector           string
+	CVSSScore            *float64
+	CWEID                string
 	CreatedAt            time.Time
 	TaskDescription      string // populated via LEFT JOIN on tasks
 }
@@ -150,7 +153,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 		)::text
 		FROM exploration_nodes n
 		WHERE n.id = f.node_id AND COALESCE(n.payload->>'verification_verdict', '') <> ''
-	), '')`
+	), ''),
+	COALESCE(f.cvss_vector, ''), f.cvss_score, COALESCE(f.cwe_id, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -163,7 +167,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON, verifyJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.CVSSVector, &f.CVSSScore, &f.CWEID); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(aidsJSON), &f.AssetIDs); err != nil {
@@ -582,7 +586,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON, verifyJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.Report); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(aidsJSON), &f.AssetIDs); err != nil {
@@ -742,7 +746,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.Report, &reportConv)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &verifyJSON, &f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.Report, &reportConv)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

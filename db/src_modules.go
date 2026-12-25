@@ -66,18 +66,55 @@ func ComputeStrongFindingSignature(vulnClass, routeOrURL, param string) string {
 	return vc + "|" + rt + "|" + pm
 }
 
-// UpdateFindingCVSS persists deterministic CVSS 3.1 + CWE + strong signature onto findings.
+// CVSSSeverityFromScore maps a FIRST CVSS 3.1 base score onto findings.severity.
+func CVSSSeverityFromScore(score float64) string {
+	switch {
+	case score >= 9.0:
+		return SeverityCritical
+	case score >= 7.0:
+		return SeverityHigh
+	case score >= 4.0:
+		return SeverityMedium
+	default:
+		return SeverityLow
+	}
+}
+
+// UpdateFindingCVSS persists deterministic CVSS 3.1 + CWE + strong signature onto
+// findings and automatically aligns findings.severity (and its linked exploration
+// node payload severity) with the official FIRST CVSS 3.1 rating so severity badges
+// never contradict the computed CVSS score.
 func (d *DB) UpdateFindingCVSS(ctx context.Context, findingID int64, vector string, score float64, reasons map[string]string, cweID, strongSig string) error {
 	rJSON, _ := json.Marshal(reasons)
 	if len(rJSON) == 0 || string(rJSON) == "null" {
 		rJSON = []byte("{}")
 	}
-	_, err := d.ExecContext(ctx, `
+	calibrated := ""
+	if strings.TrimSpace(vector) != "" {
+		calibrated = CVSSSeverityFromScore(score)
+	}
+	var nodeID sql.NullInt64
+	err := d.QueryRowContext(ctx, `
 UPDATE findings
-SET cvss_vector=$2, cvss_score=$3, cvss_reasons=$4, cwe_id=CASE WHEN $5<>'' THEN $5 ELSE cwe_id END,
-    strong_signature=CASE WHEN $6<>'' THEN $6 ELSE strong_signature END
-WHERE id=$1`, findingID, strings.TrimSpace(vector), score, string(rJSON), strings.TrimSpace(cweID), strings.TrimSpace(strongSig))
-	return err
+SET cvss_vector=$2, cvss_score=$3, cvss_reasons=$4,
+    cwe_id=CASE WHEN $5<>'' THEN $5 ELSE cwe_id END,
+    strong_signature=CASE WHEN $6<>'' THEN $6 ELSE strong_signature END,
+    severity=CASE WHEN $7<>'' THEN $7 ELSE severity END
+WHERE id=$1
+RETURNING node_id`, findingID, strings.TrimSpace(vector), score, string(rJSON), strings.TrimSpace(cweID), strings.TrimSpace(strongSig), calibrated).Scan(&nodeID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if calibrated != "" && nodeID.Valid && nodeID.Int64 > 0 {
+		_, _ = d.ExecContext(ctx, `
+UPDATE exploration_nodes
+SET payload = jsonb_set(payload, '{severity}', to_jsonb($2::text), true)
+WHERE id=$1 AND kind='finding'`, nodeID.Int64, calibrated)
+	}
+	return nil
 }
 
 // StrongSignatureCollision represents a prior finding (in the same or another
@@ -708,153 +745,3 @@ func mergeMemoryLines(existing, addition string) string {
 	return strings.Join(lines, "\n")
 }
 
-// =====================================================================
-// 6. Versioned Reports, Submissions, Platform Feedback & Suggestions/Todos
-// =====================================================================
-
-type FindingReportVersion struct {
-	ID              int64           `json:"id"`
-	FindingID       int64           `json:"finding_id"`
-	VersionSeq      int             `json:"version_seq"`
-	TemplateID      string          `json:"template_id"`
-	State           string          `json:"state"` // draft | frozen
-	ContentMD       string          `json:"content_md"`
-	CanonicalJSON   json.RawMessage `json:"canonical_json,omitempty"`
-	EvidenceVersion int64           `json:"evidence_version"`
-	CVSSVector      string          `json:"cvss_vector,omitempty"`
-	CVSSScore       *float64        `json:"cvss_score,omitempty"`
-	FrozenAt        *time.Time      `json:"frozen_at,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-}
-
-func (d *DB) CreateFindingReportVersion(ctx context.Context, v *FindingReportVersion) error {
-	if v == nil || v.FindingID <= 0 {
-		return errors.New("finding_id is required")
-	}
-	if strings.TrimSpace(v.TemplateID) == "" {
-		v.TemplateID = "generic-zh-v1"
-	}
-	if strings.TrimSpace(v.State) == "" {
-		v.State = "draft"
-	}
-	canon := v.CanonicalJSON
-	if len(canon) == 0 {
-		canon = json.RawMessage("{}")
-	}
-	var frozenAt *time.Time
-	if v.State == "frozen" {
-		now := time.Now().UTC()
-		frozenAt = &now
-	}
-	return d.QueryRowContext(ctx, `
-INSERT INTO finding_report_versions(finding_id, version_seq, template_id, state, content_md, canonical_json, evidence_version, cvss_vector, cvss_score, frozen_at)
-VALUES (
-  $1,
-  COALESCE((SELECT max(version_seq) FROM finding_report_versions WHERE finding_id=$1), 0) + 1,
-  $2, $3, $4, $5, $6, $7, $8, $9
-)
-RETURNING id, version_seq, frozen_at, created_at`,
-		v.FindingID, v.TemplateID, v.State, v.ContentMD, string(canon),
-		v.EvidenceVersion, v.CVSSVector, v.CVSSScore, frozenAt).
-		Scan(&v.ID, &v.VersionSeq, &v.FrozenAt, &v.CreatedAt)
-}
-
-func (d *DB) ListFindingReportVersions(ctx context.Context, findingID int64) ([]FindingReportVersion, error) {
-	rows, err := d.QueryContext(ctx, `
-SELECT id, finding_id, version_seq, template_id, state, content_md, canonical_json::text,
-       evidence_version, cvss_vector, cvss_score, frozen_at, created_at
-FROM finding_report_versions WHERE finding_id=$1 ORDER BY version_seq DESC`, findingID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []FindingReportVersion
-	for rows.Next() {
-		var v FindingReportVersion
-		var canonStr string
-		if err := rows.Scan(&v.ID, &v.FindingID, &v.VersionSeq, &v.TemplateID, &v.State, &v.ContentMD, &canonStr,
-			&v.EvidenceVersion, &v.CVSSVector, &v.CVSSScore, &v.FrozenAt, &v.CreatedAt); err != nil {
-			return nil, err
-		}
-		v.CanonicalJSON = json.RawMessage(canonStr)
-		out = append(out, v)
-	}
-	return out, rows.Err()
-}
-
-type FindingSubmission struct {
-	ID              int64     `json:"id"`
-	FindingID       int64     `json:"finding_id"`
-	ReportVersionID *int64    `json:"report_version_id,omitempty"`
-	Platform        string    `json:"platform"`
-	ExternalID      string    `json:"external_id,omitempty"`
-	Status          string    `json:"status"`
-	BountyAmount    float64   `json:"bounty_amount"`
-	BountyCurrency  string    `json:"bounty_currency"`
-	Notes           string    `json:"notes,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at"`
-}
-
-func (d *DB) AddFindingSubmission(ctx context.Context, s *FindingSubmission) error {
-	if s == nil || s.FindingID <= 0 {
-		return errors.New("finding_id is required")
-	}
-	if strings.TrimSpace(s.BountyCurrency) == "" {
-		s.BountyCurrency = "CNY"
-	}
-	if strings.TrimSpace(s.Status) == "" {
-		s.Status = "submitted"
-	}
-	return d.QueryRowContext(ctx, `
-INSERT INTO finding_submissions(finding_id, report_version_id, platform, external_id, status, bounty_amount, bounty_currency, notes)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, updated_at`,
-		s.FindingID, s.ReportVersionID, s.Platform, s.ExternalID, s.Status, s.BountyAmount, s.BountyCurrency, s.Notes).
-		Scan(&s.ID, &s.UpdatedAt)
-}
-
-type FindingPlatformFeedback struct {
-	ID                 int64     `json:"id"`
-	FindingID          int64     `json:"finding_id"`
-	Kind               string    `json:"kind"`
-	Content            string    `json:"content"`
-	Status             string    `json:"status"` // unresolved | answered
-	ResponseVersionSeq int       `json:"response_version_seq"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
-}
-
-func (d *DB) AddFindingFeedback(ctx context.Context, fb *FindingPlatformFeedback) error {
-	if fb == nil || fb.FindingID <= 0 || strings.TrimSpace(fb.Content) == "" {
-		return errors.New("finding_id and content are required")
-	}
-	if strings.TrimSpace(fb.Kind) == "" {
-		fb.Kind = "general"
-	}
-	if strings.TrimSpace(fb.Status) == "" {
-		fb.Status = "unresolved"
-	}
-	return d.QueryRowContext(ctx, `
-INSERT INTO finding_platform_feedback(finding_id, kind, content, status, response_version_seq)
-VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at, updated_at`,
-		fb.FindingID, fb.Kind, fb.Content, fb.Status, fb.ResponseVersionSeq).
-		Scan(&fb.ID, &fb.CreatedAt, &fb.UpdatedAt)
-}
-
-func (d *DB) ListFindingFeedback(ctx context.Context, findingID int64) ([]FindingPlatformFeedback, error) {
-	rows, err := d.QueryContext(ctx, `
-SELECT id, finding_id, kind, content, status, response_version_seq, created_at, updated_at
-FROM finding_platform_feedback WHERE finding_id=$1 ORDER BY id DESC`, findingID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []FindingPlatformFeedback
-	for rows.Next() {
-		var fb FindingPlatformFeedback
-		if err := rows.Scan(&fb.ID, &fb.FindingID, &fb.Kind, &fb.Content, &fb.Status, &fb.ResponseVersionSeq, &fb.CreatedAt, &fb.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, fb)
-	}
-	return out, rows.Err()
-}
