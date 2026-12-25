@@ -1,13 +1,12 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
-import { api } from "@/lib/api";
+import { ChevronDown, ChevronRight } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -29,6 +28,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -95,45 +95,60 @@ export function NavMain({ items }: NavMainProps) {
     }
   })();
 
+  const normalizedPath = path.replace(/\/+$/, "") || "/";
+
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
-      return item.subItems.some((sub) => path.startsWith(sub.url));
+      return item.subItems.some((sub) => normalizedPath.startsWith(sub.url.replace(/\/+$/, "")));
     }
 
-    return path === item.url;
+    const target = item.url.replace(/\/+$/, "") || "/";
+    if (normalizedPath === target) return true;
+    // 子详情路由归属高亮（如任务详情页、漏洞详情页），同时避开同前缀平级项（如 /system/intercept vs /system/intercept/assets）。
+    if (target === "/function/tasks" || target === "/function/findings") {
+      return normalizedPath.startsWith(`${target}/`);
+    }
+    return false;
   };
 
   const isSubItemActive = (url: string) => {
-    return path === url;
+    return normalizedPath === (url.replace(/\/+$/, "") || "/");
   };
 
   const isSubmenuOpen = (item: NavMainParentItem) => {
-    return item.subItems.some((sub) => path.startsWith(sub.url));
+    return item.subItems.some((sub) => normalizedPath.startsWith(sub.url.replace(/\/+$/, "")));
   };
 
   return (
     <>
       {items.map((group) => (
-        <SidebarGroup key={group.id}>
-          {group.label && (
-            <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
-              {group.label}
-            </SidebarGroupLabel>
-          )}
-          <SidebarGroupContent>
-            <SidebarMenu>
-              {group.items.map((item) => (
-                <NavItem
-                  key={item.id}
-                  item={item}
-                  isItemActive={isItemActive}
-                  isSubItemActive={isSubItemActive}
-                  isSubmenuOpen={isSubmenuOpen}
-                />
-              ))}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
+        <Collapsible key={group.id} defaultOpen className="group/nav-group">
+          <SidebarGroup className="px-1.5 py-1.5 group-data-[collapsible=icon]:px-2">
+            {group.label && (
+              <CollapsibleTrigger asChild>
+                <SidebarGroupLabel className="mb-1 h-7 cursor-pointer select-none gap-1 px-1.5 font-medium text-muted-foreground text-xs hover:text-sidebar-foreground group-data-[collapsible=icon]:pointer-events-none">
+                  <span>{group.label}</span>
+                  <ChevronDown className="size-3.5 transition-transform duration-200 group-data-[state=closed]/nav-group:-rotate-90" />
+                </SidebarGroupLabel>
+              </CollapsibleTrigger>
+            )}
+            <CollapsibleContent>
+              <SidebarGroupContent className="rounded-xl bg-white p-1.5 shadow-[0_1px_2px_rgba(28,25,23,0.04)] ring-1 ring-black/[0.04] dark:bg-card dark:ring-white/[0.06] group-data-[collapsible=icon]:rounded-none group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:shadow-none group-data-[collapsible=icon]:ring-0">
+                <SidebarMenu className="gap-0.5">
+                  {group.items.map((item) => (
+                    <NavItem
+                      key={item.id}
+                      item={item}
+                      isItemActive={isItemActive}
+                      isSubItemActive={isSubItemActive}
+                      isSubmenuOpen={isSubmenuOpen}
+                    />
+                  ))}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </CollapsibleContent>
+          </SidebarGroup>
+        </Collapsible>
       ))}
     </>
   );
@@ -171,11 +186,18 @@ function InterceptPendingBadge() {
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
-    poll();
-    const t = setInterval(poll, 5000);
-    return () => { live = false; clearInterval(t); };
+    void poll();
+    const t = setInterval(() => {
+      void poll();
+    }, 5000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
   }, []);
   if (count === 0) return null;
   return (
@@ -188,7 +210,13 @@ function InterceptPendingBadge() {
 function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
+      <SidebarMenuButton
+        asChild
+        aria-disabled={item.disabled}
+        tooltip={item.title}
+        isActive={isActive}
+        className="h-9 gap-2.5 rounded-lg px-2.5 text-[13.5px] text-sidebar-foreground/90 hover:bg-secondary/80 hover:text-sidebar-foreground data-[active=true]:bg-sidebar-accent data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground [&_svg]:size-[18px] [&_svg]:text-sidebar-foreground/80 data-[active=true]:[&_svg]:text-sidebar-accent-foreground"
+      >
         <Link
           prefetch={false}
           href={item.url}

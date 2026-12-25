@@ -2,7 +2,7 @@
 
 - **当前开发基线**：双轨演进至 `design-v2.8`
   - 基线分支 `fix/v2.6-hardening-and-cleanup`（`design-v2.8.0-6a2f16b`）：补齐 6 项纯 Go 核心能力（审批冻结墙钟、不可伪造 `artifact_id`/`traffic_id` 溯源、探索图 6 项治理、一手证据透视 `peek_intent_evidence` + 盲点破局官、宿主机共享 15,452 篇离线知识库 + `cmd/kb-sync` + 秒级索引、确认漏洞动态脱敏经验沉淀）
-  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.12`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 12 轮精益化改造与全仓复查：
+  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.13`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 13 轮精益化改造与前端品牌升级：
     - `CHG-008`：懒加载 SRC 工具补齐 + 同资产 PG 实时投影交接；
     - `CHG-009`：OOS 禁测域名过滤 + `cvss_evaluate` 自动落库 + Reporter 强制评分与精炼规范；
     - `CHG-010`：彻底删除意图互斥锁实现 100% 全并发无锁调度、删除 `workpad`/`playbook`/`subtask`、取消静态磁盘 `briefs/` 收口为纯 PG 实时投影；
@@ -14,7 +14,8 @@
     - `CHG-016`：按负责人指令将 MITM 录包收口为纯平台静默基础设施（`traffic_capture` 保持默认关闭，彻底移除 Worker 的 `workerTrafficBlock` 450 字注入）；精简 Reporter 提示词与触发词移除 `get_finding_traffic`/`evidence_version`/绑定流量仪式，聚焦真实证据 + CVSS 3.1 + 独立可运行 Python 复现 PoC；将 `diff_identity` 补收进 `identity` 懒加载子域，并移除无条件常驻 `workerSRCPrimitivesNote`（改为由 `BuildWorkerSRCWorkbenchIndex` 在任务实际配置密封身份/加签器等时条件注入，空时 0 字）；
     - `CHG-017`：按负责人指令从 `2c47b99~1` 完整恢复模型兜底审批体系（`intercept/jev`、Shell/Python/Sed 零执行 AST 脚本源码快照链与 `mvdan.cc/sh/v3`、`/api/intercept/judge*` 接口、前端 `JudgeCard` 与 `jev` Provider、以及 `WithReviewContext`/`WithPendingScripts` 全链路接线），同时严格保持 `CHG-014` 其余 4 项清理、`CHG-015` 离线 CVE 移除与 `CHG-016` 静默 MITM/PoC 报告改造不变（非测试 Go 代码 `113,905` 行）；
     - `CHG-018`：按负责人指令移除企业级 SRC 模板/冻结契约/Fail-Closed 脱敏/DOCX/交接包（删除 `report/{docx,handoff,redact,rules,templates,src_report_test}.go`）与 SRC 平台提交/复审反馈台账（移除 `finding_report_versions`/`finding_submissions`/`finding_platform_feedback` 3 张表、10 条 API 与前端 `FindingSrcDeliveryPanel` 面板），漏洞详情页仅在「概览」保留 CVSS 3.1 评分展示与内联重算；同步修复 10 分钟实跑暴露的 3 个 Bug：① Pi 桥接与 `fireToolCalls` 双重守卫禁止失败/被拒 `report_finding` 误触 Reporter；② `UpdateFindingCVSS` 按 FIRST CVSS 3.1 自动校准 `findings.severity` 及节点危级；③ `finding_dedup_hint.go` 修复 `evidence` JSON 对象解析并升级跨语言同主机+同端点软去重（非测试 Go 代码 `112,615` 行、Schema 降至 `69` 表）；
-    - `CHG-019`：按负责人指令拆分收口前端 5 合 1 `SRC 工作台` 外壳（删除 1,315 行 `src-workbench-tab.tsx`），将有用能力以白话命名归位到自然入口：① 顶栏 `SRC 工作台` 升级为直达的 **`身份与加签`**（`identities-tab.tsx`，无二级嵌套，兼容旧 `?tab=src-workbench` 与 SSE 焦点自动映射）；② **`测试资产`** 内新增轻量三切换（`资产列表` / `导入与接口` / `持续监控`，拆分为 `assets-import-panel.tsx` 与 `assets-monitor-panel.tsx`，同步修正 `ConnectorManifest` 字段类型匹配后端 JSON）；③ **`总览`** 新增默认折叠「测试偏好与技术备注」与严格条件浮现的「接口契约实测进度」（0/0 时零像素隐藏，消除双重覆盖率冲突）；④ **`报告`** 新增 `uncleaned > 0` 脏对象条件提醒条与一键恢复/豁免；下线重复「协议探测实验室」与空账本 UI，后端全部 API、69 张表与 Worker 懒加载 SRC 工具 100% 保持不变。
+    - `CHG-019`：按负责人指令拆分收口前端 5 合 1 `SRC 工作台` 外壳（删除 1,315 行 `src-workbench-tab.tsx`），将有用能力以白话命名归位到自然入口：① 顶栏 `SRC 工作台` 升级为直达的 **`身份与加签`**（`identities-tab.tsx`，无二级嵌套，兼容旧 `?tab=src-workbench` 与 SSE 焦点自动映射）；② **`测试资产`** 内新增轻量三切换（`资产列表` / `导入与接口` / `持续监控`，拆分为 `assets-import-panel.tsx` 与 `assets-monitor-panel.tsx`，同步修正 `ConnectorManifest` 字段类型匹配后端 JSON）；③ **`总览`** 新增默认折叠「测试偏好与技术备注」与严格条件浮现的「接口契约实测进度」（0/0 时零像素隐藏，消除双重覆盖率冲突）；④ **`报告`** 新增 `uncleaned > 0` 脏对象条件提醒条与一键恢复/豁免；下线重复「协议探测实验室」与空账本 UI，后端全部 API、69 张表与 Worker 懒加载 SRC 工具 100% 保持不变；
+    - `CHG-020`：按负责人拍板完成前端品牌升级为 **`执徐 · ZHIXU`** 与「玄墨朱砂」统一视觉体系：① 自绘「伏蛰出隙」几何徽标与玄墨圆形头像（`zhixu-logo.tsx`、`logo.svg`/`logo.png`/`icon.svg`）；② 左右画布与卡片层级彻底统一（浅色 `#f5f5f4` 石灰底 + `#ffffff` 悬浮白卡 + `#e6e4e0` 细边框；深色 `#121215` 玄墨底 + `#19191d` 悬浮卡）；③ 侧边栏升级为可折叠「功能」「系统」白色圆角卡 + 全套 23 项自绘玄墨朱砂双色 SVG 图标（`zhixu-nav-icons.tsx`，激活态单点亮 `#c84b31` 朱砂红）；④ 重构深玄墨 `/login` 与 `/setup` 品牌页（`auth-brand-panel.tsx`），底层登录认证与 JWT `sub` 100% 向下兼容 `ARTEX`。
 - **最后更新**：2026-12-25
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -26,9 +27,9 @@
 |---|---|---|
 | Go 静态检查与竞态测试 | `已通过测试` | `go mod tidy && go vet ./...` 0 警告；全新 PG 库上全仓 `go test -p 1 -race -count=1 ./...` **19/19 有测试包全绿**（`agent` 22.6s、`db` 20.5s、`evidence` 5.3s、`intercept` 3.4s、`intercept/jev` 1.7s、`server` 89.7s、`traffic` 8.2s、`vault` 2.8s，0 failures，0 data races） |
 | 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `69/69` 张表 0 幽灵表；`24/24` 披露工具 0 幽灵名；`finding_report_versions`/`finding_submissions`/`finding_platform_feedback`、DOCX/交接包与 `FindingSrcDeliveryPanel` 0 残留 |
-| WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 35/35 静态页全绿通过（任务详情页已拆壳归位为「身份与加签」+「测试资产」三视图 + 总览折叠偏好/条件契约进度 + 报告脏对象条件提醒；`SrcWorkbenchTab` 0 残留）并同步至 `server/webui/dist` |
-| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go vet ./...` 0 警告；`CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.12'` 成功（63M）；临时 PG 库实机启动验证 `/`、`/function/tasks/detail/` 均 HTTP `200`、`/api/health` `{"ok":true}`、`SIGTERM` 退出码 `0` |
-| 远端实例升级部署 | `v2.8.11 已运行；v2.8.12 待热更` | 蓝旭服务器（`lanxu-cf`）：`18919` 运行 `design-v2.8.0-6a2f16b`，`18929` 运行 `design-v2.8.11-56542ef`；`design-v2.8.12` 前端收口待负责人确认后按需热更 |
+| WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 34/34 静态页全绿通过（含 `/icon.svg` 与「执徐 · ZHIXU」玄墨朱砂统一视觉、23 项专属侧栏图标与重构登录/初始化页）并同步至 `server/webui/dist` |
+| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go vet ./...` 0 警告；`CGO_ENABLED=0 go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.13'` 成功（63M）；实机启动验证 `/`、`/login/` 均 HTTP `200`、`/api/health` `{"ok":true}` |
+| 远端实例升级部署 | `v2.8.13 已部署至 18929` | 蓝旭服务器（`lanxu-cf`）：`18919` 保持在跑不受打扰，`18929`（`bterx-v28-src.service`）已热更至 `design-v2.8.13`（「执徐 · ZHIXU」前端与 `v2.8.12` 收口同步上线） |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）
