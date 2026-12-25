@@ -158,3 +158,66 @@ func TestRecordFactAndReportFindingEnforceArtifactAndTrafficVerification(t *test
 		t.Fatalf("record_fact schema missing traffic_ids")
 	}
 }
+
+func TestArtifactRegistryPersistsAcrossResumeAndRejectsTamperedManifest(t *testing.T) {
+	SetArtifactSealKey([]byte("test-host-seal-key-32-bytes-0001"))
+	t.Cleanup(func() { SetArtifactSealKey(nil) })
+
+	runDir := t.TempDir()
+	reg1 := NewArtifactRegistry(runDir)
+	rec1, ok := reg1.Register("bash", "HTTP/1.1 200 OK\n{\"secret\":\"demo\"}", "", false)
+	if !ok {
+		t.Fatal("failed to register rec1")
+	}
+	spillDir := filepath.Join(runDir, ".tool-results")
+	if err := os.MkdirAll(spillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spillRel := ".tool-results/1798001-bash-c2.md"
+	if err := os.WriteFile(filepath.Join(runDir, spillRel), []byte("spilled scan output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec2, ok := reg1.Register("bash", "preview", spillRel, false)
+	if !ok {
+		t.Fatal("failed to register rec2")
+	}
+
+	// Simulate Worker resume after proxy pause or server hot-restart in same runDir.
+	reg2 := NewArtifactRegistry(runDir)
+	got, err := reg2.VerifyIDs([]string{rec1.ID, rec2.ID, spillRel})
+	if err != nil || len(got) != 3 {
+		t.Fatalf("resumed registry failed to verify prior artifacts: got=%+v err=%v", got, err)
+	}
+	// Newly registered artifacts must continue sequence numbers without colliding.
+	rec3, ok := reg2.Register("bash", "follow-up check", "", false)
+	if !ok || !strings.HasPrefix(rec3.ID, "art-0003-") {
+		t.Fatalf("expected resumed seq art-0003-*, got ok=%v rec=%+v", ok, rec3)
+	}
+
+	// Copying manifest into a different runDir must fail HMAC/runDir validation.
+	otherDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(otherDir, ".artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(runDir, ".artifacts", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, ".artifacts", "manifest.json"), manifestBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regOther := NewArtifactRegistry(otherDir)
+	if _, err := regOther.VerifyIDs([]string{rec1.ID}); err == nil {
+		t.Fatal("copied manifest from another runDir must be rejected")
+	}
+
+	// Tampering with manifest.json on disk must cause HMAC rejection.
+	tampered := strings.Replace(string(manifestBytes), `"bash"`, `"forged"`, 1)
+	if err := os.WriteFile(filepath.Join(runDir, ".artifacts", "manifest.json"), []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regTampered := NewArtifactRegistry(runDir)
+	if _, err := regTampered.VerifyIDs([]string{rec1.ID}); err == nil {
+		t.Fatal("tampered sealed manifest must be rejected")
+	}
+}

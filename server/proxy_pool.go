@@ -688,16 +688,24 @@ func (m *Manager) activateProxyID(id, reason string) error {
 }
 
 func (s *Server) handleProxyPoolFailure(cause error) bool {
+	handled, _ := s.handleProxyPoolFailureWithProbe(cause)
+	return handled
+}
+
+func (s *Server) handleProxyPoolFailureWithProbe(cause error) (handled bool, probedFailed bool) {
 	if s == nil || s.m == nil || s.m.proxyPool == nil || !isGlobalProxyDialFailure(cause) {
-		return false
+		return false, false
+	}
+	if len(s.m.proxyPoolEntries()) == 0 {
+		return false, false
 	}
 	cur := strings.TrimSpace(s.m.GlobalProxy())
 	if cur == "" {
-		return false
+		return false, false
 	}
 	res := s.runProxyProbe(serverContext(s), cur, "", s.m.egressProbes(), proxyPoolProbeTimeout)
 	if res.OK {
-		return false
+		return true, false // proxy is actually healthy; do not pause tasks
 	}
 	_, _, onFailure, _ := s.m.proxyRotateConfig()
 	s.proxyPoolTickMu.Lock()
@@ -713,7 +721,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 	if currentChanged {
 		s.m.proxyPool.mu.Unlock()
 		s.proxyPoolTickMu.Unlock()
-		return true
+		return true, false
 	}
 	if onFailure {
 		if id := s.m.selectHealthyLocked(active); id != "" && id != active {
@@ -721,7 +729,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 				s.m.proxyPool.mu.Unlock()
 				s.proxyPoolTickMu.Unlock()
 				s.proxyReconnectSuccess()
-				return true
+				return true, false
 			}
 		}
 	}
@@ -731,7 +739,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 	}
 	s.m.proxyPool.mu.Unlock()
 	s.proxyPoolTickMu.Unlock()
-	return false
+	return false, true
 }
 
 func (s *Server) pauseAllProxyTasks(cause error) {

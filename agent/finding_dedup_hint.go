@@ -4,16 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
 
 var (
-	reFindingIPv4        = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b`)
-	reFindingHost        = regexp.MustCompile(`(?i)\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{2,5})?\b`)
-	reFindingEndpoint    = regexp.MustCompile(`(?i)(/[a-z0-9._~-]{2,}(?:/[a-z0-9._~-]{2,}){0,4})`)
-	reFindingRelEndpoint = regexp.MustCompile(`(?i)(?:^|[\s"'(\[])((?:[a-z][a-z0-9._-]{1,32})/(?:[a-z][a-z0-9._-]{1,32})(?:/[a-z0-9._-]{1,32}){0,2})\b`)
+	reFindingIPv4          = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b`)
+	reFindingHost          = regexp.MustCompile(`(?i)\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{2,5})?\b`)
+	reFindingURLSchemeHost = regexp.MustCompile(`(?i)(?:https?:)?//[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?`)
+	reFindingEndpoint      = regexp.MustCompile(`(?i)(/[a-z0-9._~-]{2,}(?:/[a-z0-9._~-]{2,}){0,4})`)
+	reFindingRelEndpoint   = regexp.MustCompile(`(?i)(?:^|[\s"'(\[])((?:[a-z][a-z0-9._-]{1,32})/(?:[a-z][a-z0-9._-]{1,32})(?:/[a-z0-9._-]{1,32}){0,2})\b`)
 )
 
 var nonHostExts = map[string]bool{
@@ -90,12 +92,15 @@ func extractFindingOriginSignals(text string) (ips map[string]bool, hosts map[st
 		}
 		hosts[h] = true
 	}
-	for _, m := range reFindingEndpoint.FindAllStringSubmatch(text, 24) {
+	// Strip URL scheme+host prefixes before endpoint extraction so "https://host:port"
+	// never leaks "/host" as a bogus endpoint while keeping any trailing "/path".
+	epText := reFindingURLSchemeHost.ReplaceAllString(text, " ")
+	for _, m := range reFindingEndpoint.FindAllStringSubmatch(epText, 24) {
 		if ep := normalizeFindingEndpoint(m[1]); ep != "" {
 			endpoints[ep] = true
 		}
 	}
-	for _, m := range reFindingRelEndpoint.FindAllStringSubmatch(text, 16) {
+	for _, m := range reFindingRelEndpoint.FindAllStringSubmatch(epText, 16) {
 		cand := strings.ToLower(m[1])
 		// Skip common MIME types like application/json, text/html, multipart/form-data.
 		if strings.HasPrefix(cand, "application/") || strings.HasPrefix(cand, "text/") || strings.HasPrefix(cand, "image/") || strings.HasPrefix(cand, "multipart/") {
@@ -168,19 +173,19 @@ func (t *ToolSet) detectSameOriginFindingHint(newNodeID int64, vulnClass, summar
 		oEv := extractEvidencePayloadText(p.Evidence)
 		oIPs, oHosts, oEPs := extractFindingOriginSignals(p.Name + "\n" + p.Summary + "\n" + oEv)
 		var sharedIP, sharedHost, sharedEP string
-		for ip := range curIPs {
+		for _, ip := range sortedSignalKeys(curIPs) {
 			if oIPs[ip] {
 				sharedIP = ip
 				break
 			}
 		}
-		for h := range curHosts {
+		for _, h := range sortedSignalKeys(curHosts) {
 			if oHosts[h] {
 				sharedHost = h
 				break
 			}
 		}
-		for ep := range curEPs {
+		for _, ep := range sortedSignalKeys(curEPs) {
 			if oEPs[ep] {
 				sharedEP = ep
 				break
@@ -206,13 +211,22 @@ func (t *ToolSet) detectSameOriginFindingHint(newNodeID int64, vulnClass, summar
 	if len(matchedIDs) == 0 {
 		return ""
 	}
-	clues := make([]string, 0, len(matchedClues))
-	for c := range matchedClues {
-		clues = append(clues, c)
-	}
+	clues := sortedSignalKeys(matchedClues)
 	idParts := make([]string, 0, len(matchedIDs))
 	for _, id := range matchedIDs {
 		idParts = append(idParts, fmt.Sprintf("#%d", id))
 	}
 	return fmt.Sprintf("检测到本任务已有疑似同源/同端点漏洞（%s，重合线索：%s）。若属于同一主机同接口根因（或多个别名指向同一源站），请勿拆成多条重复报洞，改为合并说明。", strings.Join(idParts, "/"), strings.Join(clues, ", "))
+}
+
+func sortedSignalKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

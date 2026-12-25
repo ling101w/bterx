@@ -498,3 +498,51 @@ func TestProxyReconnectSettingsSuccessGuardsGenerationZero(t *testing.T) {
 		t.Fatalf("generation-zero stale settings success wiped state: before=%+v after=%+v", before, after)
 	}
 }
+
+func TestHandleProxyFailureDebouncesTransientHiccup(t *testing.T) {
+	m := proxyTestManager(t)
+	task, err := m.CreateTask("proxy debounce", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	s := newAdmissionTestServer(m, nil)
+	s.ctx = context.Background()
+	s.proxyReconnect.mu.Lock()
+	s.proxyReconnect.wake = make(chan struct{}, 1)
+	s.proxyReconnect.mu.Unlock()
+	m.SetTaskControlMutex(&s.concMu)
+	m.globalProxy = "http://proxy.invalid"
+	s.proxyConfirmDelay = -1 // instant debounce for unit test
+
+	// 1st probe fails (transient hiccup), 2nd confirmation probe succeeds -> must NOT pause.
+	calls := 0
+	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
+		calls++
+		if calls == 1 {
+			return egressProbeResult{OK: false, Error: "transient timeout"}
+		}
+		return egressProbeResult{OK: true, ExitIP: "1.2.3.4"}
+	}
+	s.handleProxyFailure(task.ID, errors.New("proxyconnect tcp: i/o timeout"))
+	if calls != 2 {
+		t.Fatalf("expected 2 confirmation probes on transient failure, got %d", calls)
+	}
+	if st := task.lifecycleSnapshot(); st.Paused || st.PauseReason == "paused_by_proxy" {
+		t.Fatalf("transient 1-shot hiccup must not pause task: %+v", st)
+	}
+
+	// Both probes fail -> genuinely down -> MUST pause task.
+	calls = 0
+	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
+		calls++
+		return egressProbeResult{OK: false, Error: "proxy down"}
+	}
+	s.handleProxyFailure(task.ID, errors.New("proxyconnect tcp: connection refused"))
+	if calls != 2 {
+		t.Fatalf("expected 2 probes before pausing, got %d", calls)
+	}
+	if st := task.lifecycleSnapshot(); !st.Paused || st.PauseReason != "paused_by_proxy" {
+		t.Fatalf("persistent proxy failure must pause task: %+v", st)
+	}
+}

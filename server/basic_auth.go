@@ -88,6 +88,15 @@ func (s *Server) basicAuthSigningKey() []byte {
 	return m.Sum(nil)
 }
 
+// deriveArtifactSealKey derives a domain-separated host-only HMAC key from the
+// server's jwtKey so Worker artifact manifests survive resume without trusting
+// Worker-writable files.
+func deriveArtifactSealKey(jwtKey []byte) []byte {
+	m := hmac.New(sha256.New, jwtKey)
+	m.Write([]byte("artex/artifact-manifest/v1"))
+	return m.Sum(nil)
+}
+
 func (s *Server) validBasicAuthCookie(r *http.Request, cfg basicAuthConfig) bool {
 	cookie, err := r.Cookie(basicAuthCookie)
 	if err != nil || cfg.Revision == "" {

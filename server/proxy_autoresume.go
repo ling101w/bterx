@@ -20,6 +20,7 @@ const (
 	settingProxyReconnectInterval = "proxy_reconnect_interval_seconds"
 	defaultProxyReconnectMax      = 5
 	defaultProxyReconnectInterval = 30
+	defaultProxyConfirmDelay      = 2500 * time.Millisecond
 )
 
 // isProxyFailure is used for LLM/planner errors, where the error has no trusted
@@ -140,14 +141,49 @@ func (s *Server) runProxyProbe(ctx context.Context, proxyRaw, caPEMPath string, 
 	return probeEgress(ctx, proxyRaw, caPEMPath, probes, timeout)
 }
 
+// confirmProxyDown probes proxyRaw up to twice separated by a short debounce
+// gap so a single transient upstream timeout or probe-site 520 does not kill
+// active Workers. When alreadyFailedOnce is true (e.g. handleProxyPoolFailure
+// just ran the initial probe), it sleeps the debounce gap and runs the single
+// confirmation probe. Returns true only when two consecutive probes fail.
+func (s *Server) confirmProxyDown(ctx context.Context, proxyRaw string, timeout time.Duration, alreadyFailedOnce bool) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !alreadyFailedOnce {
+		if probe := s.runProxyProbe(ctx, proxyRaw, "", s.m.egressProbes(), timeout); probe.OK {
+			return false
+		}
+	}
+	delay := defaultProxyConfirmDelay
+	if s != nil && s.proxyConfirmDelay != 0 {
+		if s.proxyConfirmDelay < 0 {
+			delay = 0
+		} else {
+			delay = s.proxyConfirmDelay
+		}
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	return !s.runProxyProbe(ctx, proxyRaw, "", s.m.egressProbes(), timeout).OK
+}
+
 func (s *Server) handleProxyFailure(taskID string, cause error) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if s.handleProxyPoolFailure(cause) {
+	handled, failedOnce := s.handleProxyPoolFailureWithProbe(cause)
+	if handled {
 		return
 	}
-	if probe := s.runProxyProbe(s.ctx, s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	if !s.confirmProxyDown(serverContext(s), s.m.GlobalProxy(), 10*time.Second, failedOnce) {
 		return
 	}
 	s.pauseProxyTask(taskID, cause)
@@ -194,15 +230,16 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 }
 
 func (s *Server) handleProxyTrafficFailure(cause error) {
-	if s.handleProxyPoolFailure(cause) {
+	handled, failedOnce := s.handleProxyPoolFailureWithProbe(cause)
+	if handled {
 		return
 	}
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	// Confirm the saved global proxy itself before pausing. MITM RequestError can
-	// also represent a target-side failure, and those must not pause a task.
-	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	// Confirm the saved global proxy itself with debounced double-probe before
+	// pausing so target-side or 1-shot upstream hiccups do not thrash Workers.
+	if !s.confirmProxyDown(serverContext(s), s.m.GlobalProxy(), 10*time.Second, failedOnce) {
 		return
 	}
 	for _, t := range s.m.List() {
@@ -215,13 +252,14 @@ func (s *Server) handleProxyTrafficFailure(cause error) {
 }
 
 func (s *Server) handleProxyToolFailure(ctx context.Context, cause error) {
-	if s.handleProxyPoolFailure(cause) {
+	handled, failedOnce := s.handleProxyPoolFailureWithProbe(cause)
+	if handled {
 		return
 	}
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	if !s.confirmProxyDown(serverContext(s), s.m.GlobalProxy(), 10*time.Second, failedOnce) {
 		return
 	}
 	if info := agent.RunInfoFrom(ctx); info.TaskID > 0 {

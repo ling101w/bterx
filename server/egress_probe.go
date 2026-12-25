@@ -29,9 +29,13 @@ import (
 const settingEgressProbeURL = "egress_probe_url"
 
 // defaultEgressProbes 按顺序尝试，第一个成功即停；自定义地址为空时使用。
+// 包含多家不同 CDN/云厂的纯文本与 JSON 回显端点，避免单一探测站（如 Cloudflare 520）
+// 在共享代理出口上触发误判。
 var defaultEgressProbes = []string{
 	"https://api.ipify.org?format=json", // 返回 {"ip":"1.2.3.4"}
 	"https://ifconfig.me/ip",            // 返回纯文本 1.2.3.4
+	"https://checkip.amazonaws.com",     // AWS 公共回显，纯文本 IP
+	"https://icanhazip.com",             // 备用纯文本 IP
 }
 
 func (m *Manager) EgressProbeURL() string {

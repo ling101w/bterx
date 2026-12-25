@@ -1,22 +1,101 @@
 package agent
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	maxArtifactRecords     = 512
-	maxArtifactInlineBytes = 64 << 10 // 64 KiB persisted per non-spilled tool result
+	maxArtifactRecords      = 512
+	maxArtifactInlineBytes  = 64 << 10 // 64 KiB persisted per non-spilled tool result
+	artifactManifestRelPath = ".artifacts/manifest.json"
 )
+
+var (
+	artifactSealMu  sync.RWMutex
+	artifactSealKey []byte
+)
+
+// SetArtifactSealKey configures the host-only HMAC key used to sign per-intent
+// artifact manifests so resumed Workers reload prior host-issued artifact_ids
+// without allowing Workers to forge or copy manifest files.
+func SetArtifactSealKey(key []byte) {
+	artifactSealMu.Lock()
+	defer artifactSealMu.Unlock()
+	if len(key) == 0 {
+		artifactSealKey = nil
+		return
+	}
+	cp := make([]byte, len(key))
+	copy(cp, key)
+	artifactSealKey = cp
+}
+
+func currentArtifactSealKey() []byte {
+	artifactSealMu.RLock()
+	defer artifactSealMu.RUnlock()
+	if len(artifactSealKey) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(artifactSealKey))
+	copy(cp, artifactSealKey)
+	return cp
+}
+
+type persistedArtifactManifest struct {
+	Version int              `json:"version"`
+	RunDir  string           `json:"run_dir"`
+	Nonce   string           `json:"nonce"`
+	Seq     int              `json:"seq"`
+	Records []ArtifactRecord `json:"records"`
+	MAC     string           `json:"mac,omitempty"`
+}
+
+func computeArtifactManifestMAC(key []byte, m persistedArtifactManifest) string {
+	m.MAC = ""
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(raw)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func mintArtifactID(nonce [16]byte, seq int, toolName, hashHex string) string {
+	idHash := sha256.New()
+	_, _ = idHash.Write(nonce[:])
+	_, _ = fmt.Fprintf(idHash, ":%d:%s:%s", seq, strings.ToLower(strings.TrimSpace(toolName)), hashHex)
+	idSuffix := hex.EncodeToString(idHash.Sum(nil))[:8]
+	return fmt.Sprintf("art-%04d-%s", seq, idSuffix)
+}
+
+func parseArtifactSeq(id string) (int, bool) {
+	if !strings.HasPrefix(id, "art-") {
+		return 0, false
+	}
+	rest := id[len("art-"):]
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest[:dash])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
 
 // ArtifactRecord is a host-minted, immutable provenance descriptor for one
 // real tool output produced inside the current Worker intent run.
@@ -46,7 +125,10 @@ type ArtifactRegistry struct {
 	okCount int
 }
 
-// NewArtifactRegistry creates a fresh per-intent registry anchored to runDir.
+// NewArtifactRegistry creates a per-intent registry anchored to runDir. When a
+// valid host-persisted manifest already exists in runDir (e.g. after a proxy
+// pause/resume or server hot-restart), prior artifact_ids are reloaded so
+// resumed transcripts can cite real evidence produced before the interruption.
 func NewArtifactRegistry(runDir string) *ArtifactRegistry {
 	r := &ArtifactRegistry{
 		runDir: strings.TrimSpace(runDir),
@@ -54,7 +136,141 @@ func NewArtifactRegistry(runDir string) *ArtifactRegistry {
 		byPath: make(map[string]string),
 	}
 	_, _ = rand.Read(r.nonce[:])
+	if r.runDir != "" {
+		r.loadPersistedLocked()
+	}
 	return r
+}
+
+func (r *ArtifactRegistry) manifestPath() string {
+	if r.runDir == "" {
+		return ""
+	}
+	return filepath.Join(r.runDir, filepath.FromSlash(artifactManifestRelPath))
+}
+
+func (r *ArtifactRegistry) loadPersistedLocked() {
+	path := r.manifestPath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var m persistedArtifactManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	if m.Version != 1 || filepath.Clean(m.RunDir) != filepath.Clean(r.runDir) {
+		return
+	}
+	nonceBytes, err := hex.DecodeString(strings.TrimSpace(m.Nonce))
+	if err != nil || len(nonceBytes) != len(r.nonce) {
+		return
+	}
+	if key := currentArtifactSealKey(); len(key) > 0 {
+		want := computeArtifactManifestMAC(key, m)
+		if m.MAC == "" || !hmac.Equal([]byte(strings.ToLower(strings.TrimSpace(m.MAC))), []byte(want)) {
+			return
+		}
+	}
+	var nonce [16]byte
+	copy(nonce[:], nonceBytes)
+
+	order := make([]string, 0, len(m.Records))
+	byID := make(map[string]ArtifactRecord, len(m.Records))
+	byPath := make(map[string]string, len(m.Records))
+	maxSeq := m.Seq
+	okCount := 0
+	for _, rec := range m.Records {
+		if rec.ID == "" || rec.Bytes <= 0 || len(rec.SHA256) != 64 || !ShouldTrackArtifactTool(rec.Tool) || IsSelfReportArtifact(rec.Path, rec.Tool) {
+			continue
+		}
+		recSeq, ok := parseArtifactSeq(rec.ID)
+		if !ok {
+			continue
+		}
+		if mintArtifactID(nonce, recSeq, rec.Tool, rec.SHA256) != rec.ID {
+			continue
+		}
+		if rec.Path != "" {
+			if _, cleanRel, ok := r.resolveWithinRunDir(rec.Path); ok {
+				rec.Path = cleanRel
+			} else {
+				continue
+			}
+		}
+		if _, dup := byID[rec.ID]; dup {
+			continue
+		}
+		if len(order) >= maxArtifactRecords {
+			evictID := order[0]
+			order = order[1:]
+			if old, exists := byID[evictID]; exists {
+				if old.Path != "" {
+					delete(byPath, old.Path)
+				}
+				delete(byID, evictID)
+			}
+		}
+		order = append(order, rec.ID)
+		byID[rec.ID] = rec
+		if rec.Path != "" {
+			byPath[rec.Path] = rec.ID
+		}
+		if !rec.IsError {
+			okCount++
+		}
+		if recSeq > maxSeq {
+			maxSeq = recSeq
+		}
+	}
+	if len(order) == 0 && maxSeq <= 0 {
+		return
+	}
+	r.nonce = nonce
+	r.seq = maxSeq
+	r.order = order
+	r.byID = byID
+	r.byPath = byPath
+	r.okCount = okCount
+}
+
+func (r *ArtifactRegistry) persistManifestLocked() {
+	path := r.manifestPath()
+	if path == "" {
+		return
+	}
+	records := make([]ArtifactRecord, 0, len(r.order))
+	for _, id := range r.order {
+		if rec, ok := r.byID[id]; ok {
+			records = append(records, rec)
+		}
+	}
+	m := persistedArtifactManifest{
+		Version: 1,
+		RunDir:  filepath.Clean(r.runDir),
+		Nonce:   hex.EncodeToString(r.nonce[:]),
+		Seq:     r.seq,
+		Records: records,
+	}
+	if key := currentArtifactSealKey(); len(key) > 0 {
+		m.MAC = computeArtifactManifestMAC(key, m)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 // ShouldTrackArtifactTool reports whether outputs from toolName should receive
@@ -119,11 +335,7 @@ func (r *ArtifactRegistry) Register(toolName, resultText, spillRelPath string, i
 
 	r.seq++
 	seq := r.seq
-	idHash := sha256.New()
-	_, _ = idHash.Write(r.nonce[:])
-	_, _ = fmt.Fprintf(idHash, ":%d:%s:%s", seq, strings.ToLower(strings.TrimSpace(toolName)), hashHex)
-	idSuffix := hex.EncodeToString(idHash.Sum(nil))[:8]
-	id := fmt.Sprintf("art-%04d-%s", seq, idSuffix)
+	id := mintArtifactID(r.nonce, seq, toolName, hashHex)
 
 	if relPath == "" && r.runDir != "" && len(inlineBytes) > 0 {
 		artDir := filepath.Join(r.runDir, ".artifacts")
@@ -162,6 +374,7 @@ func (r *ArtifactRegistry) Register(toolName, resultText, spillRelPath string, i
 	if !isError {
 		r.okCount++
 	}
+	r.persistManifestLocked()
 	return rec, true
 }
 

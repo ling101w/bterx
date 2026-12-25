@@ -218,7 +218,8 @@ type Server struct {
 	proxyPoolTickMu   sync.Mutex
 	// proxyProbe is injectable for deterministic reconnect race tests. Production
 	// servers leave it nil and use probeEgress directly.
-	proxyProbe       func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	proxyProbe        func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	proxyConfirmDelay time.Duration // debounce gap before confirming proxy failure (<0 = 0 in tests)
 	side             *sideQuestionState
 	workerContainers *agent.TaskContainerManager
 	verifierWG       sync.WaitGroup
@@ -262,6 +263,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
+	agent.SetArtifactSealKey(deriveArtifactSealKey(key))
 	if ctx == nil {
 		ctx = context.Background()
 	}
