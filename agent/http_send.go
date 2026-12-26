@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"zhixu/vault"
 	"github.com/Autumn-27/norma/permission"
@@ -332,12 +333,40 @@ func ExecuteManagedHTTPSend(
 		ReauthExhausted: reauthExhausted,
 	}
 	if len(lastRespBytes) <= httpSendInlineCap {
-		out.BodyText = vault.RedactSensitiveText(string(lastRespBytes), secretValues)
+		out.BodyText = vault.RedactSensitiveText(sanitizeUTF8Text(string(lastRespBytes)), secretValues)
 	} else {
 		out.BodyOmitted = true
-		out.BodyText = vault.RedactSensitiveText(string(lastRespBytes[:2048]), secretValues) + "\n...[truncated >32KiB; use traffic_blob to inspect full body]"
+		preview := truncateUTF8Bytes(lastRespBytes, 2048)
+		out.BodyText = vault.RedactSensitiveText(sanitizeUTF8Text(preview), secretValues) + "\n...[truncated >32KiB; use traffic_blob to inspect full body]"
 	}
 	return out, nil
+}
+
+func sanitizeUTF8Text(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "")
+}
+
+// truncateUTF8Bytes returns a prefix of b of at most maxBytes without splitting
+// a multi-byte UTF-8 rune at the cut boundary.
+func truncateUTF8Bytes(b []byte, maxBytes int) string {
+	if maxBytes <= 0 || len(b) == 0 {
+		return ""
+	}
+	if len(b) <= maxBytes {
+		return string(b)
+	}
+	cut := maxBytes
+	minCut := maxBytes - (utf8.UTFMax - 1)
+	if minCut < 0 {
+		minCut = 0
+	}
+	for cut > minCut && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	if !utf8.RuneStart(b[cut]) {
+		cut = maxBytes
+	}
+	return string(b[:cut])
 }
 
 func isRedirectCode(code int) bool {

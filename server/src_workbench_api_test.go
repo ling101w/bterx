@@ -102,27 +102,7 @@ func TestV28SRCWorkbenchEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("coverage audit: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Finding CVSS 3.1 (with severity auto-calibration) + Debug logs .tar.gz.
-	fid, err := ts.m.pg.AddFinding(task.ID, 0, "IDOR", "Order IDOR", "high", "summary", "ev", "worker", nil)
-	if err != nil {
-		t.Fatalf("AddFinding: %v", err)
-	}
-	fidStr := strconv.FormatInt(fid, 10)
-	rec = doJSON("POST", "/api/findings/"+fidStr+"/cvss", map[string]any{
-		"vector":       "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
-		"cwe_id":       "CWE-639",
-		"vulnclass":    "IDOR",
-		"route_or_url": "/api/v1/orders/123",
-		"param":        "id",
-		"status":       "confirmed",
-	})
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"base_score":6.5`) {
-		t.Fatalf("evaluate CVSS: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if updated, err := ts.m.pg.GetFinding(fid); err != nil || updated == nil || updated.Severity != "medium" || updated.CVSSScore == nil || *updated.CVSSScore != 6.5 {
-		t.Fatalf("expected CVSS 6.5 to calibrate severity to medium, got err=%v f=%+v", err, updated)
-	}
-
+	// 6. Debug logs .tar.gz.
 	rec = doJSON("GET", "/api/tasks/"+tid+"/debug-logs", nil)
 	if rec.Code != 200 || rec.Header().Get("X-Bterx-Export-Metadata") == "" {
 		t.Fatalf("debug logs export failed: code=%d", rec.Code)

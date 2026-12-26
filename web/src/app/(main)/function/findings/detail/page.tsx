@@ -21,13 +21,11 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { srcWorkbenchApi } from "@/lib/src-workbench-api";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, FindingTrafficDetail, Severity } from "@/lib/types";
 
@@ -78,10 +76,6 @@ function FindingDetailInner() {
   const [autoChatOpen, setAutoChatOpen] = React.useState(false);
   const [reportChatOpen, setReportChatOpen] = React.useState(false);
   const [trafficDetails, setTrafficDetails] = React.useState<FindingTrafficDetail[]>([]);
-  const [cvssOpen, setCvssOpen] = React.useState(false);
-  const [cvssVectorInput, setCvssVectorInput] = React.useState("");
-  const [cweInput, setCweInput] = React.useState("");
-  const [cvssSaving, setCvssSaving] = React.useState(false);
   const title = finding?.name || finding?.vulnclass || "未分类";
 
   const load = React.useCallback(() => {
@@ -91,35 +85,10 @@ function FindingDetailInner() {
     }
     api
       .getFinding(id, contextTaskId || undefined)
-      .then((f) => {
-        setFinding(f);
-        if (f?.cvss_vector) setCvssVectorInput(f.cvss_vector);
-        if (f?.cwe_id) setCweInput(f.cwe_id);
-      })
+      .then((f) => setFinding(f))
       .catch(() => setFinding(null))
       .finally(() => setLoaded(true));
   }, [contextTaskId, id]);
-
-  const submitCvss = React.useCallback(async () => {
-    if (!finding || finding.inherited || cvssSaving) return;
-    const vec = cvssVectorInput.trim() || "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N";
-    setCvssSaving(true);
-    try {
-      const res = await srcWorkbenchApi.evaluateFindingCVSS(finding.id, {
-        vector: vec,
-        cwe_id: cweInput.trim(),
-        vulnclass: finding.vulnclass,
-        status: finding.status,
-      });
-      toast.success(`CVSS 3.1 已计算并保存：${res.cvss.base_score.toFixed(1)} (${res.cvss.base_severity})`);
-      setCvssOpen(false);
-      load();
-    } catch (e) {
-      toast.error("CVSS 评分失败：" + (e as Error).message);
-    } finally {
-      setCvssSaving(false);
-    }
-  }, [cvssSaving, cvssVectorInput, cweInput, finding, load]);
   React.useEffect(() => {
     load();
   }, [load]);
@@ -220,11 +189,6 @@ function FindingDetailInner() {
           <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
-          {finding.cvss_score != null ? (
-            <Badge variant="outline" className="font-mono text-xs tabular-nums" title={finding.cvss_vector || undefined}>
-              CVSS {finding.cvss_score.toFixed(1)}
-            </Badge>
-          ) : null}
           <StatusBadge domain="finding" value={finding.status} dot />
           <FindingVerificationBadge verification={finding.verification} />
           <Button variant="outline" size="sm" onClick={() => setAutoChatOpen(true)} title="在当前页面打开 Auto Agent 对话">
@@ -372,71 +336,6 @@ function FindingDetailInner() {
                         </SelectContent>
                       </Select>
                     )}
-                  </FieldRow>
-
-                  {/* CVSS 3.1 评分 */}
-                  <FieldRow label="CVSS 3.1">
-                    <div className="flex flex-col items-end gap-1.5">
-                      <div className="flex flex-wrap items-center justify-end gap-1.5">
-                        {finding.cvss_score != null ? (
-                          <Badge variant="secondary" className="font-mono text-xs tabular-nums">
-                            {finding.cvss_score.toFixed(1)}
-                          </Badge>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                        {finding.cwe_id ? (
-                          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{finding.cwe_id}</code>
-                        ) : null}
-                        {!finding.inherited ? (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-1.5 text-xs text-muted-foreground"
-                            onClick={() => setCvssOpen((v) => !v)}
-                          >
-                            {cvssOpen ? "收起" : finding.cvss_score != null ? "重算" : "评分"}
-                          </Button>
-                        ) : null}
-                      </div>
-                      {finding.cvss_vector ? (
-                        <div className="flex max-w-[16rem] items-center gap-1">
-                          <code
-                            className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-                            title={finding.cvss_vector}
-                          >
-                            {finding.cvss_vector}
-                          </code>
-                          <CopyButton text={finding.cvss_vector} successMessage="已复制 CVSS 向量" />
-                        </div>
-                      ) : null}
-                      {cvssOpen && !finding.inherited ? (
-                        <div className="mt-1 flex w-60 flex-col gap-1.5 rounded-md border bg-muted/30 p-2 text-left">
-                          <Input
-                            value={cvssVectorInput}
-                            onChange={(e) => setCvssVectorInput(e.target.value)}
-                            placeholder="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
-                            className="h-7 font-mono text-[11px]"
-                          />
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              value={cweInput}
-                              onChange={(e) => setCweInput(e.target.value)}
-                              placeholder="CWE-639 (可选)"
-                              className="h-7 font-mono text-[11px]"
-                            />
-                            <Button
-                              size="sm"
-                              className="h-7 shrink-0 px-2.5 text-xs"
-                              disabled={cvssSaving}
-                              onClick={() => void submitCvss()}
-                            >
-                              {cvssSaving ? "计算中…" : "保存"}
-                            </Button>
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
                   </FieldRow>
 
                   {/* 处理状态 */}

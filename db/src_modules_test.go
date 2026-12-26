@@ -22,34 +22,7 @@ func TestV28SRCModulesStoreLifecycle(t *testing.T) {
 	}
 	defer d.DeleteTask(task.ID)
 
-	// 1. Cross-task strong-signature dedup + CVSS update.
-	f1, err := d.AddFinding(task.ID, 0, "IDOR", "Order Leak A", "high", "summary", "ev", "worker", nil)
-	if err != nil {
-		t.Fatalf("AddFinding 1: %v", err)
-	}
-	f2, err := d.AddFinding(task.ID, 0, "IDOR", "Order Leak B", "high", "summary", "ev", "worker", nil)
-	if err != nil {
-		t.Fatalf("AddFinding 2: %v", err)
-	}
-	sig := ComputeStrongFindingSignature("IDOR", "https://api.example.com/v1/orders/12345/items/550e8400-e29b-41d4-a716-446655440000", "id")
-	if sig != "idor|/v1/orders/{int}/items/{uuid}|id" {
-		t.Fatalf("unexpected strong signature: %q", sig)
-	}
-	if err := d.UpdateFindingCVSS(ctx, f1, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 6.5, map[string]string{"AV": "net"}, "CWE-639", sig); err != nil {
-		t.Fatalf("UpdateFindingCVSS: %v", err)
-	}
-	if gotF1, err := d.GetFinding(f1); err != nil || gotF1 == nil || gotF1.Severity != SeverityMedium || gotF1.CVSSScore == nil || *gotF1.CVSSScore != 6.5 || gotF1.CWEID != "CWE-639" {
-		t.Fatalf("expected CVSS 6.5 to auto-calibrate severity high->medium and populate fields, got err=%v f=%+v", err, gotF1)
-	}
-	if err := d.UpdateFindingCVSS(ctx, f2, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 6.5, nil, "CWE-639", sig); err != nil {
-		t.Fatalf("UpdateFindingCVSS 2: %v", err)
-	}
-	cols, err := d.FindStrongSignatureCollisions(ctx, sig, f2, 10)
-	if err != nil || len(cols) != 1 || cols[0].FindingID != f1 {
-		t.Fatalf("expected collision with f1=%d, got err=%v cols=%+v", f1, err, cols)
-	}
-
-	// 2. Coverage audit (imported traffic cannot mark verified + low_denominator_warning).
+	// 1. Coverage audit (imported traffic cannot mark verified + low_denominator_warning).
 	impItem := &CoverageItem{
 		TaskID:        task.ID,
 		Method:        "POST",

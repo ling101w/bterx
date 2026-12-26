@@ -271,9 +271,9 @@ func truncateProxyError(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := maskSecrets(err.Error())
-	if len(s) > 240 {
-		return s[:240] + "…"
+	s := sanitizePGUTF8(maskSecrets(err.Error()))
+	if r := []rune(s); len(r) > 240 {
+		return string(r[:240]) + "…"
 	}
 	return s
 }

@@ -18,7 +18,7 @@ flowchart LR
     RP --> FT
     RP --> VP["7 模式纯 Go 确定性验真器<br/>evidence/verifier.go"]
     RT --> VP
-    RP --> MD["FIRST CVSS 3.1 评分 + 独立 Python PoC / Markdown 报告<br/>evidence/cvss.go · report/"]
+    RP --> MD["独立 Python 3 复现 PoC / Markdown 报告<br/>report/ · finding_cases 折叠归组"]
     FV -. "confirmed 自动脱敏沉淀" .-> KB["knowledge/learned/<br/>通用机理卡 + KNOWLEDGE_INDEX.txt"]
 ```
 
@@ -34,10 +34,10 @@ flowchart LR
    - 专属绑定给下游 `reporter` / `retester`；
    - 支持 **7 种确定性验证模式**：`idor_triplet`、`cors`、`open_redirect`、`secret_leak`、`http_replay`、`boolean_blind`、`time_blind`；
    - 配套 **真并发竞态探测（`evidence/race_probe.go`）**：支持 `http1_last_byte_barrier` 与 `http2_single_conn_barrier` 同步屏障及 Body-only SHA-256 去噪聚类。
-4. **FIRST CVSS 3.1 评分自动落库与危级自动校准（`evidence/cvss.go` + `agent/src_tools.go`）**：
-   - `cvss_evaluate`（`NewCVSSEvaluateToolWithPG`）按 FIRST 精确整型 5 位小数 Roundup 计算、强制 8 项基础指标理由，并在传入 `finding_id`（兼容 `finding_node_id` 回退）时自动将 `cvss_vector`/`cvss_score`/`cvss_reasons`/`cwe_id`/`strong_signature` 持久化至 `findings` 表，**并按官方 CVSS 3.1 分段自动同步校准 `findings.severity` 与关联探索节点危级**，同时返回跨任务重洞碰撞预警；
-   - 漏洞详情页已移除冗余「SRC 交付与评分」Tab 及企业模板/冻结契约/DOCX/交接包/平台提交反馈台账，**CVSS 3.1 分数、向量与轻量评分入口直接集成在「概览」右侧状态区**；
-   - Reporter 默认提示词与触发消息强制写报告前先调用 `cvss_evaluate` 落库，聚焦真实证据、清晰复现步骤与独立可运行的 Python 3 复现 PoC。
+4. **报告撰写与漏洞文件夹折叠归组（`agent/promptcatalog.go` + `server/finding_cases.go`）**：
+   - 已彻底移除冗余 CVSS 3.1 评分体系（`cvss_evaluate` / `evidence/cvss.go` / `POST /api/findings/{id}/cvss`）与 `strong_signature` 强签名去重；
+   - 重复漏洞归组与界面折叠统一由 **`finding_cases`（漏洞文件夹）+ `finding_case_suggestions` + `agent/finding_dedup_hint.go`** 承担；
+   - Reporter 默认提示词与触发消息聚焦真实证据、结合目标真实架构边界的严重等级判断（低危/信息类精炼克制、禁套泛化最坏后果模板）、清晰分步复现与独立可运行的 Python 3 复现 PoC。
 5. **确认漏洞动态脱敏经验沉淀（`agent/kb_distill.go`）**：漏洞状态变为 `confirmed` 后，自动回溯探索图因果链并脱敏域名/IP/JWT/Cookie/Token，提炼 `scope: generic` 通用机理卡写入 `knowledge/learned/` 并刷新 `KNOWLEDGE_INDEX.txt`。
 6. **跨身份响应差异比对（`diff_identity` / `identity_diff`）**：既支持离线已录流量比对，也支持 v2.8 主动多密封身份重放与去噪 JSON 结构差分（`traffic/structural_diff.go`）。
 7. **可切换 MITM 全量录包与透明身份/加签脱敏 Hook**：默认开启全量 MITM 录包；`traffic/proxy_hooks.go` 支持 `X-Bterx-Identity` / `X-Bterx-Mutator` 透明注入并在归档与 FTS5 写入前完成敏感值脱敏。

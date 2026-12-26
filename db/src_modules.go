@@ -13,153 +13,7 @@ import (
 )
 
 // =====================================================================
-// 1. Finding CVSS / CWE / Cross-Task Strong-Signature Deduplication
-// =====================================================================
-
-var (
-	reSigUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reSigHex  = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	reSigInt  = regexp.MustCompile(`^[0-9]+$`)
-	reSigPref = regexp.MustCompile(`^([a-zA-Z]{2,12}_)[a-zA-Z0-9]{12,}$`)
-)
-
-// NormalizeRouteSignature folds dynamic path segments (digits, UUIDs, >=16 hex,
-// prefixed IDs) into canonical placeholders ({int}, {uuid}, {hex}, {prefix_id}).
-func NormalizeRouteSignature(rawURLOrPath string) string {
-	path := strings.TrimSpace(rawURLOrPath)
-	if u, err := url.Parse(path); err == nil && u.Path != "" {
-		path = u.Path
-	}
-	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
-		path = path[:idx]
-	}
-	segs := strings.Split(path, "/")
-	for i, s := range segs {
-		if s == "" {
-			continue
-		}
-		switch {
-		case reSigInt.MatchString(s):
-			segs[i] = "{int}"
-		case reSigUUID.MatchString(s):
-			segs[i] = "{uuid}"
-		case reSigHex.MatchString(s):
-			segs[i] = "{hex}"
-		case reSigPref.MatchString(s):
-			segs[i] = "{prefix_id}"
-		default:
-			segs[i] = strings.ToLower(s)
-		}
-	}
-	return strings.Join(segs, "/")
-}
-
-// ComputeStrongFindingSignature builds the deterministic cross-task dedup key
-// "{vuln_class}|{normalized_route}|{param}".
-func ComputeStrongFindingSignature(vulnClass, routeOrURL, param string) string {
-	vc := strings.ToLower(strings.TrimSpace(vulnClass))
-	rt := NormalizeRouteSignature(routeOrURL)
-	pm := strings.ToLower(strings.TrimSpace(param))
-	if vc == "" && rt == "" {
-		return ""
-	}
-	return vc + "|" + rt + "|" + pm
-}
-
-// CVSSSeverityFromScore maps a FIRST CVSS 3.1 base score onto findings.severity.
-func CVSSSeverityFromScore(score float64) string {
-	switch {
-	case score >= 9.0:
-		return SeverityCritical
-	case score >= 7.0:
-		return SeverityHigh
-	case score >= 4.0:
-		return SeverityMedium
-	default:
-		return SeverityLow
-	}
-}
-
-// UpdateFindingCVSS persists deterministic CVSS 3.1 + CWE + strong signature onto
-// findings and automatically aligns findings.severity (and its linked exploration
-// node payload severity) with the official FIRST CVSS 3.1 rating so severity badges
-// never contradict the computed CVSS score.
-func (d *DB) UpdateFindingCVSS(ctx context.Context, findingID int64, vector string, score float64, reasons map[string]string, cweID, strongSig string) error {
-	rJSON, _ := json.Marshal(reasons)
-	if len(rJSON) == 0 || string(rJSON) == "null" {
-		rJSON = []byte("{}")
-	}
-	calibrated := ""
-	if strings.TrimSpace(vector) != "" {
-		calibrated = CVSSSeverityFromScore(score)
-	}
-	var nodeID sql.NullInt64
-	err := d.QueryRowContext(ctx, `
-UPDATE findings
-SET cvss_vector=$2, cvss_score=$3, cvss_reasons=$4,
-    cwe_id=CASE WHEN $5<>'' THEN $5 ELSE cwe_id END,
-    strong_signature=CASE WHEN $6<>'' THEN $6 ELSE strong_signature END,
-    severity=CASE WHEN $7<>'' THEN $7 ELSE severity END
-WHERE id=$1
-RETURNING node_id`, findingID, strings.TrimSpace(vector), score, string(rJSON), strings.TrimSpace(cweID), strings.TrimSpace(strongSig), calibrated).Scan(&nodeID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	if calibrated != "" && nodeID.Valid && nodeID.Int64 > 0 {
-		_, _ = d.ExecContext(ctx, `
-UPDATE exploration_nodes
-SET payload = jsonb_set(payload, '{severity}', to_jsonb($2::text), true)
-WHERE id=$1 AND kind='finding'`, nodeID.Int64, calibrated)
-	}
-	return nil
-}
-
-// StrongSignatureCollision represents a prior finding (in the same or another
-// task) with an exact strong signature match queued for dedup adjudication.
-type StrongSignatureCollision struct {
-	FindingID int64  `json:"finding_id"`
-	TaskID    int64  `json:"task_id"`
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name"`
-	Severity  string `json:"severity"`
-	Status    string `json:"status"`
-}
-
-// FindStrongSignatureCollisions returns prior non-false-positive findings
-// matching strongSig across tasks (excluding excludeFindingID).
-func (d *DB) FindStrongSignatureCollisions(ctx context.Context, strongSig string, excludeFindingID int64, limit int) ([]StrongSignatureCollision, error) {
-	strongSig = strings.TrimSpace(strongSig)
-	if strongSig == "" {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
-	}
-	rows, err := d.QueryContext(ctx, `
-SELECT id, COALESCE(task_id, 0), vulnclass, COALESCE(name, ''), severity, COALESCE(status, 'pending')
-FROM findings
-WHERE strong_signature = $1 AND id <> $2 AND COALESCE(status, 'pending') <> 'false_positive'
-ORDER BY id DESC LIMIT $3`, strongSig, excludeFindingID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []StrongSignatureCollision
-	for rows.Next() {
-		var c StrongSignatureCollision
-		if err := rows.Scan(&c.FindingID, &c.TaskID, &c.VulnClass, &c.Name, &c.Severity, &c.Status); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// =====================================================================
-// 2. Encrypted Identity Vault & Request Mutators
+// 1. Encrypted Identity Vault & Request Mutators
 // =====================================================================
 
 type TaskIdentityRow struct {
@@ -350,6 +204,45 @@ type CoverageAuditReport struct {
 	OpenBlockers         []TargetBlocker `json:"open_blockers,omitempty"`
 	CriticalUnresolved   []CoverageItem  `json:"critical_unresolved_items,omitempty"`
 	EpistemicGuardrail   string          `json:"verified_means"`
+}
+
+var (
+	reRouteUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reRouteHex  = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+	reRouteInt  = regexp.MustCompile(`^[0-9]+$`)
+	reRoutePref = regexp.MustCompile(`^([a-zA-Z]{2,12}_)[a-zA-Z0-9]{12,}$`)
+)
+
+// NormalizeRouteSignature folds dynamic path segments (digits, UUIDs, >=16 hex,
+// prefixed IDs) into canonical placeholders ({int}, {uuid}, {hex}, {prefix_id})
+// for coverage route templates.
+func NormalizeRouteSignature(rawURLOrPath string) string {
+	path := strings.TrimSpace(rawURLOrPath)
+	if u, err := url.Parse(path); err == nil && u.Path != "" {
+		path = u.Path
+	}
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	segs := strings.Split(path, "/")
+	for i, s := range segs {
+		if s == "" {
+			continue
+		}
+		switch {
+		case reRouteInt.MatchString(s):
+			segs[i] = "{int}"
+		case reRouteUUID.MatchString(s):
+			segs[i] = "{uuid}"
+		case reRouteHex.MatchString(s):
+			segs[i] = "{hex}"
+		case reRoutePref.MatchString(s):
+			segs[i] = "{prefix_id}"
+		default:
+			segs[i] = strings.ToLower(s)
+		}
+	}
+	return strings.Join(segs, "/")
 }
 
 // UpsertCoverageItem persists a coverage item, enforcing the INV-008 epistemic

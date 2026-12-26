@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -31,5 +32,19 @@ func TestTruncateUTF8RunesPreservesValidUTF8ForPG(t *testing.T) {
 	clean := truncateUTF8Runes(dirty, 80)
 	if !utf8.ValidString(clean) || strings.ContainsRune(clean, 0) {
 		t.Fatalf("dirty string was not sanitized cleanly: %q (%x)", clean, []byte(clean))
+	}
+}
+
+func TestTruncateProxyErrorPreservesValidUTF8(t *testing.T) {
+	raw := strings.Repeat("p", 239) + "，代理连接失败\x00" + string([]byte{0xe4, 0xb8}) + strings.Repeat("中文", 40)
+	got := truncateProxyError(errors.New(raw))
+	if !utf8.ValidString(got) || strings.ContainsRune(got, 0) {
+		t.Fatalf("truncateProxyError produced invalid/NUL UTF-8: %q (%x)", got, []byte(got))
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("expected ellipsis suffix, got %q", got)
+	}
+	if n := len([]rune(got)); n != 241 {
+		t.Fatalf("expected 240 runes + ellipsis (241), got %d", n)
 	}
 }

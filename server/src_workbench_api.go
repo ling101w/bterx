@@ -58,10 +58,7 @@ func (s *Server) registerV28SRCWorkbenchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/project-memory", s.v28GetProjectMemory)
 	mux.HandleFunc("POST /api/project-memory", s.v28SaveProjectMemory)
 
-	// 5. CVSS 3.1 Deterministic Scoring
-	mux.HandleFunc("POST /api/findings/{id}/cvss", s.v28EvaluateFindingCVSS)
-
-	// 6. Continuous ASM Monitors, Bidirectional Workbench Focus Sync & Scrubbed Debug Log Export
+	// 5. Continuous ASM Monitors, Bidirectional Workbench Focus Sync & Scrubbed Debug Log Export
 	mux.HandleFunc("GET /api/tasks/{id}/monitors", s.v28ListMonitors)
 	mux.HandleFunc("POST /api/tasks/{id}/monitors", s.v28CreateMonitor)
 	mux.HandleFunc("POST /api/tasks/{id}/monitors/{mid}/run", s.v28RunMonitor)
@@ -912,48 +909,7 @@ func (s *Server) v28SaveProjectMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, mem)
 }
 
-// --- 5. CVSS 3.1 Deterministic Scoring ---
-
-func (s *Server) v28EvaluateFindingCVSS(w http.ResponseWriter, r *http.Request) {
-	findingID, err := parsePathTaskID(r)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	var req struct {
-		evidence.CVSSInput
-		CWEID      string `json:"cwe_id"`
-		VulnClass  string `json:"vulnclass"`
-		RouteOrURL string `json:"route_or_url"`
-		Param      string `json:"param"`
-		Status     string `json:"status"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	res, err := evidence.EvaluateCVSS31(req.CVSSInput)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	sig := db.ComputeStrongFindingSignature(req.VulnClass, req.RouteOrURL, req.Param)
-	if err := s.m.pg.UpdateFindingCVSS(r.Context(), findingID, res.Vector, res.BaseScore, res.MetricReasons, req.CWEID, sig); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	collisions, _ := s.m.pg.FindStrongSignatureCollisions(r.Context(), sig, findingID, 10)
-	eff := evidence.EffectiveSeverityCap(res.BaseScore, req.Status)
-	writeJSON(w, 200, map[string]any{
-		"cvss":                res,
-		"calibrated_severity": db.CVSSSeverityFromScore(res.BaseScore),
-		"effective_severity":  eff,
-		"strong_signature":    sig,
-		"cross_task_dups":     collisions,
-	})
-}
-
-// --- 6. Continuous Monitors, Bidirectional Focus Sync & Scrubbed Debug Logs ---
+// --- 5. Continuous Monitors, Bidirectional Focus Sync & Scrubbed Debug Logs ---
 
 func (s *Server) v28ListMonitors(w http.ResponseWriter, r *http.Request) {
 	taskID, err := parsePathTaskID(r)

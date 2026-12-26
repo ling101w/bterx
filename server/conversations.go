@@ -776,7 +776,7 @@ func normalizeReporterTriggerMessage(message string) string {
 // launched run re-pumps on completion (runAndPump) to fill the freed slot. Caller
 // holds queueMu.
 func (s *Server) pumpLocked(agentKey string) {
-	if s.ctx.Err() != nil {
+	if s.triggerClosed || s.ctx.Err() != nil {
 		return
 	}
 	cfg := s.triggerCfg[agentKey]
@@ -791,6 +791,7 @@ func (s *Server) pumpLocked(agentKey string) {
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
 		item := s.nextTriggerRun(agentKey, cfg)
 		s.triggerActive[agentKey]++
+		s.triggerWG.Add(1)
 		go s.runAndPump(agentKey, item)
 	}
 }
@@ -798,6 +799,7 @@ func (s *Server) pumpLocked(agentKey string) {
 // runAndPump runs one fire to completion, then decrements the active counter and
 // re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
 func (s *Server) runAndPump(agentKey string, item triggeredRun) {
+	defer s.triggerWG.Done()
 	s.runTriggeredRun(item)
 	s.queueMu.Lock()
 	s.triggerActive[agentKey]--
@@ -962,6 +964,9 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
+	if s.ctx.Err() != nil {
+		return
+	}
 	pg := s.m.pg
 	var c *db.Conversation
 	var err error

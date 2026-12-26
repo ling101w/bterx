@@ -343,8 +343,9 @@ func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
 	// don't sleep. Serial tests never overlap the parallel batch, so this is safe.
 	defer withZeroRetryBackoff()()
 	tests := []string{
+		"openai: status 400: bad request",
+		"openai: status 422: unprocessable entity",
 		"openai: status 429: rate limit exceeded",
-		"openai: status 401: invalid api key",
 		"openai: status 500: internal server error",
 		"dial tcp: network is unreachable",
 	}
@@ -712,4 +713,108 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
 	}
+}
+
+func TestTaskLLMFailoverOn401And403AccountRestriction(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	cases := []struct {
+		name string
+		err  string
+	}{
+		{
+			name: "401 invalid api key",
+			err:  "openai: status 401: invalid api key",
+		},
+		{
+			name: "403 workbuddy account restricted 11140",
+			err:  `anthropic: status 403: {"code":11140,"message":"当前账号存在异常行为，已限制使用"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			first := &scriptedLLMProvider{err: errors.New(tc.err)}
+			second := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "backup-ok"}}}
+			active := int64(11)
+			exhausted := 0
+			hooks := taskLLMStreamHooks{
+				current: func() (taskLLMSelection, error) {
+					if active == 11 {
+						return taskLLMSelection{profileID: 11, provider: first}, nil
+					}
+					return taskLLMSelection{profileID: 22, provider: second}, nil
+				},
+				exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+					exhausted++
+					active = 22
+					next := active
+					return db.TaskLLMTransition{PreviousProfileID: 11, NextProfileID: &next, Advanced: true}, nil
+				},
+			}
+			events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+			if err != nil || len(events) != 1 || events[0].Text != "backup-ok" {
+				t.Fatalf("expected failover to backup: events=%+v err=%v", events, err)
+			}
+			if first.calls != 1 || second.calls != 1 || exhausted != 1 {
+				t.Fatalf("expected zero same-provider retry and 1 failover: first=%d second=%d exhausted=%d", first.calls, second.calls, exhausted)
+			}
+		})
+
+		t.Run("complete/"+tc.name, func(t *testing.T) {
+			first := &scriptedLLMProvider{err: errors.New(tc.err)}
+			second := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "complete-backup-ok"}}}
+			active := int64(11)
+			hooks := taskLLMStreamHooks{
+				current: func() (taskLLMSelection, error) {
+					if active == 11 {
+						return taskLLMSelection{profileID: 11, provider: first}, nil
+					}
+					return taskLLMSelection{profileID: 22, provider: second}, nil
+				},
+				exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+					active = 22
+					next := active
+					return db.TaskLLMTransition{PreviousProfileID: 11, NextProfileID: &next, Advanced: true}, nil
+				},
+			}
+			msg, _, _, err := completeTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks)
+			if err != nil || msg.Text() != "complete-backup-ok" {
+				t.Fatalf("completeTaskLLM failover failed: text=%q err=%v", msg.Text(), err)
+			}
+			if first.calls != 1 || second.calls != 1 {
+				t.Fatalf("expected 1 call each without retry storm: first=%d second=%d", first.calls, second.calls)
+			}
+		})
+	}
+
+	t.Run("fastFallbackProvider falls back on 403/401 but not 400", func(t *testing.T) {
+		restrictedFast := &scriptedLLMProvider{err: errors.New(`status 403: {"code":11140,"message":"account has been restricted"}`)}
+		fallback := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "planner-fallback"}}}
+		p := &fastFallbackProvider{
+			fast:     func() (llm.Provider, string) { return restrictedFast, "fast" },
+			fallback: fallback,
+		}
+		msg, _, _, err := p.Complete(context.Background(), llm.CompletionRequest{})
+		if err != nil || msg.Text() != "planner-fallback" {
+			t.Fatalf("fastFallbackProvider.Complete failed to fall back: text=%q err=%v", msg.Text(), err)
+		}
+		events, err := collectTaskLLMStream(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil || len(events) != 1 || events[0].Text != "planner-fallback" {
+			t.Fatalf("fastFallbackProvider.Stream failed to fall back: events=%+v err=%v", events, err)
+		}
+
+		badReqFast := &scriptedLLMProvider{err: errors.New("openai: status 400: bad request")}
+		fallback2 := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "should-not-run"}}}
+		p2 := &fastFallbackProvider{
+			fast:     func() (llm.Provider, string) { return badReqFast, "fast" },
+			fallback: fallback2,
+		}
+		if _, _, _, err := p2.Complete(context.Background(), llm.CompletionRequest{}); err == nil || !strings.Contains(err.Error(), "status 400") {
+			t.Fatalf("expected 400 passthrough, got %v", err)
+		}
+		if fallback2.calls != 0 {
+			t.Fatalf("fallback should not run on 400, calls=%d", fallback2.calls)
+		}
+	})
 }

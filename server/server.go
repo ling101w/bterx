@@ -170,6 +170,8 @@ type Server struct {
 	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy); a
 	// restart drops pending fires — the scheduler re-fires from watermarks next tick.
 	queueMu       sync.Mutex
+	triggerClosed bool
+	triggerWG     sync.WaitGroup
 	triggerQ      map[string][]triggeredRun
 	triggerActive map[string]int
 	triggerCfg    map[string]triggerBehavior
@@ -472,6 +474,9 @@ func (s *Server) Close() {
 	if s.cancel != nil {
 		s.cancel(agent.AbortShutdown)
 	}
+	s.queueMu.Lock()
+	s.triggerClosed = true
+	s.queueMu.Unlock()
 	if s.engine != nil {
 		s.engine.StopAll()
 	}
@@ -479,6 +484,7 @@ func (s *Server) Close() {
 		s.workerContainers.CloseAll(context.Background())
 	}
 	s.verifierWG.Wait()
+	s.triggerWG.Wait()
 	s.monitorWG.Wait()
 	s.proxyPoolWG.Wait()
 	s.cleanupWG.Wait()

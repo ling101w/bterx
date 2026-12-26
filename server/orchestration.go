@@ -42,7 +42,6 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, agent.NewCVSSEvaluateToolWithPG(s.m.pg))
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
@@ -517,7 +516,6 @@ func (s *Server) seedOrchestrationTools() {
 	autoAndReporter := json.RawMessage(`["auto","reporter"]`)
 	reporterOnly := json.RawMessage(`["reporter"]`)
 	trafficReaderAgents := json.RawMessage(`["auto","reporter","worker","planner","mainagent","pentest"]`)
-	cvssAgents := json.RawMessage(`["worker","mainagent","reporter","retester"]`)
 	retesterOnly := json.RawMessage(`["retester"]`)
 
 	liveKeys := make([]string, 0, 96)
@@ -566,13 +564,6 @@ func (s *Server) seedOrchestrationTools() {
 			log.Printf("[tools] sync %s failed: %v", t.Name(), err)
 		}
 		liveKeys = append(liveKeys, t.Name())
-	}
-	cvssTool := agent.NewCVSSEvaluateTool()
-	if cvssSchema, err := json.Marshal(cvssTool.InputSchema()); err == nil {
-		if err := pg.SyncSystemTool(cvssTool.Name(), cvssTool.Description(), cvssSchema, cvssAgents); err != nil {
-			log.Printf("[tools] sync %s failed: %v", cvssTool.Name(), err)
-		}
-		liveKeys = append(liveKeys, cvssTool.Name())
 	}
 	for _, t := range s.findingRetestTools() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -662,8 +653,14 @@ func (s *Server) retireLegacyAgents() {
 	}
 }
 
-// reporterToolCallMessage 聚焦真实证据、CVSS 评分与独立可运行 Python 复现 PoC，不再要求 Reporter 查/绑流量库。
-const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
+// reporterToolCallMessage 聚焦真实证据、实测严重等级与独立可运行 Python 复现 PoC，不再要求 Reporter 查/绑流量库或计算 CVSS。
+const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_node_id（探索节点 ID），" +
+	"先用 get_task_node_detail(task_id, id=finding_node_id) 读取完整证据并按需查阅任务执行轨迹（无需查流量库或绑定流量）。" +
+	"若为低危/信息类保持报告精炼，严禁套用与目标架构不符的泛化最坏后果模板。" +
+	"报告必须包含清晰的复现步骤与可直接独立运行的 Python 3 复现 PoC 脚本。" +
+	"最后调用 update_finding_report(finding_id=finding_node_id, report) 保存。不要和独立漏洞 finding_id 混用。"
+
+const reporterToolCallMessageV4 = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID），" +
 	"先用 get_task_node_detail(task_id, id=finding_node_id) 读取完整证据并按需查阅任务执行轨迹（无需查流量库或绑定流量）。" +
 	"撰写报告前务必调用一次 cvss_evaluate(finding_id=finding_id, vector, metric_reasons, evidence_status, cwe_id, vuln_class, route, param) 计算并持久化 FIRST CVSS 3.1 评分与向量（若为低危/信息类保持报告精炼、禁套与目标架构不符的泛化最坏后果模板）。" +
 	"报告必须包含清晰的复现步骤与可直接独立运行的 Python 3 复现 PoC 脚本。" +
@@ -697,7 +694,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		if !t.OnToolCall || t.ToolCallMessage == reporterToolCallMessage {
 			continue
 		}
-		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || t.ToolCallMessage == reporterToolCallMessageV3 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
+		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || t.ToolCallMessage == reporterToolCallMessageV3 || t.ToolCallMessage == reporterToolCallMessageV4 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
 			t.ToolCallMessage = reporterToolCallMessage
 			if err := s.m.pg.UpdateTrigger(t); err != nil {
 				log.Printf("[reporter] sync trigger %d failed: %v", t.ID, err)

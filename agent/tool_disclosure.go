@@ -99,8 +99,6 @@ func SubdomainForTool(name string) (domain string, desc string) {
 		return "coverage-objects", "细粒度攻击面覆盖率审计、环境阻塞项记录与活体业务测试对象互斥租约/清理账本"
 	case "project_memory_read", "project_memory_save", "record_asset_note":
 		return "memory-intel", "跨任务企业/项目长期记忆与单任务资产备注写入（仅作查证参考，遵守 INV-008）"
-	case "cvss_evaluate":
-		return "reports-retest", "确定性 FIRST CVSS 3.1 评分与持久化"
 	default:
 		return "", ""
 	}
@@ -147,7 +145,7 @@ func (g *ToolDisclosureGateway) discoverTool() actool.CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"domain": map[string]any{"type": "string", "description": "可选：指定子域名（如 traffic-exploit / identity / surface-ingest / coverage-objects / memory-intel / reports-retest）"},
+				"domain": map[string]any{"type": "string", "description": "可选：指定子域名（如 traffic-exploit / identity / surface-ingest / coverage-objects / memory-intel）"},
 				"query":  map[string]any{"type": "string", "description": "可选：按名称或描述关键字搜索工具"},
 				"tools":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：按精确工具名列表获取 Schema"},
 			},

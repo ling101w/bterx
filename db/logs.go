@@ -2,8 +2,13 @@ package db
 
 import (
 	"context"
+	"strings"
 	"time"
 )
+
+func sanitizePGText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "")
+}
 
 // DBLog is one persisted backend log row from the server_logs table.
 type DBLog struct {
@@ -19,7 +24,7 @@ func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	var id int64
 	err := d.QueryRowContext(context.Background(),
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
-		level, tag, text,
+		sanitizePGText(level), sanitizePGText(tag), sanitizePGText(text),
 	).Scan(&id)
 	return id, err
 }

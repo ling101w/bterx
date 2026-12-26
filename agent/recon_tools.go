@@ -245,8 +245,8 @@ func extractCompactHeadersAndCookies(h http.Header) (map[string]string, []string
 	out := make(map[string]string)
 	for _, k := range reconInterestingHeaderKeys {
 		if v := strings.TrimSpace(h.Get(k)); v != "" {
-			if len(v) > 200 {
-				v = v[:200] + "…"
+			if r := []rune(v); len(r) > 200 {
+				v = string(r[:200]) + "…"
 			}
 			out[k] = v
 		}
@@ -671,7 +671,7 @@ func workerAvailableCLIHintWithSRC(workDir string, inContainer, hasSRCTools bool
 		builtinDesc += ", kb_query(离线知识库检索)"
 	}
 	if hasSRCTools {
-		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/WS-SSE探测/真并发竞态/OpenAPI-GraphQL-gRPC差分/覆盖率/脏对象租约/长期记忆/CVSS3.1)"
+		builtinDesc += ", bterx_tools_discover/bterx_tools_call(按需展开扩展 SRC 工具：密封多身份对比/动态加签/托管发包/WS-SSE探测/真并发竞态/OpenAPI-GraphQL-gRPC差分/覆盖率/脏对象租约/长期记忆)"
 	}
 	parts = append(parts, builtinDesc)
 	return "\n**工具箱速览**：" + strings.Join(parts, "；") + "。"

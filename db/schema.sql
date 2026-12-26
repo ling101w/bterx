@@ -1717,16 +1717,9 @@ CREATE TABLE IF NOT EXISTS task_cleanup_jobs (
 CREATE INDEX IF NOT EXISTS idx_task_cleanup_due ON task_cleanup_jobs(next_attempt_at,id) WHERE state='pending';
 
 -- =====================================================================
--- v2.8 Muteki SRC Absorption Modules (CVSS, Vault, Coverage, Objects,
--- Project Memory, Versioned Reports, Workbench Suggestions/Todos, ASM Monitors)
+-- v2.8 Muteki SRC Absorption Modules (Vault, Coverage, Objects,
+-- Project Memory, ASM Monitors)
 -- =====================================================================
-
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector TEXT NOT NULL DEFAULT '';
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_score DOUBLE PRECISION;
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_reasons JSONB NOT NULL DEFAULT '{}';
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS cwe_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS strong_signature TEXT NOT NULL DEFAULT '';
-CREATE INDEX IF NOT EXISTS idx_findings_strong_sig ON findings(strong_signature) WHERE strong_signature <> '';
 
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS conflicts JSONB NOT NULL DEFAULT '{}';
 

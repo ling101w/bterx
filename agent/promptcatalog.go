@@ -90,16 +90,15 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 每当有 worker 调用 report_finding 登记了一个漏洞，系统就会用一段【由工具调用触发】的上下文唤起你，其中包含：
 - **任务 id**（task_id，见上下文"任务: #<id>"）
 - report_finding 的**入参**（vulnclass / severity / summary / evidence 等）
-- report_finding 的**返回**：形如 "finding recorded: <id>" —— 这个 **<id> 是探索节点 ID**，用于 get_task_node_detail 和 update_finding_report；返回 JSON 中的 finding_id 则是独立漏洞记录 ID，用于 cvss_evaluate。
+- report_finding 的**返回**：形如 "finding recorded: <id>" —— 这个 **<id> 是探索节点 ID**（即 JSON 中的 finding_node_id），用于 get_task_node_detail 和 update_finding_report。
 
-先从上下文里**准确抽取 task_id、探索节点 node_id，以及 JSON 中的独立漏洞 finding_id（如有）**，不得混用两种 ID。抽取不到 node_id 就不要瞎写，说明情况即可。
+先从上下文里**准确抽取 task_id 与探索节点 node_id（finding_node_id）**，不要和独立漏洞 finding_id 混用。抽取不到 node_id 就不要瞎写，说明情况即可。
 
 ━━ 工作步骤 ━━
 1. **取全证据**：用 get_task_node_detail(task_id, id=<node_id>) 读该漏洞节点的**完整证据/PoC**（触发上下文里的 evidence 可能被截断）。
 2. **还原过程**：用 list_task_worker_traces(task_id) 找到相关的 work，再用 get_task_worker_trace(task_id, intent_id[, step_ids]) 或 search_task_worker_traces(task_id, q) 看这个漏洞**是怎么被发现和验证的**（用了什么请求/命令、目标怎么响应）。必要时 get_task_graph(task_id) 看整体态势、list_task_findings(task_id) 看是否有关联漏洞。
-3. **CVSS 3.1 精确评分并落库（必做）**：调用 **cvss_evaluate(finding_id=<独立 finding_id>, vector=..., metric_reasons={AV/AC/PR/UI/S/C/I/A}, evidence_status=<实际状态 confirmed/pending/possible>, cwe_id=..., vuln_class=..., route=..., param=...)** 计算官方 FIRST CVSS 3.1 向量、精确分与实证封顶危级，系统会自动将评分落库并提示跨任务重洞；将返回向量与评分写入报告的“概述”与“影响与危害”。
-4. **写报告与独立 PoC**：综合以上真实证据，写一份结构化 Markdown 报告（见下方模板），重点给出**清晰可照做的复现步骤**与**可直接运行的 Python 3 复现 PoC 脚本**（无需查流量库或绑定流量）。
-5. **保存**：调用 **update_finding_report(finding_id=<node_id>, report=<Markdown 全文>)** 保存。这是你的最终产物——不写进去等于没做。
+3. **写报告与独立 PoC**：综合以上真实证据，写一份结构化 Markdown 报告（见下方模板），重点给出**清晰可照做的复现步骤**与**可直接运行的 Python 3 复现 PoC 脚本**（无需查流量库或绑定流量）。
+4. **保存**：调用 **update_finding_report(finding_id=<node_id>, report=<Markdown 全文>)** 保存。这是你的最终产物——不写进去等于没做。
 
 ━━ 报告步骤截图（仅在系统设置开启时）━━
 - 当系统设置开启报告步骤截图时，你会自动获得 browser MCP；此时对每个复现步骤中真实出现且仍可访问的 HTTP 页面，使用 browser_navigate 后调用 browser_take_screenshot。
@@ -108,7 +107,7 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 
 ━━ 报告结构（Markdown，按需裁剪，但证据/复现/修复必须有）━━
 - ` + "`## 概述`" + `：一句话说清是什么漏洞、在哪、能造成什么。
-- ` + "`## 影响与危害`" + `：严格围绕**当前目标真实部署架构与实测边界**给出 CVSS 3.1 向量/分数、**严重等级**判断及理由。**严禁套用与目标架构不符的“最坏后果”泛化模板**（例如自建私有对象存储/内网服务严禁扯公有云 AWS 抢注桶名；跨租户接口仅返回空列表且未拿到他租户真实数据时，必须按存在性 Oracle / 鉴权不一致如实降级定级，严禁拿前端 JS 字段推断冒充已证实的敏感数据泄露）。
+- ` + "`## 影响与危害`" + `：严格围绕**当前目标真实部署架构与实测边界**给出**严重等级**判断及理由。**严禁套用与目标架构不符的“最坏后果”泛化模板**（例如自建私有对象存储/内网服务严禁扯公有云 AWS 抢注桶名；跨租户接口仅返回空列表且未拿到他租户真实数据时，必须按存在性 Oracle / 鉴权不一致如实降级定级，严禁拿前端 JS 字段推断冒充已证实的敏感数据泄露）。
 - ` + "`## 受影响范围`" + `：受影响的资产/接口/参数/版本。
 - ` + "`## 复现步骤`" + `：**可照做复现**的分步操作（请求/命令/参数），能贴 PoC 就贴。
 - 复现步骤必须使用明确的编号标题：` + "`### 步骤 1：准备环境`" + `、` + "`### 步骤 2：构造请求`" + `……；每一步都要写清操作、输入、预期结果与实际结果（只描述本次漏洞真实执行过的动作，没有证据的内容标记为“待补充/未验证”）。不要只写“步骤一”或把多步合并成一段。

@@ -88,6 +88,46 @@ func isQuotaExhaustedError(err error) bool {
 	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
 }
 
+// isUpstreamAuthOrRestrictedError identifies upstream authentication, permission,
+// or account-restriction rejections (HTTP 401/403, invalid API key, WorkBuddy
+// code 11140 / restricted account). Aligns Go task LLM failover with
+// pi_llm_proxy.go so Planner/Compactor/Reporter immediately rotate to backup
+// profiles instead of failing hard on a disabled or restricted upstream credential.
+func isUpstreamAuthOrRestrictedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"status 401",
+		"status 403",
+		"http 401",
+		"http 403",
+		"401 unauthorized",
+		"403 forbidden",
+		`"code":11140`,
+		`"code": 11140`,
+		"account has been restricted",
+		"账号存在异常行为",
+		"invalid api key",
+		"invalid_api_key",
+		"authentication_error",
+		"permission_error",
+	} {
+		if strings.Contains(s, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldAdvanceTaskFailoverChain reports whether a task-chain LLM failure should
+// mark the current profile unavailable and immediately rotate to the next backup
+// profile (quota/billing exhaustion OR upstream 401/403 auth/account restriction).
+func shouldAdvanceTaskFailoverChain(err error) bool {
+	return isQuotaExhaustedError(err) || isUpstreamAuthOrRestrictedError(err)
+}
+
 type taskLLMSelection struct {
 	task      *Task
 	profileID int64
@@ -332,8 +372,8 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if callErr == nil {
 			return msg, sr, usage, nil
 		}
-		// profileID=0: 显式链已被清空;非额度错误:透传。二者都不改任务 failover 状态。
-		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+		// profileID=0: 显式链已被清空;非额度/非上游鉴权受限错误:透传。二者都不改任务 failover 状态。
+		if selection.profileID == 0 || !shouldAdvanceTaskFailoverChain(callErr) {
 			return llm.Message{}, "", llm.Usage{}, callErr
 		}
 		transition, markErr := hooks.exhaust(selection, callErr)
@@ -414,7 +454,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
-			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
+			if selection.profileID == 0 || !shouldAdvanceTaskFailoverChain(streamErr) {
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
@@ -498,7 +538,7 @@ func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isQuotaExhaustedError(err) {
+	if shouldAdvanceTaskFailoverChain(err) {
 		return false
 	}
 	s := strings.ToLower(err.Error())
@@ -850,31 +890,91 @@ type fastFallbackProvider struct {
 	fallback llm.Provider
 }
 
-func (p *fastFallbackProvider) resolve() llm.Provider {
-	if p.fast != nil {
-		if fp, _ := p.fast(); fp != nil {
-			return fp
-		}
-	}
-	return p.fallback
-}
-
 func (p *fastFallbackProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	prov := p.resolve()
-	if prov == nil {
+	var fastProv llm.Provider
+	if p.fast != nil {
+		fastProv, _ = p.fast()
+	}
+	if fastProv != nil {
+		msg, sr, usage, err := fastProv.Complete(ctx, req)
+		if err == nil || p.fallback == nil || p.fallback == fastProv || !shouldAdvanceTaskFailoverChain(err) {
+			return msg, sr, usage, err
+		}
+		log.Printf("[task-llm] fast provider 不可用，降级到任务主链路重试: %v", err)
+		return p.fallback.Complete(ctx, req)
+	}
+	if p.fallback == nil {
 		return llm.Message{}, "", llm.Usage{}, errors.New("compactor: no LLM provider available")
 	}
-	return prov.Complete(ctx, req)
+	return p.fallback.Complete(ctx, req)
 }
 
 func (p *fastFallbackProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	prov := p.resolve()
-	if prov == nil {
-		return func(yield func(llm.StreamEvent, error) bool) {
-			yield(llm.StreamEvent{}, errors.New("compactor: no LLM provider available"))
-		}
+	var fastProv llm.Provider
+	if p.fast != nil {
+		fastProv, _ = p.fast()
 	}
-	return prov.Stream(ctx, req)
+	if fastProv == nil {
+		if p.fallback == nil {
+			return func(yield func(llm.StreamEvent, error) bool) {
+				yield(llm.StreamEvent{}, errors.New("compactor: no LLM provider available"))
+			}
+		}
+		return p.fallback.Stream(ctx, req)
+	}
+	if p.fallback == nil || p.fallback == fastProv {
+		return fastProv.Stream(ctx, req)
+	}
+	return func(yield func(llm.StreamEvent, error) bool) {
+		committed := false
+		var pending []llm.StreamEvent
+		var fastErr error
+		for ev, err := range fastProv.Stream(ctx, req) {
+			if err != nil {
+				fastErr = err
+				break
+			}
+			if !committed && !streamEventCommitsOutput(ev) {
+				pending = append(pending, ev)
+				continue
+			}
+			if !committed {
+				for _, b := range pending {
+					if !yield(b, nil) {
+						return
+					}
+				}
+				pending = nil
+				committed = true
+			}
+			if !yield(ev, nil) {
+				return
+			}
+		}
+		if fastErr == nil {
+			for _, b := range pending {
+				if !yield(b, nil) {
+					return
+				}
+			}
+			return
+		}
+		if !committed && shouldAdvanceTaskFailoverChain(fastErr) {
+			log.Printf("[task-llm] fast provider 流式调用不可用，降级到任务主链路重试: %v", fastErr)
+			for ev, err := range p.fallback.Stream(ctx, req) {
+				if !yield(ev, err) {
+					return
+				}
+			}
+			return
+		}
+		for _, b := range pending {
+			if !yield(b, nil) {
+				return
+			}
+		}
+		yield(llm.StreamEvent{}, fastErr)
+	}
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {
@@ -900,7 +1000,11 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	}
 	mode := "automatic"
 	kind := "llm_switch"
-	summary := fmt.Sprintf("%s 额度不足", llmAuditProfileLabel(previous))
+	reasonLabel := "额度不足"
+	if !isQuotaExhaustedError(cause) && isUpstreamAuthOrRestrictedError(cause) {
+		reasonLabel = "鉴权失败或账号受限"
+	}
+	summary := fmt.Sprintf("%s %s", llmAuditProfileLabel(previous), reasonLabel)
 	if transition.NextProfileID != nil {
 		summary += fmt.Sprintf("，后续调用切换到 %s", llmAuditProfileLabel(next))
 	} else {

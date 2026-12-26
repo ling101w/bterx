@@ -355,33 +355,6 @@ export const srcWorkbenchApi = {
   downloadDebugLogs: (taskId: string) =>
     downloadBinary(`/tasks/${taskId}/debug-logs`, { method: "GET" }, `bterx-task-${taskId}-debug.tar.gz`),
 
-  // Finding CVSS 3.1 Scoring
-  evaluateFindingCVSS: (findingId: string, body: Record<string, unknown>) =>
-    http<{
-      cvss: {
-        vector: string;
-        base_score: number;
-        base_severity: string;
-        temporal_score: number;
-        environmental_score: number;
-        metric_reasons?: Record<string, string>;
-      };
-      calibrated_severity?: string;
-      effective_severity: {
-        assessed_score: number;
-        assessed_severity: string;
-        effective_score: number;
-        effective_severity: string;
-        confidence: string;
-        capped: boolean;
-      };
-      strong_signature: string;
-      cross_task_dups?: Array<{ finding_id: number; task_id: number; name: string; status: string }>;
-    }>(`/findings/${findingId}/cvss`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
   // Read-only Offline Knowledge Base Browser
   browseKnowledge: (params: { q?: string; bucket?: string; offset?: number; limit?: number }) => {
     const sp = new URLSearchParams();

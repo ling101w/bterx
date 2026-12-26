@@ -126,16 +126,17 @@ func (a *jsExtractAccumulator) addSecret(kind, raw, source string) {
 
 func maskSecretPreview(raw string) string {
 	s := strings.TrimSpace(raw)
+	r := []rune(s)
 	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "-----BEGIN") {
-		if len(s) > 120 {
-			return s[:120] + "…"
+		if len(r) > 120 {
+			return string(r[:120]) + "…"
 		}
 		return s
 	}
-	if len(s) <= 10 {
+	if len(r) <= 10 {
 		return s
 	}
-	return s[:6] + "…" + s[len(s)-4:]
+	return string(r[:6]) + "…" + string(r[len(r)-4:])
 }
 
 // NewJSExtractTool constructs a read-only static endpoint, GraphQL, sourcemap,
