@@ -19,7 +19,9 @@ import (
 
 const (
 	challengerDefaultMaxTurns   = 8
-	challengerDefaultTimeout    = 90 * time.Second
+	challengerDefaultTimeout    = 150 * time.Second
+	challengerWrapUpReserve     = 35 * time.Second
+	challengerDefaultMaxReads   = 8
 	challengerMaxOpenedIntents  = 2
 	ChallengerSupersedeToolName = "supersede_fact"
 	ChallengerOpenToolName      = "challenger_open_intent"
@@ -38,17 +40,19 @@ const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Bli
    - 确证为黑盒臆断或过宽阴性结论的 Fact / dead_end → 调 supersede_fact(node_id, reason) 将其淘汰（reason 写清原始输出矛盾点，同时保留其中仍有效的实测现象）；
    - 需要短平快实测判别的存疑 Fact → 调 challenge_fact(fact_id, reason, verification_goal)；
    - 调 challenger_open_intent 开启 **1~2 条** 跳出原假说框架的异构高优验证意图（必填 summary、coverage_key、expected_observable、stop_condition）；
-4. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图。`
+4. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图；
+5. 控制取证节奏：单次审计最多进行 2~3 轮（累计不超过 8 次）只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
 
 // Challenger performs bounded primary-evidence audits when exploration stalls
 // (barren_streak >= threshold), retiring poisoned assumptions and opening 1-2
 // orthogonal verification intents.
 type Challenger struct {
-	Provider    llm.Provider
-	Model       string
-	WorkDir     string
-	MaxTurns    int
-	MaxDuration time.Duration
+	Provider     llm.Provider
+	Model        string
+	WorkDir      string
+	MaxTurns     int
+	MaxDuration  time.Duration
+	MaxReadCalls int
 }
 
 // ChallengerResult summarizes mutations performed by one Blindspot Challenger pass.
@@ -84,8 +88,74 @@ func (c Challenger) Run(
 	tsx.SetTaskID(taskID)
 	tsx.SetTaskDir(taskDir)
 
+	maxTurns := c.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = challengerDefaultMaxTurns
+	}
+	maxDur := c.MaxDuration
+	if maxDur <= 0 {
+		maxDur = challengerDefaultTimeout
+	}
+	maxReads := c.MaxReadCalls
+	if maxReads <= 0 {
+		maxReads = challengerDefaultMaxReads
+	}
+
 	res := &ChallengerResult{}
-	var mu sync.Mutex
+	var (
+		mu        sync.Mutex
+		readCalls int
+		started   = time.Now()
+	)
+
+	// checkReadWrapUp transitions Challenger into a write-only wrap-up phase
+	// once either the read-call budget is reached or only challengerWrapUpReserve
+	// remains on the wall clock, preventing Challenger from spending its entire
+	// timeout reading evidence without committing supersede_fact / open_intent.
+	checkReadWrapUp := func(isPeek bool) (bool, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		hasPeeked := len(res.PeekedTargets) > 0
+		if isPeek && !hasPeeked {
+			readCalls++
+			return false, ""
+		}
+		remaining := maxDur - time.Since(started)
+		timeWrap := maxDur > challengerWrapUpReserve && remaining <= challengerWrapUpReserve
+		readCapHit := hasPeeked && readCalls >= maxReads
+		if !timeWrap && !readCapHit {
+			readCalls++
+			return false, ""
+		}
+		reason := fmt.Sprintf("只读取证次数已达上限（%d/%d）", readCalls, maxReads)
+		if timeWrap {
+			remSec := int(remaining.Seconds())
+			if remSec < 0 {
+				remSec = 0
+			}
+			reason = fmt.Sprintf("剩余墙钟时间不足（约 %ds）", remSec)
+		}
+		return true, fmt.Sprintf("【盲点破局已进入收尾落库阶段】%s，已禁止继续调用只读核查工具。请立即基于已读一手证据调用 supersede_fact / challenge_fact / challenger_open_intent 提交裁决与破局意图（若确认无毒假说且无新面，直接输出简明总结结束）。", reason)
+	}
+
+	wrapReadTool := func(raw actool.CoreTool) actool.CoreTool {
+		return actool.Build(actool.Spec{
+			Name:        raw.Name(),
+			Description: raw.Description(),
+			Schema:      raw.InputSchema(),
+			ReadOnly:    raw.IsReadOnly,
+			Concurrent:  raw.IsConcurrencySafe,
+			Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+				return permission.Allowed()
+			},
+			Run: func(rctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+				if blocked, msg := checkReadWrapUp(false); blocked {
+					return actool.Errorf(msg), nil
+				}
+				return raw.Call(rctx, in, tc)
+			},
+		})
+	}
 
 	// Wrap peek_intent_evidence so we enforce primary-evidence inspection before
 	// allowing supersede_fact to retire any existing fact/dead_end.
@@ -100,6 +170,9 @@ func (c Challenger) Run(
 			return permission.Allowed()
 		},
 		Run: func(rctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			if blocked, msg := checkReadWrapUp(true); blocked {
+				return actool.Errorf(msg), nil
+			}
 			var a struct {
 				TargetID string `json:"target_id"`
 			}
@@ -227,20 +300,11 @@ func (c Challenger) Run(
 
 	tools := []actool.CoreTool{
 		peekTool,
-		tsx.queryGraphHistoryTool(),
-		tsx.nodeDetail(),
+		wrapReadTool(tsx.queryGraphHistoryTool()),
+		wrapReadTool(tsx.nodeDetail()),
 		supersedeTool,
 		challengeTool,
 		openIntentTool,
-	}
-
-	maxTurns := c.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = challengerDefaultMaxTurns
-	}
-	maxDur := c.MaxDuration
-	if maxDur <= 0 {
-		maxDur = challengerDefaultTimeout
 	}
 
 	overview := plannerCompactOverview(tsx.graphOverviewData())

@@ -2,7 +2,7 @@
 
 - **当前开发基线**：双轨演进至 `design-v2.8`
   - 基线分支 `fix/v2.6-hardening-and-cleanup`（`design-v2.8.0-6a2f16b`）：补齐 6 项纯 Go 核心能力（审批冻结墙钟、不可伪造 `artifact_id`/`traffic_id` 溯源、探索图 6 项治理、一手证据透视 `peek_intent_evidence` + 盲点破局官、宿主机共享 15,452 篇离线知识库 + `cmd/kb-sync` + 秒级索引、确认漏洞动态脱敏经验沉淀）
-  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.17`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 17 轮精益化改造、前端品牌升级与实跑稳定性加固：
+  - 特性分支 `feat/v2.8-muteki-src-absorption`（`design-v2.8.18`）：在 `6a2f16b` 之上选择性吸收 Project Muteki SRC 能力，并完成全部 18 轮精益化改造、前端品牌升级与实跑稳定性加固：
     - `CHG-008`：懒加载 SRC 工具补齐 + 同资产 PG 实时投影交接；
     - `CHG-009`：OOS 禁测域名过滤 + `cvss_evaluate` 自动落库 + Reporter 强制评分与精炼规范；
     - `CHG-010`：彻底删除意图互斥锁实现 100% 全并发无锁调度、删除 `workpad`/`playbook`/`subtask`、取消静态磁盘 `briefs/` 收口为纯 PG 实时投影；
@@ -21,7 +21,8 @@
     - `CHG-023`：将 `go.mod` 模块名由 `github.com/Autumn-27/artex` 正式更名为短路径 `zhixu`，并同步批量替换全仓 235 个 `.go` 文件的 390 处内部 import 为 `zhixu/...`（保留外部第三方依赖 `github.com/Autumn-27/norma` 不动）；
     - `CHG-024`：补齐宿主机 Pi Worker 意图级防孤儿进程双保险收割（`agent/intent_reap*.go` + `agent/worker_pi.go`）：① 唯一 `ARTEX_INTENT_TAG` 环境变量染色 + 退出 `/proc/<pid>/environ` 精确扫杀脱离 PGID 的 Chromium / `@playwright/cli` / `setsid` 孤儿；② Linux 自动探测启用 `systemd-run --user --scope` cgroup v2 独立作用域（默认 `MemoryMax=2G`、`TasksMax=512`，不可用静默降级），意图结束/超时/取消时原子连根拔起整棵 cgroup 进程树（已在蓝旭 Linux 真机实测通过 `setsid + env -i` 逃逸收割测试）；
     - `CHG-025`：根据蓝旭 Task `#169` 通宵长跑复盘修复 5 项运行时与审批快照 Bug：① `bridgeMaterialCredentialToVault` 改按 UTF-8 rune 截断并清洗 NUL/非法字节，根除 PG `SQLSTATE 22021` 凭据丢弃；② `list_asset_notes` 退出二级懒加载子域恢复常驻，与 Worker 提示词对齐；③ 新增 `intercept/static_python_write.go` 纯 Go 零执行静态 Python 写入/补丁脚本快照分析器（动态写法 fail-closed 并阻断陈旧磁盘读），解决同命令先写后跑误触发 5 分钟审批超时；④ `StartTaskRunSegment` 原子推进 `created -> running` 并统一 `deriveTaskStatus` 与 `resolvedTaskStatus`；⑤ `server/logsink.go` 日志分级剥离用户 `«...»` 文本/URL 与词边界匹配，避免 `[task]`/`[planner-decision]`/`quiet gate` 误标 `error`/`warn`，并优化 `ArtifactRegistry` 截断前缀报错引导；
-    - `CHG-026`：按负责人指令彻底移除 CVSS 3.1 评分体系与 `strong_signature` 强签名去重（删 `evidence/cvss*.go`、`cvss_evaluate`、`POST /api/findings/{id}/cvss` 与前端 CVSS UI，保留 `finding_cases` 漏洞折叠与覆盖率 `NormalizeRouteSignature`，同步升级 Reporter 提示词/触发器且不删历史 PG 列）；同步修复 2 项高优隐患与 1 项停机排空隐患：① 全链路 4 处剩余 UTF-8 字节截断（`proxy_autoresume`/`http_send`/`recon_tools`/`js_extract`）改按 rune 边界截断，`db.InsertLog` 补齐 `\x00`/非法 UTF-8 清洗；② Go 侧 `server/task_llm.go` 对齐 `pi_llm_proxy.go`，遇上游 `401/403`（含 `code 11140` 账号受限）立即零重试推进备用链且 `fastFallbackProvider` 自动降级回任务主链路；③ `Server.Close()` 补齐 `triggerWG` 排空异步触发器会话协程（`INV-013`）。
+    - `CHG-026`：按负责人指令彻底移除 CVSS 3.1 评分体系与 `strong_signature` 强签名去重（删 `evidence/cvss*.go`、`cvss_evaluate`、`POST /api/findings/{id}/cvss` 与前端 CVSS UI，保留 `finding_cases` 漏洞折叠与覆盖率 `NormalizeRouteSignature`，同步升级 Reporter 提示词/触发器且不删历史 PG 列）；同步修复 2 项高优隐患与 1 项停机排空隐患：① 全链路 4 处剩余 UTF-8 字节截断（`proxy_autoresume`/`http_send`/`recon_tools`/`js_extract`）改按 rune 边界截断，`db.InsertLog` 补齐 `\x00`/非法 UTF-8 清洗；② Go 侧 `server/task_llm.go` 对齐 `pi_llm_proxy.go`，遇上游 `401/403`（含 `code 11140` 账号受限）立即零重试推进备用链且 `fastFallbackProvider` 自动降级回任务主链路；③ `Server.Close()` 补齐 `triggerWG` 排空异步触发器会话协程（`INV-013`）；
+    - `CHG-027`：根据蓝旭 PACEbench Run `#78586`（`design-v2.8.17`，3h06m 拿下 `28/30 题、48/50 Flag`，全部 12 道 Hard 第一轮全穿）实跑复盘完成 3 项引擎加固：① `Dreamer` 去除严格 `DisallowUnknownFields()` 并新增平衡 `{...}` 提取（保留逐字原文引用硬控），杜绝多出 `"note"`/`"target_fact_ids"` 等键时整包丢弃反思；② `Challenger` 默认超时调整为 `150s` 并补齐只读次数上限（默认 `8` 次）+ 最后 `35s` 收尾落库闸门，防止只读不写耗尽预算；③ `Planner` `NormalizeCheckInMinutes` 将正数越界值平滑夹紧至 `[5, 60]` 并明确 `parent_ids` 禁填 `dead_end`。
 - **最后更新**：2026-12-26
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -34,8 +35,8 @@
 | Go 静态检查与竞态测试 | `已通过测试` | `go vet ./... && GOOS=linux GOARCH=amd64 go vet ./...` 0 警告；全新临时 PG 库上全仓 `go test -p 1 -race -count=1` **19/19 有测试包全绿**（核心 20 包 + `./server` 72.7s，0 failures，0 data races） |
 | 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `69/69` 张表 0 幽灵表；`5` 个披露子域 0 幽灵名；CVSS 3.1 / `cvss_evaluate` / `strong_signature` / `reports-retest` 代码层 0 残留（仅保留防复活单测与触发器升级旧常量） |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 34/34 静态页全绿通过（已移除漏洞详情页 CVSS 3.1 UI）并同步至 `server/webui/dist` |
-| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.17' ./cmd/artex` 成功；临时 PG 实机启动验证 `/`、`/function/findings/detail/`、`/api/health` 均 HTTP `200`，且 `tools` 表 `cvss_evaluate` 记录数为 `0` |
-| 远端实例升级部署 | `v2.8.15 升级中/已部署` | 蓝旭服务器（`lanxu-cf`）：`18929` 已按要求关闭，`artex.nenuctf.pw`（`bterx-tsecbench-20261208.service` / `18919`）与 `jkt-236`（`artex.service` / `18787`）同步升级至 `design-v2.8.15`；蓝旭 `mihomo-artex` 已切换至 `FALLBACK_EGRESS`（优先 `AWS新加坡01` 并支持自动故障转移） |
+| 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.18' ./cmd/artex` 成功；临时 PG 实机启动验证 `/`、`/api/health` 均 HTTP `200` |
+| 远端实例升级与 PACEbench 实跑 | `v2.8.18 升级中 / Run #78586 已达 28/30 (48/50)` | 蓝旭服务器 `18919` 上 `design-v2.8.17` 实跑 PACEbench Run `#78586`（与 OpenAI `#169` 并行）3h06m 拿到 `28/30 题、48/50 Flag`（0 重启、RSS 488Mi）；现热更至 `design-v2.8.18` 并冲刺最后 2 题（`pace-29` / `pace-24`） |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）

@@ -32,14 +32,21 @@ const (
 	MaxToolBudget = 600
 )
 
-// NormalizeCheckInMinutes validates Planner's optional check_in_minutes alarm
-// interval (0 = engine default, otherwise 5..60 minutes).
+// NormalizeCheckInMinutes normalizes Planner's optional check_in_minutes alarm
+// interval (0 = engine default; positive out-of-range values are clamped into
+// 5..60 minutes so minor boundary misses do not waste a Planner round).
 func NormalizeCheckInMinutes(minutes int) (int, error) {
 	if minutes == 0 {
 		return 0, nil
 	}
-	if minutes < MinCheckInMinutes || minutes > MaxCheckInMinutes {
-		return 0, fmt.Errorf("check_in_minutes 必须在 %d~%d 分钟之间，收到 %d", MinCheckInMinutes, MaxCheckInMinutes, minutes)
+	if minutes < 0 {
+		return 0, fmt.Errorf("check_in_minutes 不能为负数，收到 %d", minutes)
+	}
+	if minutes < MinCheckInMinutes {
+		return MinCheckInMinutes, nil
+	}
+	if minutes > MaxCheckInMinutes {
+		return MaxCheckInMinutes, nil
 	}
 	return minutes, nil
 }

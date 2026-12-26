@@ -61,14 +61,20 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 }
 
 func TestNormalizeCheckInMinutes(t *testing.T) {
+	if m, err := NormalizeCheckInMinutes(0); err != nil || m != 0 {
+		t.Fatalf("check_in_minutes=0 failed: %d %v", m, err)
+	}
 	if m, err := NormalizeCheckInMinutes(20); err != nil || m != 20 {
 		t.Fatalf("valid check_in_minutes=20 failed: %d %v", m, err)
 	}
-	if _, err := NormalizeCheckInMinutes(2); err == nil {
-		t.Fatal("expected check_in_minutes=2 below floor to fail")
+	if m, err := NormalizeCheckInMinutes(2); err != nil || m != MinCheckInMinutes {
+		t.Fatalf("expected check_in_minutes=2 to clamp to %d, got %d %v", MinCheckInMinutes, m, err)
 	}
-	if _, err := NormalizeCheckInMinutes(120); err == nil {
-		t.Fatal("expected check_in_minutes=120 above cap to fail")
+	if m, err := NormalizeCheckInMinutes(120); err != nil || m != MaxCheckInMinutes {
+		t.Fatalf("expected check_in_minutes=120 to clamp to %d, got %d %v", MaxCheckInMinutes, m, err)
+	}
+	if _, err := NormalizeCheckInMinutes(-3); err == nil {
+		t.Fatal("expected negative check_in_minutes to fail")
 	}
 }
 

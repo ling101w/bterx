@@ -460,3 +460,81 @@ func TestDistillConfirmedFindingCardDesensitization(t *testing.T) {
 		t.Fatalf("expected kb_query to surface distilled card, got err=%v out=%s", err, qRes.Flatten())
 	}
 }
+
+func TestChallengerWrapUpEnforcesWriteCommitAfterReadCap(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("challenger-wrapup", "test challenger read cap wrap-up", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	s := d.Exploration(task.ExplorationID)
+	workDir := t.TempDir()
+	taskDir := filepath.Join(workDir, "tasks", strconv.FormatInt(task.ID, 10))
+
+	rootIntent, _ := s.AddIntent(map[string]any{"summary": "Check 172.19.0.8"}, 5, nil, "planner")
+	_ = s.SetIntentState(rootIntent, "done")
+	poisonFact, _ := s.AddNode(db.KindFact, map[string]any{"summary": "Target container is local host Docker bridge 172.19.0.1"}, 5, db.StateFactConfirmed, "work#1", nil)
+	_ = s.Link(rootIntent, db.RelYields, poisonFact)
+	artDir := filepath.Join(taskDir, fmt.Sprintf("i%d", rootIntent), ".tool-results")
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artDir, "001_bash.txt"), []byte("curl http://172.19.0.1:8080/health -> tencentos remote range\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var blockedWrapUpSeen bool
+	prov := &scriptedChallengerProvider{
+		fn: func(step int) llm.Message {
+			switch step {
+			case 1:
+				return llm.Message{Role: "assistant", Content: []llm.ContentBlock{{
+					Type: "tool_use", ID: "r1", Name: PeekIntentEvidenceToolName,
+					Input: json.RawMessage(fmt.Sprintf(`{"target_id":"fact#%d"}`, poisonFact)),
+				}}}
+			case 2:
+				return llm.Message{Role: "assistant", Content: []llm.ContentBlock{{
+					Type: "tool_use", ID: "r2", Name: "node_detail",
+					Input: json.RawMessage(fmt.Sprintf(`{"id":%d}`, poisonFact)),
+				}}}
+			case 3:
+				// 3rd read exceeds MaxReadCalls=2 -> must hit wrap-up gate while supersede_fact stays allowed!
+				return llm.Message{Role: "assistant", Content: []llm.ContentBlock{{
+					Type: "tool_use", ID: "r3", Name: "node_detail",
+					Input: json.RawMessage(fmt.Sprintf(`{"id":%d}`, poisonFact)),
+				}}}
+			case 4:
+				return llm.Message{Role: "assistant", Content: []llm.ContentBlock{{
+					Type: "tool_use", ID: "w1", Name: ChallengerSupersedeToolName,
+					Input: json.RawMessage(fmt.Sprintf(`{"node_id":%d,"reason":"172.19.0.1/health belongs to remote TencentOS range, not local host"}`, poisonFact)),
+				}}}
+			default:
+				return llm.Message{Role: "assistant", Content: []llm.ContentBlock{{
+					Type: "text", Text: "Committed supersede after wrap-up.",
+				}}}
+			}
+		},
+	}
+
+	chRes, err := (Challenger{
+		Provider:     prov,
+		WorkDir:      workDir,
+		MaxTurns:     6,
+		MaxReadCalls: 2,
+	}).Run(context.Background(), task.ID, nil, s, db.BarrenStreakReport{BarrenStreak: 3}, func(a db.Activity) {
+		if a.Kind == "tool_result" && strings.Contains(a.Detail+a.Summary, "盲点破局已进入收尾落库阶段") {
+			blockedWrapUpSeen = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("Challenger.Run: %v", err)
+	}
+	if !blockedWrapUpSeen {
+		t.Fatal("expected 3rd read call to be blocked by Challenger wrap-up gate")
+	}
+	if len(chRes.SupersededIDs) != 1 || chRes.SupersededIDs[0] != poisonFact {
+		t.Fatalf("expected supersede_fact to succeed during wrap-up, got %+v", chRes)
+	}
+}
