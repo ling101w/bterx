@@ -79,6 +79,13 @@ func (s *Server) wireInterceptReviewer() {
 		}
 		v := intercept.ParseVerdict(text)
 		if v.Action == "" {
+			if retryText, retryErr := secondaryReviewCompletion(ctx, prov, prompt, input); retryErr == nil {
+				if rv := intercept.ParseVerdict(retryText); rv.Action != "" {
+					v = rv
+				}
+			}
+		}
+		if v.Action == "" {
 			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("模型裁决格式无效，必须包含裁决、实际操作、成功后的后果和命中规则")
 		}
 		return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
@@ -168,7 +175,7 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 	if err != nil {
 		return "", err
 	}
-	return streamCollectText(ctx, prov, prompt, string(user), 1024)
+	return streamCollectText(ctx, prov, prompt, string(user), 2048)
 }
 
 // secondaryReviewCompletion wraps the ReviewInput JSON in an explicit judging

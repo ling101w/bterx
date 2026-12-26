@@ -89,16 +89,18 @@ const plannerCommanderInstruction = `
 - 探索节点与资产按任务隔离（忽略非本任务资产）；健康在跑无告警默认 ` + "`NO_CHANGE`" + `，空队列且缺前提时调 ` + "`planner_decision`" + ` 说明，禁止凑数。`
 
 type plannerRoundPolicy struct {
-	mu             sync.Mutex
-	queries        map[string]bool
-	dispatched     bool
-	decision       bool
-	stopNudged     bool
-	backlogRefused bool
-	active         func() (bool, error)
-	openGoals      func() (bool, error)
-	backlogCheck   func() []string
-	final          bool
+	mu              sync.Mutex
+	queries         map[string]bool
+	dispatched      bool
+	decision        bool
+	stopNudged      bool
+	backlogRefused  bool
+	priorBacklogSig string
+	onBacklogRefuse func(string)
+	active          func() (bool, error)
+	openGoals       func() (bool, error)
+	backlogCheck    func() []string
+	final           bool
 }
 
 func newPlannerRoundPolicy(active, goals func() (bool, error), final bool) *plannerRoundPolicy {
@@ -107,6 +109,11 @@ func newPlannerRoundPolicy(active, goals func() (bool, error), final bool) *plan
 
 func (p *plannerRoundPolicy) setBacklogCheck(fn func() []string) {
 	p.backlogCheck = fn
+}
+
+func (p *plannerRoundPolicy) setPriorBacklog(priorSig string, onRefuse func(string)) {
+	p.priorBacklogSig = priorSig
+	p.onBacklogRefuse = onRefuse
 }
 
 func canonicalPlannerInput(in []byte) string {
@@ -145,7 +152,13 @@ func (p *plannerRoundPolicy) hooks() *hook.Registry {
 			if json.Unmarshal(ev.Result, &text) == nil && plannerCreatedIntent(actool.Text(text)) {
 				p.mu.Lock()
 				p.dispatched = true
+				p.backlogRefused = false
+				p.priorBacklogSig = ""
+				onRefuse := p.onBacklogRefuse
 				p.mu.Unlock()
+				if onRefuse != nil {
+					onRefuse("")
+				}
 			}
 		}
 		return hook.Result{}
@@ -473,14 +486,20 @@ func (p *plannerRoundPolicy) decisionTool() actool.CoreTool {
 			}
 			if !p.final && !active && openGoals && p.backlogCheck != nil {
 				if backlog := p.backlogCheck(); len(backlog) > 0 {
+					sig := strings.Join(backlog, "；")
 					p.mu.Lock()
-					alreadyRefused := p.backlogRefused
+					alreadyRefused := p.backlogRefused || (p.priorBacklogSig != "" && p.priorBacklogSig == sig)
 					if !alreadyRefused {
 						p.backlogRefused = true
+						p.priorBacklogSig = sig
 					}
+					onRefuse := p.onBacklogRefuse
 					p.mu.Unlock()
+					if !alreadyRefused && onRefuse != nil {
+						onRefuse(sig)
+					}
 					if !alreadyRefused || len([]rune(strings.TrimSpace(a.Reason))) < 20 {
-						return actool.Errorf("目标尚未达成且仍有可推进线索，禁止偷懒早停：" + strings.Join(backlog, "；") + "。请优先挑高价值线索 add_intent（弱模型卡住的可传 pinned_profile_id 升档强模型）；若确均无法推进，请在 reason 中具体说明为何这些线索都不可行（至少20字）后再提交。"), nil
+						return actool.Errorf("目标尚未达成且仍有可推进线索，禁止偷懒早停：" + sig + "。请优先挑高价值线索 add_intent（弱模型卡住的可传 pinned_profile_id 升档强模型）；若确均无法推进，请在 reason 中具体说明为何这些线索都不可行（至少20字）后再提交。"), nil
 					}
 				}
 			}

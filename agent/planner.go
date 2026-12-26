@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"zhixu/db"
@@ -27,6 +28,9 @@ type Planner struct {
 	window            int                                    // context window in tokens (for compaction)
 	windowFn          func() int                             // optional dynamic task-chain minimum
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
+	runTimeout        time.Duration                          // per-round wall-clock budget (0 = default 8m, capped at 20m)
+	backlogMu         sync.Mutex                             // guards cross-round refused backlog signatures
+	refusedBacklogSig map[int64]string                       // explorationID -> last refused backlog signature
 	killWork          func(intentID int64) error                             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error                 // engine callback to steer a running work mid-run (nil = off)
 	escalateWork      func(intentID, targetProfileID int64, reason string) error // engine callback to relay an intent in-place onto a stronger model
@@ -53,6 +57,47 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetRunTimeout sets the per-round wall-clock timeout for Planner.Plan (0 uses
+// the default 8m budget; positive values are capped at 20m and always clamped
+// by the remaining task deadline).
+func (p *Planner) SetRunTimeout(d time.Duration) { p.runTimeout = d }
+
+func (p *Planner) roundTimeoutBudget() time.Duration {
+	const (
+		defaultPlannerRoundTimeout = 8 * time.Minute
+		maxPlannerRoundTimeout     = 20 * time.Minute
+	)
+	if p.runTimeout <= 0 {
+		return defaultPlannerRoundTimeout
+	}
+	if p.runTimeout > maxPlannerRoundTimeout {
+		return maxPlannerRoundTimeout
+	}
+	return p.runTimeout
+}
+
+func (p *Planner) getRefusedBacklog(expID int64) string {
+	p.backlogMu.Lock()
+	defer p.backlogMu.Unlock()
+	if p.refusedBacklogSig == nil {
+		return ""
+	}
+	return p.refusedBacklogSig[expID]
+}
+
+func (p *Planner) setRefusedBacklog(expID int64, sig string) {
+	p.backlogMu.Lock()
+	defer p.backlogMu.Unlock()
+	if sig == "" {
+		delete(p.refusedBacklogSig, expID)
+		return
+	}
+	if p.refusedBacklogSig == nil {
+		p.refusedBacklogSig = make(map[int64]string)
+	}
+	p.refusedBacklogSig[expID] = sig
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -421,6 +466,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 资产覆盖度功能关闭时剔除 list_untested_assets。
 	policy := newPlannerRoundPolicy(ts.HasActiveIntent, ts.HasOpenGoal, tc.Final)
 	policy.setBacklogCheck(tsx.unexploredBacklogHints)
+	expID := explorationID(ts)
+	policy.setPriorBacklog(p.getRefusedBacklog(expID), func(sig string) {
+		p.setRefusedBacklog(expID, sig)
+	})
 	base := tsx.DropCoverageTools(tsx.PlannerTools())
 	base = append(base, policy.decisionTool())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
@@ -468,9 +517,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// A short round budget complements dispatch-first tools and explicit
-	// prerequisite decisions; the task deadline still takes precedence.
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 4*time.Minute)
+	// Respect the agent's configured run_seconds (default 8m, capped at 20m) so
+	// reasoning models on large graphs do not trip a cramped 4m cutoff while the
+	// task deadline still takes strict precedence.
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, p.roundTimeoutBudget())
 	maxTurns := p.maxTurns
 	if maxTurns <= 0 {
 		maxTurns = 16

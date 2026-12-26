@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -183,5 +184,52 @@ func TestPlannerCompactOverviewContractsReviewHintsAndColdDigests(t *testing.T) 
 	wgot := workerCompactOverview(view)
 	if len(wgot["hints"].([]map[string]any)) != 2 {
 		t.Fatalf("expected worker overview to keep 2 hints (1 human + 1 review), got %d", len(wgot["hints"].([]map[string]any)))
+	}
+}
+
+func TestPlannerCrossRoundBacklogRefusalAndTimeoutBudget(t *testing.T) {
+	pl := NewPlanner(nil, "test", t.TempDir(), nil, 0, 0)
+	if got := pl.roundTimeoutBudget(); got != 8*time.Minute {
+		t.Fatalf("default planner round timeout = %v, want 8m", got)
+	}
+	pl.SetRunTimeout(12 * time.Minute)
+	if got := pl.roundTimeoutBudget(); got != 12*time.Minute {
+		t.Fatalf("configured planner round timeout = %v, want 12m", got)
+	}
+	pl.SetRunTimeout(45 * time.Minute)
+	if got := pl.roundTimeoutBudget(); got != 20*time.Minute {
+		t.Fatalf("capped planner round timeout = %v, want 20m", got)
+	}
+
+	const expID int64 = 99
+	backlog := []string{"仍有 1 个未测资产（#2531）", "仍有未评估复盘的耗尽意图（#523）"}
+	decisionArg := json.RawMessage(`{"reason_kind":"missing_prerequisite","reason":"已逐条核实未测资产 #2531 与耗尽意图 #523 均无可达有效面且受限于缺失授权凭据","next_requirement":"等待用户补充新测试账号或授权入口"}`)
+
+	// Round 1: first encounter with this backlog signature must refuse once and record it.
+	p1 := newPlannerRoundPolicy(func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, false)
+	p1.setBacklogCheck(func() []string { return backlog })
+	p1.setPriorBacklog(pl.getRefusedBacklog(expID), func(sig string) { pl.setRefusedBacklog(expID, sig) })
+	r1, err := p1.decisionTool().Call(context.Background(), decisionArg, nil)
+	if err != nil || !r1.IsError || !strings.Contains(r1.Flatten(), "禁止偷懒早停") {
+		t.Fatalf("round 1 should refuse once, got err=%v res=%+v", err, r1)
+	}
+
+	// Round 2 (new heartbeat round, same unchanged backlog): must accept substantive >=20-rune reason instead of looping.
+	p2 := newPlannerRoundPolicy(func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, false)
+	p2.setBacklogCheck(func() []string { return backlog })
+	p2.setPriorBacklog(pl.getRefusedBacklog(expID), func(sig string) { pl.setRefusedBacklog(expID, sig) })
+	r2, err := p2.decisionTool().Call(context.Background(), decisionArg, nil)
+	if err != nil || r2.IsError {
+		t.Fatalf("round 2 with unchanged backlog + detailed reason should pass, got err=%v res=%+v", err, r2)
+	}
+
+	// Round 3 (new asset appeared -> backlog signature changed): must refuse once again.
+	backlog2 := append(append([]string(nil), backlog...), "新增未测资产 #2600")
+	p3 := newPlannerRoundPolicy(func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, false)
+	p3.setBacklogCheck(func() []string { return backlog2 })
+	p3.setPriorBacklog(pl.getRefusedBacklog(expID), func(sig string) { pl.setRefusedBacklog(expID, sig) })
+	r3, err := p3.decisionTool().Call(context.Background(), decisionArg, nil)
+	if err != nil || !r3.IsError || !strings.Contains(r3.Flatten(), "禁止偷懒早停") {
+		t.Fatalf("round 3 with changed backlog should enforce fresh refusal, got err=%v res=%+v", err, r3)
 	}
 }
