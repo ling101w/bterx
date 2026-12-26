@@ -355,4 +355,22 @@ func TestSubdomainForToolHasNoGhostNames(t *testing.T) {
 			t.Fatalf("SubdomainForTool(%q) = %q, want %q", name, got, wantDom)
 		}
 	}
+	// list_asset_notes is explicitly referenced in Worker prompts and resource
+	// indexes as a direct tool alongside kb_query / list_materials, so it must
+	// remain eager (never hidden behind bterx_tools_call).
+	if dom, _ := SubdomainForTool("list_asset_notes"); dom != "" {
+		t.Fatalf("list_asset_notes must stay eager, got lazy subdomain %q", dom)
+	}
+	tsx := NewToolSet(nil, "work#1")
+	eager, _ := PartitionToolsForDisclosure(tsx.WorkerTools())
+	found := false
+	for _, tl := range eager {
+		if tl.Name() == "list_asset_notes" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("list_asset_notes missing from eager WorkerTools after PartitionToolsForDisclosure")
+	}
 }

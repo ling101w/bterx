@@ -265,18 +265,16 @@ func (s *Server) bridgeMaterialCredentialToVault(ctx context.Context, taskID, in
 		log.Printf("[vault] auto-bridge material#%d seal failed: %v", intelID, err)
 		return
 	}
-	label := strings.TrimSpace(summary)
-	if len(label) > 80 {
-		label = label[:80]
-	}
+	label := truncateUTF8Runes(summary, 80)
 	sum := jar.Summary(ctxID, "worker_captured", "", label, "unverified", time.Now())
+	headerDomain := sanitizePGUTF8(sum.HeaderDomain)
 	row := &db.TaskIdentityRow{
 		TaskID:             taskID,
 		ContextID:          ctxID,
 		Role:               "worker_captured",
 		AccountLabel:       label,
 		SealedJar:          sealed,
-		HeaderDomain:       sum.HeaderDomain,
+		HeaderDomain:       headerDomain,
 		CookieCount:        sum.CookieCount,
 		ExpiredCookieCount: sum.ExpiredCookieCount,
 		TOTPConfigured:     sum.TOTPConfigured,
@@ -287,6 +285,26 @@ func (s *Server) bridgeMaterialCredentialToVault(ctx context.Context, taskID, in
 		return
 	}
 	s.emitWorkbenchDomainChanged(taskID, "identities")
+}
+
+// sanitizePGUTF8 removes NUL bytes and replaces invalid UTF-8 sequences so
+// PostgreSQL text columns never reject writes with SQLSTATE 22021.
+func sanitizePGUTF8(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(strings.TrimSpace(s), "\x00", ""), "")
+}
+
+// truncateUTF8Runes truncates s to at most maxRunes Unicode code points without
+// ever splitting multi-byte UTF-8 characters (e.g. CJK punctuation/hanzi).
+func truncateUTF8Runes(s string, maxRunes int) string {
+	s = sanitizePGUTF8(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 func (s *Server) v28ActiveIdentityDiff(w http.ResponseWriter, r *http.Request) {

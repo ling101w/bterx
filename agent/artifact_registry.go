@@ -466,12 +466,16 @@ func (r *ArtifactRegistry) VerifyIDs(ids []string) ([]ArtifactRecord, error) {
 			}
 		}
 		if !ok {
-			hint := r.recentSummaryLocked(5)
+			hint := r.recentSummaryLocked(8)
 			r.mu.RUnlock()
-			if hint != "" {
-				return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物（严禁编造或跨轮借用）；本轮可用最近产物：[%s]", raw, hint)
+			formatNote := ""
+			if strings.HasPrefix(raw, "art-") && strings.Count(raw, "-") < 2 {
+				formatNote = "（检测到截断前缀，请完整复制工具输出末尾带 8 位十六进制后缀的 ID，如 art-0008-xxxxxxxx）"
 			}
-			return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物（当前尚无已登记产物）", raw)
+			if hint != "" {
+				return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物%s（严禁编造或跨轮借用）；本轮可用最近产物：[%s]", raw, formatNote, hint)
+			}
+			return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物%s（当前尚无已登记产物）", raw, formatNote)
 		}
 		if rec.Bytes <= 0 {
 			r.mu.RUnlock()

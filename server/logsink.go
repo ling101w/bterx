@@ -311,20 +311,94 @@ func parseLog(line string) LogLine {
 			tag = msg[1:i]
 		}
 	}
-	return LogLine{TS: time.Now().Format(time.RFC3339), Level: levelOf(msg), Tag: tag, Text: msg}
+	return LogLine{TS: time.Now().Format(time.RFC3339), Level: levelOf(tag, msg), Tag: tag, Text: msg}
 }
 
-func levelOf(msg string) string {
-	low := strings.ToLower(msg)
-	for _, k := range []string{"fatal", "panic", "error", "err:", "失败", "丢弃", "拒绝", "✕", "不可达"} {
+func levelOf(tag, msg string) string {
+	// Strategic planner decision memos and healthy quiet-gate throttle notices
+	// embed target-domain prose (e.g. "不可达", "error", "skipping") that does
+	// not represent a backend server error or warning.
+	if strings.EqualFold(tag, "planner-decision") {
+		return "info"
+	}
+	cleaned := stripLogUserContent(msg)
+	low := strings.ToLower(cleaned)
+	if strings.Contains(low, "quiet gate:") && strings.Contains(low, "active work healthy") {
+		return "info"
+	}
+	for _, k := range []string{"err:", "err=", "失败", "丢弃", "拒绝", "✕", "不可达"} {
 		if strings.Contains(low, k) {
 			return "error"
 		}
 	}
-	for _, k := range []string{"warn", "disabled", "禁用", "skip", "stopped", "⚠", "重试"} {
+	for _, w := range []string{"fatal", "panic", "error", "failed"} {
+		if containsASCIIWord(low, w) {
+			return "error"
+		}
+	}
+	for _, k := range []string{"禁用", "⚠", "重试"} {
 		if strings.Contains(low, k) {
 			return "warn"
 		}
 	}
+	for _, w := range []string{"warn", "warning", "disabled", "skip", "skipped", "stopped"} {
+		if containsASCIIWord(low, w) {
+			return "warn"
+		}
+	}
 	return "info"
+}
+
+// stripLogUserContent removes guillemet-quoted user task text («...») and raw
+// URLs before keyword classification so target hostnames like
+// "dontpanic.api.example" or "/login-error" never hijack the backend log level.
+func stripLogUserContent(msg string) string {
+	s := msg
+	if start := strings.Index(s, "«"); start >= 0 {
+		if end := strings.LastIndex(s, "»"); end > start {
+			s = s[:start] + " " + s[end+len("»"):]
+		} else {
+			s = s[:start]
+		}
+	}
+	if !strings.Contains(s, "http://") && !strings.Contains(s, "https://") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "http://") || strings.HasPrefix(s[i:], "https://") {
+			j := i
+			for j < len(s) && s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r' && s[j] != '"' && s[j] != '\'' && s[j] != ')' && s[j] != ']' {
+				j++
+			}
+			b.WriteByte(' ')
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func containsASCIIWord(s, word string) bool {
+	isWordByte := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+	}
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], word)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(word)
+		leftOK := start == 0 || !isWordByte(s[start-1])
+		rightOK := end == len(s) || !isWordByte(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
 }

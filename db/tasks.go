@@ -565,7 +565,8 @@ func (d *DB) StartTaskRunSegment(id int64) (int64, *time.Time, error) {
 	var active int64
 	var started *time.Time
 	err := d.QueryRow(`UPDATE tasks
-SET run_segment_started_at=COALESCE(run_segment_started_at, now())
+SET status=CASE WHEN status='created' THEN 'running' ELSE status END,
+    run_segment_started_at=COALESCE(run_segment_started_at, now())
 WHERE id=$1 AND deleted_at IS NULL AND status IN ('created','running') AND NOT paused AND NOT queued
 RETURNING active_run_seconds, run_segment_started_at`, id).Scan(&active, &started)
 	if err == sql.ErrNoRows {

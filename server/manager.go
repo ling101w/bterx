@@ -1949,9 +1949,12 @@ func (m *Manager) StartTaskRunSegment(id string) error {
 		return err
 	}
 	m.mu.RLock()
-	if t := m.tasks[id]; t != nil && t.lifecycleSnapshot().RunSegmentStartedAt > 0 {
-		m.mu.RUnlock()
-		return nil
+	if t := m.tasks[id]; t != nil {
+		snap := t.lifecycleSnapshot()
+		if snap.RunSegmentStartedAt > 0 && snap.Status == "running" {
+			m.mu.RUnlock()
+			return nil
+		}
 	}
 	m.mu.RUnlock()
 	active, started, err := m.pg.StartTaskRunSegment(n)
@@ -1959,7 +1962,17 @@ func (m *Manager) StartTaskRunSegment(id string) error {
 		return err
 	}
 	if started != nil {
-		m.mirrorTaskRuntime(id, active, started)
+		m.mu.Lock()
+		if t := m.tasks[id]; t != nil {
+			t.updateLifecycle(func(state *taskLifecycleState) {
+				if state.Status == "created" {
+					state.Status = "running"
+				}
+				state.ActiveRunSeconds = active
+				state.RunSegmentStartedAt = unixOrZero(started)
+			})
+		}
+		m.mu.Unlock()
 	}
 	return nil
 }

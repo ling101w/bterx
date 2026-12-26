@@ -152,3 +152,60 @@ func TestLogSinkGracefulDrainAndRebind(t *testing.T) {
 		t.Fatalf("db2 persisted %d lines after rebind, want 5", got2)
 	}
 }
+
+func TestParseLogLevelClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "task creation with dontpanic URL in guillemets stays info",
+			line: "2026/12/25 20:21:28 [task] 新建任务 #169 «挖掘：\nhttps://dontpanic.api.openai.com\nhttps://example.com/login-error»",
+			want: "info",
+		},
+		{
+			name: "planner decision prose mentioning 不可达 stays info",
+			line: "2026/12/25 17:07:30 [planner-decision] await_running: #21059 已收口：customer_status_page_content_auth 不可达，无新严重漏洞",
+			want: "info",
+		},
+		{
+			name: "healthy quiet gate skipping round stays info",
+			line: "2026/12/26 01:00:00 [planner] task 169 quiet gate: active work healthy, skipping edge round",
+			want: "info",
+		},
+		{
+			name: "vault SQLSTATE error stays error",
+			line: `2026/12/26 09:33:44 [vault] auto-bridge material#330 upsert failed: ERROR: invalid byte sequence for encoding "UTF8": 0xef (SQLSTATE 22021)`,
+			want: "error",
+		},
+		{
+			name: "proxy reconnect failure stays error",
+			line: "2026/12/25 15:13:13 [proxy] reconnect attempt 1/5 failed: 全部探测地址均失败",
+			want: "error",
+		},
+		{
+			name: "worker stopped stays warn",
+			line: "2026/12/25 18:34:00 [worker work#4] task 169 意图 #21219 被终止(stopped)",
+			want: "warn",
+		},
+		{
+			name: "429 retry stays warn",
+			line: "2026/12/25 19:00:00 [pi-llm-proxy] task=167 收到 429，1.8s 后透明重试 (1/4)",
+			want: "warn",
+		},
+		{
+			name: "dreamer skipped/error stays error",
+			line: "2026/12/25 19:01:00 [dreamer] task 167 background reflection skipped/error: invalid JSON",
+			want: "error",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseLog(tc.line)
+			if got.Level != tc.want {
+				t.Fatalf("parseLog(%q).Level = %q, want %q (tag=%q)", tc.line, got.Level, tc.want, got.Tag)
+			}
+		})
+	}
+}

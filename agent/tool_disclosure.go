@@ -97,8 +97,8 @@ func SubdomainForTool(name string) (domain string, desc string) {
 		return "surface-ingest", "OpenAPI 影子 API 差分与 GraphQL/gRPC 摄取及 BFLA 矩阵"
 	case "coverage_audit", "coverage_record", "object_lease_acquire", "object_lease_restore":
 		return "coverage-objects", "细粒度攻击面覆盖率审计、环境阻塞项记录与活体业务测试对象互斥租约/清理账本"
-	case "project_memory_read", "project_memory_save", "list_asset_notes", "record_asset_note":
-		return "memory-intel", "跨任务企业/项目长期记忆与单任务资产备注（仅作查证参考，遵守 INV-008）"
+	case "project_memory_read", "project_memory_save", "record_asset_note":
+		return "memory-intel", "跨任务企业/项目长期记忆与单任务资产备注写入（仅作查证参考，遵守 INV-008）"
 	case "cvss_evaluate":
 		return "reports-retest", "确定性 FIRST CVSS 3.1 评分与持久化"
 	default:

@@ -117,6 +117,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 	}
 	constants := shellConstants(tree, topStatements)
 	allowSed := staticSedCommandUnshadowed(tree)
+	allowPython := staticPythonCommandUnshadowed(tree)
 	sedAnalysisRemaining, envAnalysisRemaining := 8192, 8192
 	trackWrites := func(stmt *syntax.Stmt, args []*syntax.Word) {
 		sedKnown := false
@@ -126,6 +127,10 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int, pen
 			}
 		}
 		for _, ref := range generatedScriptWrites(stmt, args, dir, topStatements[stmt], generated, sedKnown) {
+			ref.path = mapReviewPath(ref.path, pathResolver)
+			generated[ref.path] = ref
+		}
+		for _, ref := range generatedPythonScriptWrites(stmt, args, dir, topStatements[stmt], generated, pending, pathResolver, allowPython) {
 			ref.path = mapReviewPath(ref.path, pathResolver)
 			generated[ref.path] = ref
 		}

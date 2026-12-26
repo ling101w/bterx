@@ -28,6 +28,9 @@ func TestTaskRunSegmentLifecycle(t *testing.T) {
 	if active != 0 {
 		t.Fatalf("new task active seconds=%d, want 0", active)
 	}
+	if row, err := d.GetTask(task.ID); err != nil || row == nil || row.Status != "running" {
+		t.Fatalf("StartTaskRunSegment should promote created->running, got row=%+v err=%v", row, err)
+	}
 	if _, err := d.Exec(`UPDATE tasks SET run_segment_started_at=now()-interval '3 seconds' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
