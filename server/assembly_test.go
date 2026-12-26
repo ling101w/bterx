@@ -91,3 +91,20 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
 	}
 }
+
+func TestBuildDomainRegExcludesTaskOnlyCoverageTool(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v) — skipping", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer pg.Close()
+
+	reg := buildDomainReg(pg.Assets(), nil)
+	if _, exists := reg["list_untested_assets"]; exists {
+		t.Fatal("buildDomainReg must not register task-only list_untested_assets (taskID=0 copy breaks DropCoverageTools)")
+	}
+}

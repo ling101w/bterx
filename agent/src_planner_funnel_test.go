@@ -245,4 +245,17 @@ func TestTriageAssetsAndGoalProofGuardPG(t *testing.T) {
 			t.Fatalf("ignored asset leaked into unexploredBacklogHints: %s", h)
 		}
 	}
+
+	// 6. Empty intents:[] array returns actionable guidance instead of misleading "summary 不能为空".
+	emptyRes, err := ts.addIntent().Call(t.Context(), json.RawMessage(`{"intents":[]}`), nil)
+	if err != nil || !emptyRes.IsError || !strings.Contains(emptyRes.Flatten(), "intents 不能为空数组") {
+		t.Fatalf("expected clear empty-intents error, got err=%v res=%+v", err, emptyRes)
+	}
+	emptyFactRes, err := ts.recordFact().Call(t.Context(), json.RawMessage(`{"facts":[]}`), nil)
+	if err != nil || !emptyFactRes.IsError || !strings.Contains(emptyFactRes.Flatten(), "facts 不能为空数组") {
+		t.Fatalf("expected clear empty-facts error, got err=%v res=%+v", err, emptyFactRes)
+	}
+	if isSettlementAllowedTool("list_facts", nil) {
+		t.Fatal("worker settlement allowlist must not include retired worker tool list_facts")
+	}
 }

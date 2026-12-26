@@ -426,6 +426,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
+	tools = tsx.DropCoverageTools(tools)
 	// Scope the cache to this round; fresh evidence invalidates every entry.
 	readCache := newPlannerReadCache(ts.PlannerReadRevision)
 	readCache.traceRevision = ts.PlannerTraceReadRevision

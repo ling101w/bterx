@@ -904,7 +904,7 @@ func isSettlementAllowedTool(toolName string, input json.RawMessage) bool {
 	switch name {
 	case "record_fact", "record_dead_end", "report_finding", "insert_assets", "save_material",
 		"record_intelligence",
-		"list_facts", "list_findings", "finding_list", "list_assets", "node_detail",
+		"list_findings", "finding_list", "list_assets", "node_detail",
 		"read":
 		return true
 	case "write":

@@ -74,9 +74,10 @@ func NormalizeIntentBudget(tier string, runSeconds int) (normTier string, normSe
 		return "", 0, fmt.Errorf("run_seconds 不能为负数")
 	}
 	if runSeconds > 0 {
-		if runSeconds < MinIntentRunSeconds || runSeconds > MaxIntentRunSeconds {
-			return "", 0, fmt.Errorf("run_seconds 必须在 %d~%d 秒（%d~%d 分钟）之间，收到 %d",
-				MinIntentRunSeconds, MaxIntentRunSeconds, MinIntentRunSeconds/60, MaxIntentRunSeconds/60, runSeconds)
+		if runSeconds < MinIntentRunSeconds {
+			runSeconds = MinIntentRunSeconds
+		} else if runSeconds > MaxIntentRunSeconds {
+			runSeconds = MaxIntentRunSeconds
 		}
 		normSec = runSeconds
 	}

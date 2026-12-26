@@ -1347,7 +1347,7 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。",
+	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；单条探索节点详情用 node_detail(id)。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -1438,7 +1438,7 @@ func compactFact(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) nodeDetail() actool.CoreTool {
-	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限 list_facts/list_findings/graph_overview 返回的探索节点 id；资产请用 list_assets/asset_neighbors。",
+	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限上下文投影或探索图读取工具返回的探索节点 id；资产请用 list_assets/asset_neighbors。",
 		obj(map[string]any{"id": idp("探索图节点 id(非资产 id)")}, "id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1758,7 +1758,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"model_reason":        str("可选：换模型理由"),
 			"tool_budget":         intp("工具调用预算(30~600)"),
 			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
-			"run_seconds":         intp("墙钟秒数上限(180~3600)"),
+			"run_seconds":         intp("墙钟秒数上限(180~3600，超界自动夹紧)"),
 			"target_host":         str("主目标主机/域名"),
 			"check_in_minutes":    intp("复查间隔(5~60m，超界自动夹紧)"),
 			"idempotency_key":     str("幂等键"),
@@ -1776,6 +1776,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				intentItem              // 单条模式：顶层 summary/asset_ids/parent_ids/priority
 			}
 			_ = json.Unmarshal(in, &a)
+			if a.Intents != nil && len(a.Intents) == 0 && strings.TrimSpace(a.Summary) == "" {
+				return actool.Errorf("intents 不能为空数组：若无需新增意图请直接调用 planner_decision 或结束本轮；若需派单请提供至少 1 条带 summary 的意图"), nil
+			}
 			batch := len(a.Intents) > 0
 			items := a.Intents
 			if !batch {
@@ -2251,6 +2254,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				factItem            // 单条模式 + 批量默认 intent_id
 			}
 			_ = json.Unmarshal(in, &a)
+			if a.Facts != nil && len(a.Facts) == 0 && strings.TrimSpace(a.Summary) == "" {
+				return actool.Errorf("facts 不能为空数组：请提供至少 1 条带 summary 的事实，或使用顶层 summary 单条写入"), nil
+			}
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {

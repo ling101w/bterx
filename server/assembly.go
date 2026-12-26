@@ -425,6 +425,13 @@ func buildDomainReg(as *db.AssetStore, tr *traffic.Traffic) map[string]actool.Co
 	serverTS.SetVerifier(evidence.NewVerifier(tr, nil))
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
+		// Task-context-only tools (taskID <= 0 or nil ExplorationStore always fail)
+		// must never be registered in the global task-less domainReg, otherwise
+		// ToolResolve re-injects a broken taskID=0 copy when a per-task ToolSet
+		// deliberately hides them (e.g. DropCoverageTools when coverage is disabled).
+		if t.Name() == "list_untested_assets" {
+			continue
+		}
 		reg[t.Name()] = t
 	}
 	return reg

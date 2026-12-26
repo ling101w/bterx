@@ -512,10 +512,10 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 }
 
 // isBreakthroughFactPayload distinguishes genuinely high-leverage exploitation,
-// credential, or access-control breakthrough primitives from routine recon /
-// fingerprint / rejection facts (e.g. "Envoy fingerprint", "403 blocked") so
-// mundane observation facts do not silently reset barren_streak and starve the
-// Blindspot Challenger.
+// credential, or access-control breakthrough primitives from routine recon,
+// negative probe conclusions, restatements, or next-step plans so mundane or
+// failed-check observation facts do not silently reset barren_streak and starve
+// the Blindspot Challenger.
 func isBreakthroughFactPayload(p map[string]any) bool {
 	if len(p) == 0 {
 		return false
@@ -534,31 +534,99 @@ func isBreakthroughFactPayload(p map[string]any) bool {
 	}
 	summary, _ := p["summary"].(string)
 	detail, _ := p["detail"].(string)
-	combined := strings.ToLower(strings.TrimSpace(summary + " " + detail))
+	combined := strings.ToLower(strings.TrimSpace(summary + "\n" + detail))
 	if combined == "" {
 		return false
 	}
-	// Reject negative/blocked/placeholder observations first.
-	for _, neg := range []string{
-		"无漏洞", "未发现漏洞", "未复现", "不可利用", "占位符", "placeholder",
-		"not vulnerable", "false positive", "误报", "仅空列表", "全403", "全 403",
-		"被拦截", "均返回 403", "均返回403", "均返回 404", "均返回404",
-	} {
-		if strings.Contains(combined, neg) {
-			return false
+	clauses := splitFactClauses(combined)
+	for _, clause := range clauses {
+		if clauseIsNonBreakthrough(clause) {
+			continue
+		}
+		if clauseHasDirectBreakthrough(clause) {
+			return true
+		}
+		if clauseHasGatedClassBreakthrough(clause) {
+			return true
 		}
 	}
-	for _, sig := range []string{
-		"越权", "绕过", "未授权访问", "任意文件读取", "任意文件下载", "命令执行", "代码执行",
-		"sql注入", "sql 注入", "注入成功", "凭据泄露", "令牌泄露", "密钥泄露", "token泄露", "token 泄露",
-		"源码泄露", "提权", "账号接管", "接管", "管理员权限", "跨租户读取", "跨租户修改",
-		"auth bypass", "authentication bypass", "authorization bypass", "idor", "bola", "bfla",
-		"ssrf", "sqli", "sql injection", "rce", "command injection", "lfi", "path traversal",
-		"xss", "xxe", "ssti", "csrf bypass", "account takeover", "privilege escalation",
-		"leaked token", "leaked secret", "leaked credential", "leaked key", "valid credential",
-		"x-auth-token", "revocation code", "private key", "aws_secret", "admin access",
+	return false
+}
+
+func splitFactClauses(s string) []string {
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '\n' || r == '。' || r == '；' || r == ';'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func clauseIsNonBreakthrough(clause string) bool {
+	for _, neg := range []string{
+		"无漏洞", "未发现漏洞", "未发现", "未复现", "不可利用", "占位符", "placeholder",
+		"not vulnerable", "false positive", "误报", "仅空列表", "全403", "全 403",
+		"被拦截", "均返回", "无果", "未命中", "无效", "未见", "未触发", "未成功",
+		"未出现", "失败", "证伪", "被拒绝", "被过滤", "已过滤", "被阻断", "不成立",
+		"不存在", "无差异", "无异常", "无变化", "无回显", "无注入", "无绕过", "无越权",
+		"未突破", "0 命中", "0命中", "0 个命中", "无法", "未能", "未实现", "未获得",
+		"下一步", "建议", "待测", "待验证", "后续", "如需", "不排除", "疑似",
+		"猜测", "尝试", "准备", "目标：", "通道复核", "仍有效", "原语复现", "此前已",
+		"dead_end", "dead end", "not injectable", "no hit", "no diff", "no bypass",
+		"failed", "blocked", "filtered", "rejected", "unable to", "cannot",
+		"0 hits", "0 matches", "next step", "suggest", "hypothesis", "attempt",
 	} {
-		if strings.Contains(combined, sig) {
+		if strings.Contains(clause, neg) {
+			return true
+		}
+	}
+	return false
+}
+
+func clauseHasDirectBreakthrough(clause string) bool {
+	for _, sig := range []string{
+		"越权", "未授权访问", "任意文件读取", "任意文件下载", "命令执行", "代码执行",
+		"注入成功", "绕过成功", "提权成功", "凭据泄露", "令牌泄露", "密钥泄露",
+		"token泄露", "token 泄露", "源码泄露", "账号接管", "管理员权限",
+		"跨租户读取", "跨租户修改",
+		"auth bypass", "authentication bypass", "authorization bypass",
+		"account takeover", "privilege escalation",
+		"leaked token", "leaked secret", "leaked credential", "leaked key",
+		"valid credential", "x-auth-token", "revocation code", "private key",
+		"aws_secret", "admin access",
+	} {
+		if strings.Contains(clause, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func clauseHasGatedClassBreakthrough(clause string) bool {
+	hasClass := false
+	for _, cls := range []string{
+		"sql注入", "sql 注入", "ssrf", "sqli", "sql injection", "rce",
+		"command injection", "lfi", "path traversal", "xss", "xxe", "ssti",
+		"idor", "bola", "bfla", "csrf bypass", "绕过", "提权", "接管",
+	} {
+		if strings.Contains(clause, cls) {
+			hasClass = true
+			break
+		}
+	}
+	if !hasClass {
+		return false
+	}
+	for _, verb := range []string{
+		"证实", "实锤", "确认存在", "成功", "触发", "获取", "读取到", "泄露",
+		"命中", "可利用", "已复现", "打通", "confirmed", "verified", "exploited",
+		"succeeded", "triggered", "extracted", "obtained", "dumped", "bypassed",
+	} {
+		if strings.Contains(clause, verb) {
 			return true
 		}
 	}

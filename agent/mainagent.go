@@ -138,6 +138,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
+	tools = tsx.DropCoverageTools(tools)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	sysPrompt := mainAgentSystem(goal, m.workDir, mainDir)
 	if m.srcContextFn != nil {

@@ -25,11 +25,14 @@ func TestNormalizeIntentBudget(t *testing.T) {
 	if _, _, err := NormalizeIntentBudget("turbo", 0); err == nil {
 		t.Fatal("expected invalid budget_tier to error")
 	}
-	if _, _, err := NormalizeIntentBudget("", 60); err == nil {
-		t.Fatal("expected run_seconds below minimum to error")
+	if _, _, err := NormalizeIntentBudget("", -10); err == nil {
+		t.Fatal("expected negative run_seconds to error")
 	}
-	if _, _, err := NormalizeIntentBudget("", 7200); err == nil {
-		t.Fatal("expected run_seconds above maximum to error")
+	if _, sec, err := NormalizeIntentBudget("", 60); err != nil || sec != MinIntentRunSeconds {
+		t.Fatalf("expected run_seconds below minimum to clamp to %d, got (%d, %v)", MinIntentRunSeconds, sec, err)
+	}
+	if _, sec, err := NormalizeIntentBudget("", 7200); err != nil || sec != MaxIntentRunSeconds {
+		t.Fatalf("expected run_seconds above maximum to clamp to %d, got (%d, %v)", MaxIntentRunSeconds, sec, err)
 	}
 }
 
