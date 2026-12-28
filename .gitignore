@@ -73,3 +73,6 @@ release-provenance.json
 web/out/
 *.test
 *.log
+
+# 本地音频/模型权重缓存目录（绝不提交）
+/checkpoints/
