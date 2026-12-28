@@ -44,11 +44,6 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
-    // Mock 预览模式下允许直接停留查看登录页设计。
-    if (process.env.NEXT_PUBLIC_MOCK === "1") {
-      setChecking(false);
-      return;
-    }
     // 已登录直接进主界面（静态导出下无 middleware 代劳这层跳转）。
     const token = auth.getToken();
     if (token) {
@@ -71,10 +66,6 @@ export default function LoginPage() {
     e.preventDefault();
     if (!agreed) {
       setError("请先阅读并同意《使用须知》");
-      return;
-    }
-    if (process.env.NEXT_PUBLIC_MOCK === "1") {
-      window.location.replace("/function/tasks");
       return;
     }
     setLoading(true);

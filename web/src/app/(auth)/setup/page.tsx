@@ -25,10 +25,6 @@ export default function SetupPage() {
   const [unavailable, setUnavailable] = useState(false);
 
   useEffect(() => {
-    if (process.env.NEXT_PUBLIC_MOCK === "1") {
-      setChecking(false);
-      return;
-    }
     api
       .authStatus()
       .then(({ initialized }) => {

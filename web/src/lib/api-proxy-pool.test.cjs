@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 // Exercise the real API methods with fixture HTTP responses, without a running
-// backend or Next.js. Only the optional demo transport is replaced.
+// backend or Next.js.
 const compiled = ts.transpileModule(fs.readFileSync(path.join(__dirname, "api.ts"), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
@@ -18,8 +18,6 @@ function client(payload) {
     process: { env: {} },
     URLSearchParams,
     require: (id) => {
-      if (id === "@/lib/mock/enabled") return { MOCK: false };
-      if (id === "@/lib/mock/handler") return { mockHandle: () => assert.fail("unexpected demo request") };
       throw new Error(`Unexpected runtime import: ${id}`);
     },
     fetch: async () => ({ ok: true, status: 200, json: async () => payload }),

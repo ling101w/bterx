@@ -52,7 +52,6 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, openSSE } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -704,7 +703,6 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
   // guarded so a switch away can't corrupt the view.
   const loadSession = React.useCallback(
     (key: string) => {
-      if (MOCK) return; // MOCK preloads everything up front
       if (loadingKeysRef.current.has(key)) return; // already in flight (e.g. main on mount)
       loadingKeysRef.current.add(key);
       const token = (reqTokenRef.current[key] ?? 0) + 1;
@@ -932,41 +930,6 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
     // mount) won't double-load it and pre-empt the SSE opened here.
     loadingKeysRef.current = new Set([mainSessionKey(0)]);
     let alive = true;
-
-    // MOCK demo: no SSE backend — pull one activity snapshot and bucket by session.
-    if (MOCK) {
-      api
-        .activity(taskId)
-        .then((r) => {
-          if (!alive) return;
-          const buckets: SessionStore = {};
-          for (const a of r.items) {
-            const k = sessionKeyOf(a);
-            if (!buckets[k]) buckets[k] = emptyState();
-            buckets[k].items.push(a);
-          }
-          for (const k of Object.keys(buckets)) {
-            const st = buckets[k];
-            st.items.sort((p, q) => p.seq - q.seq);
-            st.loaded = true;
-            st.hasMore = false;
-            st.earliestSeq = st.items.length ? st.items[0].seq : 0;
-            st.lastTs = st.items.length ? st.items[st.items.length - 1].ts : "";
-          }
-          buckets[mainSessionKey(0)] ??= { ...emptyState(), loaded: true };
-          buckets.system ??= { ...emptyState(), loaded: true };
-          setStore(buckets);
-        })
-        .catch(() =>
-          setStore({
-            [mainSessionKey(0)]: { ...emptyState(), loaded: true },
-            system: { ...emptyState(), loaded: true },
-          }),
-        );
-      return () => {
-        alive = false;
-      };
-    }
 
     const token = (reqTokenRef.current.mainboot ?? 0) + 1;
     reqTokenRef.current.mainboot = token;
@@ -1636,27 +1599,25 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
                   </>
                 )}
               </button>
-              {!MOCK && (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 text-[10px]",
-                    sseLive ? "text-emerald-500" : "text-amber-500",
-                  )}
-                  title={sseLive ? "实时连接正常" : "实时连接中断，正在自动重连（历史仍可见）"}
-                >
-                  {sseLive ? (
-                    <>
-                      <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
-                      实时
-                    </>
-                  ) : (
-                    <>
-                      <WifiOffIcon className="size-3" />
-                      重连中
-                    </>
-                  )}
-                </span>
-              )}
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 text-[10px]",
+                  sseLive ? "text-emerald-500" : "text-amber-500",
+                )}
+                title={sseLive ? "实时连接正常" : "实时连接中断，正在自动重连（历史仍可见）"}
+              >
+                {sseLive ? (
+                  <>
+                    <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
+                    实时
+                  </>
+                ) : (
+                  <>
+                    <WifiOffIcon className="size-3" />
+                    重连中
+                  </>
+                )}
+              </span>
             </div>
             {taskTokens && (
               <Tooltip>

@@ -18,8 +18,6 @@ function client(fetch) {
     window: {},
     localStorage: { getItem: () => "test-admin-token" },
     require: (id) => {
-      if (id === "@/lib/mock/enabled") return { MOCK: false };
-      if (id === "@/lib/mock/handler") return { mockHandle: () => assert.fail("unexpected demo request") };
       throw new Error(`Unexpected runtime import: ${id}`);
     },
     fetch,
