@@ -103,6 +103,7 @@ export default function NotifyPage() {
       taskIDsText: (f.task_ids ?? []).join(","),
       assetIDsText: (f.asset_ids ?? []).join(","),
       onStatusChange: f.on_status_change ?? false,
+      onOperationalEvents: f.on_operational_events ?? false,
     });
     setOpen(true);
   }
@@ -160,6 +161,7 @@ export default function NotifyPage() {
       task_ids: parseIDs(form.taskIDsText),
       asset_ids: parseIDs(form.assetIDsText),
       on_status_change: form.onStatusChange,
+      on_operational_events: form.onOperationalEvents,
     };
   }
 
@@ -577,6 +579,14 @@ export default function NotifyPage() {
                       aria-label="接收状态变更"
                     />
                     漏洞处置状态变更时也推送（仅实时模式）
+                  </div>
+                  <div className="flex items-center gap-2 text-sm">
+                    <Switch
+                      checked={form.onOperationalEvents}
+                      onCheckedChange={(v) => setF({ onOperationalEvents: v })}
+                      aria-label="接收运维告警"
+                    />
+                    接收运维告警（任务暂停、等待审批、完成/超时、代理耗尽等）
                   </div>
                 </div>
               </div>

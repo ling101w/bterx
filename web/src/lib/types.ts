@@ -1153,6 +1153,7 @@ export interface NotificationFilter {
   vulnclass_include?: string[]; // 空=全收；非空则要求漏洞类型命中任一关键词（大小写不敏感子串）
   vulnclass_exclude?: string[]; // 命中任一关键词即排除（排除优先于包含）
   on_status_change?: boolean; // 是否也接收漏洞处置状态变更事件
+  on_operational_events?: boolean; // 是否接收运维告警事件（任务暂停、等待审批、任务完成/超时、代理耗尽等）
 }
 
 // NotificationChannel 是一个渠道实例。config 的字段随 kind 而异，
