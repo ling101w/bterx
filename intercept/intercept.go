@@ -190,6 +190,7 @@ var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	"http_send", "race_probe", "ws_probe",
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on

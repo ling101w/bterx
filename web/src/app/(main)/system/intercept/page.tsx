@@ -128,7 +128,13 @@ const SDK_WRITE: Tool[] = [
   sdkTool("MultiEdit", "批量编辑文件"),
 ];
 
-const SDK_KEYS = new Set([...SDK_EXEC, ...SDK_WRITE].map((t) => t.key));
+const SRC_NET_PROBE: Tool[] = [
+  sdkTool("http_send",  "托管 HTTP 发包（支持密封身份与动态加签）"),
+  sdkTool("race_probe", "真并发竞态发包探测（末字节/HTTP2 屏障）"),
+  sdkTool("ws_probe",   "WebSocket / SSE 帧注入与断线重放探测"),
+];
+
+const SDK_KEYS = new Set([...SDK_EXEC, ...SDK_WRITE, ...SRC_NET_PROBE].map((t) => t.key));
 
 function groupTools(dbTools: Tool[]) {
   const sys: Tool[] = [], custom: Tool[] = [];
@@ -138,10 +144,11 @@ function groupTools(dbTools: Tool[]) {
     else          custom.push(t);
   }
   return [
-    { label: "执行类",      tools: SDK_EXEC },
-    { label: "写入/编辑类", tools: SDK_WRITE },
-    { label: "系统工具",    tools: sys },
-    { label: "自定义工具",  tools: custom },
+    { label: "执行类",                tools: SDK_EXEC },
+    { label: "写入/编辑类",           tools: SDK_WRITE },
+    { label: "发包与协议探测（SRC）", tools: SRC_NET_PROBE },
+    { label: "系统工具",              tools: sys },
+    { label: "自定义工具",            tools: custom },
   ].filter((g) => g.tools.length > 0);
 }
 
