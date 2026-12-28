@@ -76,3 +76,7 @@ web/out/
 
 # 本地音频/模型权重缓存目录（绝不提交）
 /checkpoints/
+
+# 竞赛特化外层调度器运行产物与本地配置（绝不提交）
+/contest/tsec_runs/
+/contest/tsec_runner/.env
