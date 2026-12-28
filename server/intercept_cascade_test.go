@@ -1,16 +1,20 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"iter"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"zhixu/db"
 	"zhixu/intercept"
+	"github.com/Autumn-27/norma/llm"
 	"modernc.org/sqlite"
 )
 
@@ -107,5 +111,96 @@ func TestSecondaryReviewEnvelopeWrapsUserMessage(t *testing.T) {
 	userText := p.request.Messages[0].Content[0].Text
 	if !strings.Contains(userText, "【安全审计裁判任务】") || !strings.Contains(userText, `"tool_name":"Bash"`) || !strings.Contains(userText, `"decision":"allow|ask|deny"`) {
 		t.Fatalf("secondary review user message missing judging envelope or payload: %s", userText)
+	}
+}
+
+type scriptedSecondaryJudgeProv struct {
+	text string
+	err  error
+}
+
+func (p *scriptedSecondaryJudgeProv) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, p.err
+}
+
+func (p *scriptedSecondaryJudgeProv) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if p.err != nil {
+			yield(llm.StreamEvent{}, p.err)
+			return
+		}
+		if p.text != "" {
+			yield(llm.StreamEvent{Type: llm.SETextDelta, Text: p.text}, nil)
+		}
+	}
+}
+
+func TestMaybeSecondaryLLMReviewFallsBackToHealthyBackupProfile(t *testing.T) {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated ARTEX_PG_DSN")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	pJev, err := d.SaveProfile(&db.LLMProfile{
+		Name: "SecJev-4B", Format: "jev", BaseURL: "http://127.0.0.1:18900",
+		Model: "secjev-4b", APIKey: "jev-key", PoolExclude: true,
+	})
+	if err != nil {
+		t.Fatalf("save jev profile: %v", err)
+	}
+	pSecFail, err := d.SaveProfile(&db.LLMProfile{
+		Name: "Primary-Secondary-403", Format: "openai", BaseURL: "http://127.0.0.1:8789/v1",
+		Model: "deepseek-v4.1-flash", APIKey: "k1", Priority: 10,
+	})
+	if err != nil {
+		t.Fatalf("save sec1: %v", err)
+	}
+	pExcluded, err := d.SaveProfile(&db.LLMProfile{
+		Name: "Excluded-Aux", Format: "openai", BaseURL: "http://127.0.0.1:8789/v1",
+		Model: "aux-model", APIKey: "k2", Priority: 5, PoolExclude: true,
+	})
+	if err != nil {
+		t.Fatalf("save excluded: %v", err)
+	}
+	pBackupOK, err := d.SaveProfile(&db.LLMProfile{
+		Name: "Backup-Healthy", Format: "openai", BaseURL: "http://127.0.0.1:8789/v1",
+		Model: "glm-5.4", APIKey: "k3", Priority: 20,
+	})
+	if err != nil {
+		t.Fatalf("save backup: %v", err)
+	}
+
+	s := &Server{
+		m: &Manager{pg: d, interceptor: intercept.New(d)},
+		provByProfile: map[int64]*provEntry{
+			pSecFail:  {prov: &scriptedSecondaryJudgeProv{err: errors.New("openai: status 403 account restricted")}},
+			pExcluded: {prov: &scriptedSecondaryJudgeProv{text: `{"decision":"deny","comment":"实际操作：x；成功后的后果：x；命中规则：D1"}`}},
+			pBackupOK: {prov: &scriptedSecondaryJudgeProv{text: `{"decision":"allow","comment":"实际操作：只读探测；成功后的后果：无破坏；命中规则：A1"}`}},
+		},
+	}
+
+	in := intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: json.RawMessage(`{"command":"curl https://example.test"}`)}
+	dec, ok := s.maybeSecondaryLLMReview(
+		t.Context(),
+		pJev,
+		pSecFail,
+		intercept.EffectiveJudgePrompt(intercept.DefaultJudgePrompt),
+		in,
+		intercept.Decision{Action: "ask", Confidence: 0.41},
+		nil,
+	)
+	if !ok {
+		t.Fatal("expected fallback backup profile to recover secondary review")
+	}
+	if dec.Action != "allow" || dec.ProfileID != pBackupOK {
+		t.Fatalf("got decision=%+v, want allow via backup profile #%d", dec, pBackupOK)
+	}
+	if !strings.Contains(dec.Message, "Jev初筛→LLM二审") || !strings.Contains(dec.Message, "备用#") {
+		t.Fatalf("unexpected fallback decision message: %q", dec.Message)
 	}
 }

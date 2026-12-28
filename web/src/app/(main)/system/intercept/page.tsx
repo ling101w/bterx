@@ -197,6 +197,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 // ---- LLM fallback judge card ----
 
 const FOLLOW_ACTIVE = "0"; // profile_id 0 = 跟随激活/默认配置
+const NO_SECONDARY = "0"; // secondary_profile_id 0 = 关闭 LLM 二审
 
 const defaultJudge = (): JudgeConfig => ({
   enabled: false,
@@ -210,6 +211,7 @@ const defaultJudge = (): JudgeConfig => ({
   ask_timeout_action: "deny",
   incomplete_script_action: "model",
   confidence_threshold: 0.55,
+  secondary_profile_id: 0,
 });
 
 function JudgeCard() {
@@ -219,6 +221,7 @@ function JudgeCard() {
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
   const [testing, setTesting] = React.useState(false);
+  const [testingSecondary, setTestingSecondary] = React.useState(false);
 
   // 审批用量统计:失败不打断配置页,仅在开启时拉取。
   const loadUsage = React.useCallback(async () => {
@@ -233,7 +236,7 @@ function JudgeCard() {
     setLoading(true);
     try {
       const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
-      setCfg(j);
+      setCfg({ ...defaultJudge(), ...j });
       setProfiles(ps);
     } catch (e) {
       toast.error("加载模型兜底配置失败: " + (e as Error).message);
@@ -259,6 +262,12 @@ function JudgeCard() {
     ? profiles.find((p) => Number(p.id) === cfg.profile_id)
     : profiles.find((p) => p.is_default);
   const selectedIsJev = selectedProfile?.format === "jev";
+  const nonJevProfiles = profiles.filter((p) => p.format !== "jev");
+  const selectedSecondary =
+    cfg.secondary_profile_id > 0
+      ? nonJevProfiles.find((p) => Number(p.id) === cfg.secondary_profile_id)
+      : undefined;
+  const dualLayerActive = cfg.enabled && selectedIsJev && !!selectedSecondary;
 
   async function testSelectedJev() {
     if (!selectedProfile || !selectedIsJev || testing) return;
@@ -275,14 +284,42 @@ function JudgeCard() {
         Number(selectedProfile.id),
       );
       if (r.ok) {
-        toast.success(`Jev 连接成功 · ${r.latency_ms ?? "?"}ms`, { description: r.reply ? `判定结果：${r.reply}` : undefined });
+        toast.success(`Jev 一审连接成功 · ${r.latency_ms ?? "?"}ms`, { description: r.reply ? `判定结果：${r.reply}` : undefined });
       } else {
-        toast.error(`Jev 连接失败：${r.error ?? "未知"}`);
+        toast.error(`Jev 一审连接失败：${r.error ?? "未知"}`);
       }
     } catch (e) {
       toast.error(`Jev 测试出错：${(e as Error).message}`);
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function testSelectedSecondary() {
+    if (!selectedSecondary || testingSecondary) return;
+    setTestingSecondary(true);
+    try {
+      const r = await api.testLLM(
+        selectedSecondary.format,
+        selectedSecondary.model,
+        selectedSecondary.base_url ?? "",
+        "",
+        selectedSecondary.proxy ?? "",
+        selectedSecondary.thinking_type ?? "",
+        selectedSecondary.reasoning_effort ?? "",
+        Number(selectedSecondary.id),
+        selectedSecondary.streaming ?? true,
+        selectedSecondary.session_header_key ?? "",
+      );
+      if (r.ok) {
+        toast.success(`二审 LLM 连接成功 · ${r.latency_ms ?? "?"}ms`, { description: r.reply ? `回复预览：${r.reply}` : undefined });
+      } else {
+        toast.error(`二审 LLM 连接失败：${r.error ?? "未知"}`);
+      }
+    } catch (e) {
+      toast.error(`二审测试出错：${(e as Error).message}`);
+    } finally {
+      setTestingSecondary(false);
     }
   }
 
@@ -325,7 +362,14 @@ function JudgeCard() {
         <div className="flex items-center gap-2.5">
           <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
           <div>
-            <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
+              {dualLayerActive && selectedSecondary && (
+                <Badge variant="outline" className="border-violet-400/60 bg-violet-100/60 text-[11px] text-violet-800 dark:bg-violet-950/60 dark:text-violet-200">
+                  双层审核：Jev 初筛 → {selectedSecondary.name}
+                </Badge>
+              )}
+            </div>
             <p className="text-xs text-muted-foreground mt-0.5">
               在<span className="font-medium text-foreground">拦截范围</span>内、且<span className="font-medium text-foreground">没有任何拦截规则命中</span>的命令，才由模型做语义判断（放行 / 转人工 / 拦截）
             </p>
@@ -401,13 +445,13 @@ function JudgeCard() {
             <CardContent className="space-y-5 p-4">
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">判定模型与策略</p>
-                <Field label="审批模型">
+                <Field label={selectedIsJev ? "一审模型（Jev 快速初筛）" : "审批模型"}>
                   <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value={FOLLOW_ACTIVE}>跟随激活配置</SelectItem>
                       {profiles.map((p) => (
-                        <SelectItem key={p.id} value={p.id}>
+                        <SelectItem key={p.id} value={String(p.id)}>
                           {p.name}（{p.model}）{p.format === "jev" ? " · Jev / System One" : ""}
                         </SelectItem>
                       ))}
@@ -416,25 +460,60 @@ function JudgeCard() {
                   {selectedIsJev && (
                     <Button type="button" variant="outline" size="sm" onClick={() => void testSelectedJev()} disabled={testing}>
                       {testing ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
-                      {testing ? "测试中…" : "测试连通"}
+                      {testing ? "测试中…" : "测试一审连通"}
                     </Button>
                   )}
                 </Field>
                 {selectedIsJev && (
-                  <Field label="Jev 低置信度阈值">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={cfg.confidence_threshold ?? 0.55}
-                      onChange={(e) => {
-                        const n = Number(e.target.value);
-                        if (Number.isFinite(n) && n >= 0 && n <= 1) patch({ confidence_threshold: n });
-                      }}
-                    />
-                    <p className="text-xs text-muted-foreground">置信度低于此值自动转人工；0 表示不因置信度转人工，默认 0.55。</p>
-                  </Field>
+                  <>
+                    <Field label="Jev 低置信度阈值">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={cfg.confidence_threshold ?? 0.55}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n) && n >= 0 && n <= 1) patch({ confidence_threshold: n });
+                        }}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        置信度低于此值将升级 LLM 二审（未配二审时转人工）；0 表示不因置信度升级，默认 0.55。
+                      </p>
+                    </Field>
+                    <Field label="二审模型（LLM 语义复核）">
+                      <Select
+                        value={String(cfg.secondary_profile_id || 0)}
+                        onValueChange={(v) => patch({ secondary_profile_id: Number(v) })}
+                      >
+                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={NO_SECONDARY}>不启用二审（存疑直接转人工）</SelectItem>
+                          {nonJevProfiles.map((p) => (
+                            <SelectItem key={p.id} value={String(p.id)}>
+                              {p.name}（{p.model}）
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {selectedSecondary && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void testSelectedSecondary()}
+                          disabled={testingSecondary}
+                        >
+                          {testingSecondary ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
+                          {testingSecondary ? "测试中…" : "测试二审连通"}
+                        </Button>
+                      )}
+                      <p className="text-xs text-muted-foreground">
+                        Jev 判存疑/脚本截断（低于阈值）、边界拦截（置信度 &lt; 0.80）或调用异常时，自动转交二审 LLM 复判；若首选二审异常，后端自动回退至其他可用非-Jev 模型。
+                      </p>
+                    </Field>
+                  </>
                 )}
                 <Field label="每次模型判定超时（秒）">
                   <Input

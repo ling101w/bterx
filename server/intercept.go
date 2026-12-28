@@ -114,6 +114,44 @@ func shouldEscalateJevToSecondary(decision intercept.Decision, reviewErr error) 
 	return false, ""
 }
 
+// maxSecondaryJudgeCandidates caps total LLM profiles attempted during a single
+// System 1 (Jev) -> System 2 (LLM) escalation so failures fail over cleanly
+// without unbounded wait.
+const maxSecondaryJudgeCandidates = 3
+
+func (s *Server) secondaryJudgeCandidates(primaryID, secondaryID int64) []int64 {
+	if secondaryID <= 0 || secondaryID == primaryID || s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	seen := map[int64]bool{primaryID: true}
+	out := make([]int64, 0, maxSecondaryJudgeCandidates)
+	if secProf, err := s.m.pg.ProfileByID(secondaryID); err == nil && secProf != nil && secProf.Format != "jev" {
+		out = append(out, secondaryID)
+		seen[secondaryID] = true
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	all, err := s.m.pg.ListProfiles()
+	if err != nil {
+		return out
+	}
+	for _, p := range all {
+		if len(out) >= maxSecondaryJudgeCandidates {
+			break
+		}
+		if seen[p.ID] || p.Format == "jev" || p.PoolExclude {
+			continue
+		}
+		if s.llmHealth != nil && s.llmHealth.IsOpen(p.ID) {
+			continue
+		}
+		out = append(out, p.ID)
+		seen[p.ID] = true
+	}
+	return out
+}
+
 func (s *Server) maybeSecondaryLLMReview(ctx context.Context, primaryID, secondaryID int64, prompt string, input intercept.ReviewInput, primary intercept.Decision, primaryErr error) (intercept.Decision, bool) {
 	if secondaryID <= 0 || secondaryID == primaryID || s == nil || s.m == nil || s.m.pg == nil {
 		return intercept.Decision{}, false
@@ -122,26 +160,35 @@ func (s *Server) maybeSecondaryLLMReview(ctx context.Context, primaryID, seconda
 	if !escalate {
 		return intercept.Decision{}, false
 	}
-	secProf, err := s.m.pg.ProfileByID(secondaryID)
-	if err != nil || secProf == nil || secProf.Format == "jev" {
+	cands := s.secondaryJudgeCandidates(primaryID, secondaryID)
+	if len(cands) == 0 {
 		return intercept.Decision{}, false
 	}
-	prov, _, ok := s.providerForProfile(secondaryID)
-	if !ok {
-		return intercept.Decision{}, false
+	for idx, candID := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		prov, _, ok := s.providerForProfile(candID)
+		if !ok {
+			continue
+		}
+		text, err := secondaryReviewCompletion(ctx, prov, prompt, input)
+		if err != nil {
+			log.Printf("[intercept-cascade] secondary profile #%d failed after %s: %v", candID, reason, err)
+			continue
+		}
+		v := intercept.ParseVerdict(text)
+		if v.Action == "" {
+			log.Printf("[intercept-cascade] secondary profile #%d returned unparseable verdict after %s", candID, reason)
+			continue
+		}
+		msg := fmt.Sprintf("[Jev初筛→LLM二审(%s)] %s", reason, v.Reason)
+		if idx > 0 {
+			msg = fmt.Sprintf("[Jev初筛→LLM二审(%s·备用#%d)] %s", reason, candID, v.Reason)
+		}
+		return intercept.Decision{Action: v.Action, ProfileID: candID, Message: msg}, true
 	}
-	text, err := secondaryReviewCompletion(ctx, prov, prompt, input)
-	if err != nil {
-		log.Printf("[intercept-cascade] secondary profile #%d failed after %s: %v", secondaryID, reason, err)
-		return intercept.Decision{}, false
-	}
-	v := intercept.ParseVerdict(text)
-	if v.Action == "" {
-		log.Printf("[intercept-cascade] secondary profile #%d returned unparseable verdict after %s", secondaryID, reason)
-		return intercept.Decision{}, false
-	}
-	msg := fmt.Sprintf("[Jev初筛→LLM二审(%s)] %s", reason, v.Reason)
-	return intercept.Decision{Action: v.Action, ProfileID: secondaryID, Message: msg}, true
+	return intercept.Decision{}, false
 }
 
 func (s *Server) recordJevJudgeUsage(ctx context.Context, profile *db.LLMProfile, usage jev.Usage, started time.Time, callErr error) {
