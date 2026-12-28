@@ -491,6 +491,80 @@ func joinUpstreamLLMURL(baseURL, subpath, rawQuery string) string {
 	return full
 }
 
+// rewriteRequestForCandidate adapts the forwarded JSON body to the candidate
+// profile. For the primary candidate (failover=false), only the top-level
+// "model" is reconciled and the client's reasoning_effort passes through
+// untouched. On failover to a backup profile (failover=true), reasoning_effort
+// (or Anthropic output_config.effort) is also aligned to the backup profile so
+// an upstream-specific effort such as "max" does not cause 400 on a backup
+// model that does not support it.
+func rewriteRequestForCandidate(body []byte, target agent.Config, failover bool) []byte {
+	if !failover {
+		return rewriteRequestModelJSON(body, target.Model)
+	}
+	if len(body) == 0 {
+		return body
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	changed := false
+	if tm := strings.TrimSpace(target.Model); tm != "" {
+		var cur string
+		if rawCur, ok := obj["model"]; !ok || json.Unmarshal(rawCur, &cur) != nil || cur != tm {
+			if enc, err := json.Marshal(tm); err == nil {
+				obj["model"] = enc
+				changed = true
+			}
+		}
+	}
+	effort := strings.TrimSpace(target.ReasoningEffort)
+	if normalizeLLMFormat(target.Format) == llm.FormatAnthropic {
+		if rawOC, ok := obj["output_config"]; ok {
+			var oc map[string]json.RawMessage
+			if json.Unmarshal(rawOC, &oc) == nil && oc != nil {
+				if _, hasEffort := oc["effort"]; hasEffort || effort != "" {
+					if effort == "" {
+						delete(oc, "effort")
+					} else if enc, err := json.Marshal(effort); err == nil {
+						oc["effort"] = enc
+					}
+					if len(oc) == 0 {
+						delete(obj, "output_config")
+					} else if encOC, err := json.Marshal(oc); err == nil {
+						obj["output_config"] = encOC
+					}
+					changed = true
+				}
+			}
+		}
+	} else {
+		if effort == "" {
+			if _, ok := obj["reasoning_effort"]; ok {
+				delete(obj, "reasoning_effort")
+				changed = true
+			}
+		} else {
+			var cur string
+			if rawCur, ok := obj["reasoning_effort"]; !ok || json.Unmarshal(rawCur, &cur) != nil || cur != effort {
+				if enc, err := json.Marshal(effort); err == nil {
+					obj["reasoning_effort"] = enc
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // rewriteRequestModelJSON rewrites only the top-level JSON "model" string when
 // failing over to a backup profile with a different model ID.
 func rewriteRequestModelJSON(body []byte, targetModel string) []byte {
@@ -579,7 +653,7 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	for idx, cand := range candidates {
 		hasMore := idx < len(candidates)-1
 		upURL := joinUpstreamLLMURL(cand.cfg.BaseURL, req.URL.Path, req.URL.RawQuery)
-		sendBody := rewriteRequestModelJSON(reqBody, cand.cfg.Model)
+		sendBody := rewriteRequestForCandidate(reqBody, cand.cfg, idx > 0)
 		gateKey := upstreamGateKey(cand.cfg.BaseURL, cand.cfg.APIKey)
 
 		client, cerr := p.clientForProxy(cand.cfg.Proxy)

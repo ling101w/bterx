@@ -1643,12 +1643,18 @@ func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
 	reasoning := strings.TrimSpace(cfg.ReasoningEffort) != "" || strings.EqualFold(strings.TrimSpace(cfg.ThinkingType), "enabled")
 
 	thinkingLevel := "off"
+	var thinkingLevelMap map[string]any
 	if reasoning {
 		switch strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)) {
 		case "minimal", "low", "medium", "high", "xhigh":
 			thinkingLevel = strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort))
 		case "max":
-			thinkingLevel = "high"
+			// Pi CLI --thinking accepts minimal/low/medium/high/xhigh, while pi-ai
+			// natively resolves model.thinkingLevelMap[level] into upstream
+			// reasoning_effort (or Anthropic effort). Map xhigh -> max so workers
+			// actually send reasoning_effort="max" instead of downgrading to high.
+			thinkingLevel = "xhigh"
+			thinkingLevelMap = map[string]any{"xhigh": "max"}
 		default:
 			thinkingLevel = "high"
 		}
@@ -1662,6 +1668,9 @@ func buildPiModelsJSON(cfg Config) ([]byte, string, error) {
 		"contextWindow": cw,
 		"maxTokens":     mt,
 		"cost":          map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+	}
+	if len(thinkingLevelMap) > 0 {
+		modelEntry["thinkingLevelMap"] = thinkingLevelMap
 	}
 	if api == "openai-completions" {
 		maxTokField := strings.TrimSpace(cfg.MaxTokensField)

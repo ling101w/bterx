@@ -16,11 +16,13 @@ import (
 // PlannerLLMProfile is the secret-free model profile metadata exposed to the
 // unified Task Commander (Planner) for active model tiering.
 type PlannerLLMProfile struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Model     string `json:"model"`
-	Format    string `json:"format"`
-	IsDefault bool   `json:"is_default,omitempty"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Model           string `json:"model"`
+	Format          string `json:"format"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	ThinkingType    string `json:"thinking_type,omitempty"`
+	IsDefault       bool   `json:"is_default,omitempty"`
 }
 
 const (

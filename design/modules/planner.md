@@ -24,9 +24,9 @@
   - 被动实时概览：每轮自动随 `graph_overview.running_intents` 下发，无需调用工具；
   - 主动详情查看：`get_worker_trace(intent_id)` 查看任意运行中或已完成 Worker 的逐步动作摘要流，支持 `q` 关键字过滤与 `step_ids` 拉取完整原始输出。
 - **执行控制（`execution_control`）**：
-  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids`、`coverage_key` 与指定模型 Profile；全并发放开（无 `host_lock` / `resource_key` / `lane` 意图互斥锁，避免跨站或同站多模块假死锁）；
+  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids`、`coverage_key` 与指定模型 Profile（结合 `graph_overview.llm_profiles[].reasoning_effort` 区分默认 `high` 档与 `max` 深度思考档）；全并发放开（无 `host_lock` / `resource_key` / `lane` 意图互斥锁，避免跨站或同站多模块假死锁）；
   - `steer_work`：向运行中的 Worker 注入纠偏提示（单意图冷却 2m，上限 3 次）；
-  - `escalate_work`：原地终止当前弱模型 Worker，保留意图 ID 与工作目录真实产物，切换至指定的强模型 Profile 并仅移交分层客观终端输出重新入队；
+  - `escalate_work`：原地终止当前弱模型或 `high` 档 Worker，保留意图 ID 与工作目录真实产物，切换至指定的同模型 `max` 档或更强模型 Profile 并仅移交分层客观终端输出重新入队；
   - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。
 - **证据修订（`evidence_revision`）**：`retract_fact`（将失实事实标记为 `disputed` / `retracted` 并追加不可覆盖的 `retraction_history` 审计记录）、`record_asset_note`。
 - **目标验收（`goal_verification`）**：逐字核对目标硬指标（严重级别、数量、指定范围），结合 `list_findings` 核实本任务 `confirmed` 实证后，调用 `prove_goal` 完成验收。

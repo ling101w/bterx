@@ -254,6 +254,99 @@ func TestPiLLMProxyQuotaFailoverRewritesModelAndTripsPrimary(t *testing.T) {
 	}
 }
 
+func TestPiLLMProxyFailoverAlignsReasoningEffort(t *testing.T) {
+	var primaryEffort, backupEffort string
+	var backupHasEffort bool
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		primaryEffort, _ = payload["reasoning_effort"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"insufficient_quota","message":"quota exceeded"}}`))
+	}))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		v, ok := payload["reasoning_effort"]
+		backupHasEffort = ok
+		if s, ok2 := v.(string); ok2 {
+			backupEffort = s
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer backup.Close()
+
+	proxy := &piLLMProxy{
+		label: "test-effort-failover",
+		resolve: func(llm.Format) ([]piProxyCandidate, error) {
+			return []piProxyCandidate{
+				{
+					profileID: 1,
+					name:      "deepseek-max",
+					cfg: agent.Config{
+						Format:          llm.FormatOpenAI,
+						BaseURL:         primary.URL + "/v1",
+						APIKey:          "sk-p",
+						Model:           "deepseek-v4.1-flash",
+						ReasoningEffort: "max",
+					},
+				},
+				{
+					profileID: 2,
+					name:      "glm-high",
+					cfg: agent.Config{
+						Format:          llm.FormatOpenAI,
+						BaseURL:         backup.URL + "/v1",
+						APIKey:          "sk-b",
+						Model:           "glm-5.4",
+						ReasoningEffort: "high",
+					},
+				},
+			}, nil
+		},
+		health:    llmpool.NewRegistry(nil, nil),
+		gate:      newLLMConcurrencyGate(2),
+		backoffFn: func(int, bool, agent.RetryConfig) time.Duration { return time.Millisecond },
+		clients:   map[string]*http.Client{},
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash","reasoning_effort":"max","messages":[]}`))
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if primaryEffort != "max" {
+		t.Fatalf("expected primary to preserve reasoning_effort=max, got %q", primaryEffort)
+	}
+	if !backupHasEffort || backupEffort != "high" {
+		t.Fatalf("expected backup failover to align reasoning_effort=high, got present=%v val=%q", backupHasEffort, backupEffort)
+	}
+
+	// Backup without reasoning_effort strips inherited "max" instead of risking 400.
+	stripped := rewriteRequestForCandidate(
+		[]byte(`{"model":"deepseek-v4.1-flash","reasoning_effort":"max","messages":[]}`),
+		agent.Config{Format: llm.FormatOpenAI, Model: "plain-model", ReasoningEffort: ""},
+		true,
+	)
+	var parsed map[string]any
+	if err := json.Unmarshal(stripped, &parsed); err != nil {
+		t.Fatalf("unmarshal stripped: %v", err)
+	}
+	if _, exists := parsed["reasoning_effort"]; exists {
+		t.Fatalf("expected reasoning_effort stripped for empty backup effort, got %s", string(stripped))
+	}
+	if parsed["model"] != "plain-model" {
+		t.Fatalf("expected model rewritten to plain-model, got %v", parsed["model"])
+	}
+}
+
 func TestPiLLMProxySharesProfileMaxConcurrencyLimiter(t *testing.T) {
 	var inFlight int32
 	var peak int32

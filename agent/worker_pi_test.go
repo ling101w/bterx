@@ -52,6 +52,35 @@ func TestBuildPiModelsJSONAndEnv(t *testing.T) {
 		t.Fatalf("unexpected glm models.json (lvl=%q): %s", lvlZai, string(rawZai))
 	}
 
+	rawMax, lvlMax, err := buildPiModelsJSON(Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         "http://127.0.0.1:8789/v1",
+		APIKey:          "sk-test-3",
+		Model:           "deepseek-v4.1-flash",
+		ReasoningEffort: "max",
+	})
+	if err != nil {
+		t.Fatalf("buildPiModelsJSON deepseek max: %v", err)
+	}
+	if lvlMax != "xhigh" {
+		t.Fatalf("expected thinking level xhigh for max effort, got %q", lvlMax)
+	}
+	var maxDoc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ID               string            `json:"id"`
+				Reasoning        bool              `json:"reasoning"`
+				ThinkingLevelMap map[string]string `json:"thinkingLevelMap"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(rawMax, &maxDoc); err != nil {
+		t.Fatalf("unmarshal max models.json: %v", err)
+	}
+	if got := maxDoc.Providers["bterx"].Models[0].ThinkingLevelMap["xhigh"]; got != "max" {
+		t.Fatalf("expected thinkingLevelMap[xhigh]=max, got %q (raw=%s)", got, string(rawMax))
+	}
+
 	t.Setenv("ARTEX_FORCE_MITM_PROXY", "")
 	origMITM := WorkerFullMITMCaptureEnabled
 	t.Cleanup(func() { WorkerFullMITMCaptureEnabled = origMITM })

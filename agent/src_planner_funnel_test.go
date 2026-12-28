@@ -48,10 +48,14 @@ func TestSRCPlannerUnifiedContractAndNoTodoWrite(t *testing.T) {
 			t.Fatalf("plannerDefaultTmpl still contains retired phrase %q", forbidden)
 		}
 	}
-	for _, want := range []string{"cross_asset_clues", "planner_memo", "PARKED:", EscalateWorkToolName} {
+	for _, want := range []string{"cross_asset_clues", "planner_memo", "PARKED:", EscalateWorkToolName, "reasoning_effort", "max"} {
 		if !strings.Contains(plannerDefaultTmpl, want) {
 			t.Fatalf("plannerDefaultTmpl missing guidance %q", want)
 		}
+	}
+	profJSON, err := json.Marshal(PlannerLLMProfile{ID: 6, Name: "DeepSeek MAX", Model: "deepseek-v4.1-flash", Format: "openai", ReasoningEffort: "max"})
+	if err != nil || !strings.Contains(string(profJSON), `"reasoning_effort":"max"`) {
+		t.Fatalf("PlannerLLMProfile must serialize reasoning_effort for planner tiering: %s (err=%v)", string(profJSON), err)
 	}
 	for _, seed := range BuiltinToolSeeds() {
 		if seed.Key == TriageAssetsToolName {

@@ -27,6 +27,7 @@
 | 大输出溢出 | `>24KB` 自动落盘 `.tool-results/`（上下文仅留头 600 + 尾 400 字符预览） | SDK `ToolOutputDir` 落 `cmd-output/` |
 | 上下文压缩 | `session_before_compact` 调本地 `/checkpoint` 走确定性 `buildPiCheckpoint` | `compactionConfig` 摘要压缩 |
 | 实时时间感知 | `tool_result` 在 `PostToolUse` 审计后追加 `⏱ 现在(UTC+8) HH:MM` | System Prompt 注入启动时间 |
+| 思考强度透传 | `reasoning_effort=max` 通过 `--thinking xhigh` + `models.json` `thinkingLevelMap:{"xhigh":"max"}` 原生透传至上游；`pi_llm_proxy` 故障转移切备用 Profile 时自动对齐 `reasoning_effort` | Go `agent/provider.go` 直接透传 `ReasoningEffort` |
 | 进程树防孤儿收割 | 宿主机模式默认双保险：① 注入唯一 `ARTEX_INTENT_TAG` 环境变量，退出/取消/超时扫 `/proc/<pid>/environ` 强杀脱离 PGID 的孤儿（Chromium/`@playwright/cli`/`nohup`）；② Linux 下自动启用 `systemd-run --user --scope`（默认 `MemoryMax=2G`、`TasksMax=512`，不可用时静默降级），退出时原子终止整棵 cgroup v2 进程树 | Go 协程内执行，工具调用独立上下文取消 |
 
 ## 5. 上下游依赖关系

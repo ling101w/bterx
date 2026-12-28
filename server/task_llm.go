@@ -785,11 +785,13 @@ func (s *Server) plannerLLMProfiles() []agent.PlannerLLMProfile {
 	out := make([]agent.PlannerLLMProfile, 0, len(profs))
 	for _, p := range profs {
 		out = append(out, agent.PlannerLLMProfile{
-			ID:        p.ID,
-			Name:      p.Name,
-			Model:     p.Model,
-			Format:    p.Format,
-			IsDefault: p.IsDefault,
+			ID:              p.ID,
+			Name:            p.Name,
+			Model:           p.Model,
+			Format:          p.Format,
+			ReasoningEffort: p.ReasoningEffort,
+			ThinkingType:    p.ThinkingType,
+			IsDefault:       p.IsDefault,
 		})
 	}
 	return out
