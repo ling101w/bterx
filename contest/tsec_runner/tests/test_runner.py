@@ -364,11 +364,15 @@ def _start_mock_zhixu(state: _MockZhixuState, on_task_created=None, on_goal_adde
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
+                self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                try:
-                    self.wfile.write(b": live\n\n")
+
+                def _write_chunk(payload: bytes) -> None:
+                    self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
                     self.wfile.flush()
+
+                try:
+                    _write_chunk(b": live\n\n")
                     deadline = time.time() + 10.0
                     while time.time() < deadline:
                         item = None
@@ -379,12 +383,13 @@ def _start_mock_zhixu(state: _MockZhixuState, on_task_created=None, on_goal_adde
                             t_status = (state.tasks.get(tid) or {}).get("status")
                         if item is not None:
                             line = f"id: {item.get('seq', 1)}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
-                            self.wfile.write(line.encode("utf-8"))
-                            self.wfile.flush()
+                            _write_chunk(line.encode("utf-8"))
                             continue
                         if t_status in ("paused", "done", "failed", "timeout"):
                             break
                         time.sleep(0.05)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
                 except OSError:
                     pass
                 return

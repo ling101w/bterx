@@ -585,7 +585,7 @@ def solve_attempt(
                     task_id,
                     attempt_stop,
                     live_only=True,
-                    socket_timeout=min(1.5, cfg.watch_interval_seconds),
+                    socket_timeout=1.5,
                 ):
                     if attempt_stop.is_set() or prog.done.is_set() or abort_event.is_set():
                         break

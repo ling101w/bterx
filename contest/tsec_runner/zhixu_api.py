@@ -337,6 +337,9 @@ class ZhixuClient:
         base_path = parsed.path.rstrip("/")
         last_id = str(since) if since > 0 else ""
 
+        read_timeout = max(1.0, float(socket_timeout))
+        connect_timeout = max(10.0, read_timeout)
+
         while not stop_event.is_set():
             query_items: list[tuple[str, str]] = [("task", str(task_id))]
             if last_id:
@@ -352,10 +355,10 @@ class ZhixuClient:
             try:
                 if scheme == "https":
                     conn = http.client.HTTPSConnection(
-                        host, port, timeout=socket_timeout, context=ssl.create_default_context()
+                        host, port, timeout=connect_timeout, context=ssl.create_default_context()
                     )
                 else:
-                    conn = http.client.HTTPConnection(host, port, timeout=socket_timeout)
+                    conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
                 headers = {
                     "Accept": "text/event-stream",
                     "Cache-Control": "no-cache",
@@ -375,14 +378,19 @@ class ZhixuClient:
                     stop_event.wait(1.0)
                     continue
 
+                if conn.sock is not None:
+                    conn.sock.settimeout(read_timeout)
+
                 data_lines: list[str] = []
                 event_id = ""
                 while not stop_event.is_set():
                     try:
-                        raw = resp.fp.readline() if resp.fp is not None else b""
+                        # Use HTTPResponse.readline() (NOT resp.fp.readline()) so
+                        # Go net/http Transfer-Encoding: chunked streams are decoded cleanly.
+                        raw = resp.readline()
                     except TimeoutError:
                         continue
-                    except OSError:
+                    except (http.client.IncompleteRead, OSError):
                         break
                     if not raw:
                         # Server closed stream cleanly.
