@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -49,8 +51,8 @@ func TestArtifactRegistryMintVerifyTamperAndCrossRunIsolation(t *testing.T) {
 
 	// Register inline bash output -> persisted to .artifacts/<id>.txt.
 	rec1, ok := regA.Register("bash", "HTTP/1.1 200 OK\n{\"admin\":true}", "", false)
-	if !ok || !strings.HasPrefix(rec1.ID, "art-0001-") {
-		t.Fatalf("unexpected inline artifact record: ok=%v rec=%+v", ok, rec1)
+	if !ok || !strings.HasPrefix(rec1.ID, "art-0001-") || len(rec1.ID) != len("art-0001-xxxx") {
+		t.Fatalf("unexpected inline artifact record (want 4-hex suffix): ok=%v rec=%+v", ok, rec1)
 	}
 	if rec1.Path == "" || len(rec1.SHA256) != 64 {
 		t.Fatalf("expected persisted path & sha256, got %+v", rec1)
@@ -76,7 +78,10 @@ func TestArtifactRegistryMintVerifyTamperAndCrossRunIsolation(t *testing.T) {
 		t.Fatalf("VerifyIDs valid failed: got=%+v err=%v", got, err)
 	}
 
-	// Forged ID, path traversal, and cross-run IDs must all be rejected.
+	// Forged ID (both 4-hex and 8-hex), path traversal, and cross-run IDs must all be rejected.
+	if _, err := regA.VerifyIDs([]string{"art-0001-dead"}); err == nil {
+		t.Fatal("expected forged 4-hex artifact_id to be rejected")
+	}
 	if _, err := regA.VerifyIDs([]string{"art-0001-deadbeef"}); err == nil {
 		t.Fatal("expected forged artifact_id to be rejected")
 	}
@@ -219,5 +224,47 @@ func TestArtifactRegistryPersistsAcrossResumeAndRejectsTamperedManifest(t *testi
 	regTampered := NewArtifactRegistry(runDir)
 	if _, err := regTampered.VerifyIDs([]string{rec1.ID}); err == nil {
 		t.Fatal("tampered sealed manifest must be rejected")
+	}
+}
+
+func TestArtifactRegistryReloadsLegacy8HexManifest(t *testing.T) {
+	runDir := t.TempDir()
+	var nonce [16]byte
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
+	body := []byte("HTTP/1.1 200 OK\nlegacy")
+	sum := sha256.Sum256(body)
+	hashHex := hex.EncodeToString(sum[:])
+	legacyID := mintLegacyArtifactID(nonce, 1, "bash", hashHex)
+	artDir := filepath.Join(runDir, ".artifacts")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rel := ".artifacts/" + legacyID + ".txt"
+	if err := os.WriteFile(filepath.Join(runDir, filepath.FromSlash(rel)), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := persistedArtifactManifest{
+		Version: 1,
+		RunDir:  filepath.Clean(runDir),
+		Nonce:   hex.EncodeToString(nonce[:]),
+		Seq:     1,
+		Records: []ArtifactRecord{{
+			ID:     legacyID,
+			Tool:   "bash",
+			SHA256: hashHex,
+			Bytes:  int64(len(body)),
+			Path:   rel,
+		}},
+	}
+	raw, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(artDir, "manifest.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewArtifactRegistry(runDir)
+	got, err := reg.VerifyIDs([]string{legacyID})
+	if err != nil || len(got) != 1 || got[0].ID != legacyID {
+		t.Fatalf("expected legacy 8-hex artifact to reload & verify, got=%+v err=%v", got, err)
 	}
 }

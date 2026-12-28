@@ -61,4 +61,11 @@ func TestSmartToolSummarySkipsNoiseAndSurfacesSignals(t *testing.T) {
 	if utf8.RuneCountInString(capped) > 120 || strings.Contains(capped, "\n") {
 		t.Fatalf("summary exceeded cap or contained newline (len=%d): %q", utf8.RuneCountInString(capped), capped)
 	}
+
+	// 6. Injected clock footer must never hide a tool validation error.
+	artErr := "artifact_id \"art-0002-dead\" 不属于本轮宿主机真实落盘产物（严禁编造或跨轮借用）\n⏱ 现在(UTC+8) 21:28"
+	gotArtErr := smartToolSummary(artErr, true, 200)
+	if strings.Contains(gotArtErr, "⏱ 现在") || !strings.Contains(gotArtErr, "不属于本轮宿主机真实落盘产物") {
+		t.Fatalf("clock footer displaced error summary: got %q", gotArtErr)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"zhixu/db"
 	"github.com/Autumn-27/norma/llm"
@@ -536,5 +537,29 @@ func TestChallengerWrapUpEnforcesWriteCommitAfterReadCap(t *testing.T) {
 	}
 	if len(chRes.SupersededIDs) != 1 || chRes.SupersededIDs[0] != poisonFact {
 		t.Fatalf("expected supersede_fact to succeed during wrap-up, got %+v", chRes)
+	}
+}
+
+func TestChallengerWriteContextDetachesOwnDeadlineButHonorsParentCancel(t *testing.T) {
+	parentAlive := context.Background()
+	expiredTool, cancelTool := context.WithDeadline(WithTaskClock(parentAlive, TaskClock{Final: false}), time.Now().Add(-time.Second))
+	defer cancelTool()
+
+	wctx, cancelWrite := challengerWriteContext(parentAlive, expiredTool)
+	defer cancelWrite()
+	if err := wctx.Err(); err != nil {
+		t.Fatalf("expected detached write commit ctx to stay alive when parent is alive, got %v", err)
+	}
+	if taskClockFrom(wctx).Final {
+		t.Fatal("expected context values preserved on detached write ctx")
+	}
+
+	// INV-003: if parent task context is cancelled, write context must stay cancelled.
+	parentDead, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	wctxDead, cancelDead := challengerWriteContext(parentDead, expiredTool)
+	defer cancelDead()
+	if wctxDead.Err() == nil {
+		t.Fatal("expected cancelled parent task ctx to propagate and block writes")
 	}
 }

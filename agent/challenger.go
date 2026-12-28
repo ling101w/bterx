@@ -19,13 +19,34 @@ import (
 
 const (
 	challengerDefaultMaxTurns   = 8
-	challengerDefaultTimeout    = 150 * time.Second
-	challengerWrapUpReserve     = 35 * time.Second
-	challengerDefaultMaxReads   = 8
+	challengerDefaultTimeout    = 210 * time.Second
+	challengerWrapUpReserve     = 60 * time.Second
+	challengerDefaultMaxReads   = 6
+	challengerWriteCommitGrace  = 10 * time.Second
 	challengerMaxOpenedIntents  = 2
 	ChallengerSupersedeToolName = "supersede_fact"
 	ChallengerOpenToolName      = "challenger_open_intent"
 )
+
+// challengerWriteContext decouples fast local PG write commits from Challenger's
+// own MaxDuration timer when the LLM already emitted its final write tool calls
+// right as MaxDuration elapsed, while still strictly honoring parent task
+// cancellation / terminal state (INV-003).
+func challengerWriteContext(parentCtx, toolCtx context.Context) (context.Context, context.CancelFunc) {
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return parentCtx, func() {}
+	}
+	if toolCtx != nil && toolCtx.Err() == nil {
+		return toolCtx, func() {}
+	}
+	base := context.Background()
+	if toolCtx != nil {
+		base = context.WithoutCancel(toolCtx)
+	} else if parentCtx != nil {
+		base = context.WithoutCancel(parentCtx)
+	}
+	return context.WithTimeout(base, challengerWriteCommitGrace)
+}
 
 const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Blindspot Challenger）】，只做原始证据审查与破局规划，不直接对目标发包执行。
 
@@ -41,7 +62,7 @@ const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Bli
    - 需要短平快实测判别的存疑 Fact → 调 challenge_fact(fact_id, reason, verification_goal)；
    - 调 challenger_open_intent 开启 **1~2 条** 跳出原假说框架的异构高优验证意图（必填 summary、coverage_key、expected_observable、stop_condition）；
 4. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图；
-5. 控制取证节奏：单次审计最多进行 2~3 轮（累计不超过 8 次）只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
+5. 控制取证节奏：单次审计最多进行 2~3 轮（每轮最多并行 2~3 次 peek，累计不超过 6 次）只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
 
 // Challenger performs bounded primary-evidence audits when exploration stalls
 // (barren_streak >= threshold), retiring poisoned assumptions and opening 1-2
@@ -194,6 +215,9 @@ func (c Challenger) Run(
 			"reason":  str("必填：结合原始命令输出写明该结论的假说矛盾或盲区（同时指出哪些实测现象仍有效）"),
 		}, "node_id", "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if ctx.Err() != nil {
+				return actool.Errorf("任务已取消，终止淘汰写入"), nil
+			}
 			mu.Lock()
 			peeked := len(res.PeekedTargets) > 0
 			mu.Unlock()
@@ -247,7 +271,9 @@ func (c Challenger) Run(
 				FactID json.RawMessage `json:"fact_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			out, err := rawChallenge.Call(rctx, in, tc)
+			wctx, cancel := challengerWriteContext(ctx, rctx)
+			defer cancel()
+			out, err := rawChallenge.Call(wctx, in, tc)
 			if err == nil && !out.IsError {
 				if fid := pid(a.FactID); fid > 0 {
 					mu.Lock()
@@ -288,7 +314,9 @@ func (c Challenger) Run(
 			if a.BudgetTier == "" {
 				a.BudgetTier = BudgetTierStandard
 			}
-			id, err := tsx.addOneIntentContext(rctx, a)
+			wctx, cancel := challengerWriteContext(ctx, rctx)
+			defer cancel()
+			id, err := tsx.addOneIntentContext(wctx, a)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

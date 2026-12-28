@@ -73,12 +73,22 @@ func computeArtifactManifestMAC(key []byte, m persistedArtifactManifest) string 
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func mintArtifactID(nonce [16]byte, seq int, toolName, hashHex string) string {
+func mintArtifactIDWithLen(nonce [16]byte, seq int, toolName, hashHex string, hexLen int) string {
 	idHash := sha256.New()
 	_, _ = idHash.Write(nonce[:])
 	_, _ = fmt.Fprintf(idHash, ":%d:%s:%s", seq, strings.ToLower(strings.TrimSpace(toolName)), hashHex)
-	idSuffix := hex.EncodeToString(idHash.Sum(nil))[:8]
+	idSuffix := hex.EncodeToString(idHash.Sum(nil))[:hexLen]
 	return fmt.Sprintf("art-%04d-%s", seq, idSuffix)
+}
+
+func mintArtifactID(nonce [16]byte, seq int, toolName, hashHex string) string {
+	// 4-hex-char per-run nonce (65,536 combinations per seq) remains unforgeable
+	// against blind guessing while drastically cutting LLM hex transcription typos.
+	return mintArtifactIDWithLen(nonce, seq, toolName, hashHex, 4)
+}
+
+func mintLegacyArtifactID(nonce [16]byte, seq int, toolName, hashHex string) string {
+	return mintArtifactIDWithLen(nonce, seq, toolName, hashHex, 8)
 }
 
 func parseArtifactSeq(id string) (int, bool) {
@@ -191,7 +201,8 @@ func (r *ArtifactRegistry) loadPersistedLocked() {
 		if !ok {
 			continue
 		}
-		if mintArtifactID(nonce, recSeq, rec.Tool, rec.SHA256) != rec.ID {
+		if mintArtifactID(nonce, recSeq, rec.Tool, rec.SHA256) != rec.ID &&
+			mintLegacyArtifactID(nonce, recSeq, rec.Tool, rec.SHA256) != rec.ID {
 			continue
 		}
 		if rec.Path != "" {
@@ -470,7 +481,7 @@ func (r *ArtifactRegistry) VerifyIDs(ids []string) ([]ArtifactRecord, error) {
 			r.mu.RUnlock()
 			formatNote := ""
 			if strings.HasPrefix(raw, "art-") && strings.Count(raw, "-") < 2 {
-				formatNote = "（检测到截断前缀，请完整复制工具输出末尾带 8 位十六进制后缀的 ID，如 art-0008-xxxxxxxx）"
+				formatNote = "（检测到截断前缀，请完整复制工具输出末尾带 4 位十六进制后缀的 ID，如 art-0008-xxxx）"
 			}
 			if hint != "" {
 				return nil, fmt.Errorf("artifact_id %q 不属于本轮宿主机真实落盘产物%s（严禁编造或跨轮借用）；本轮可用最近产物：[%s]", raw, formatNote, hint)

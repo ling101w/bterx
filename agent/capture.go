@@ -222,6 +222,11 @@ func isNoisyBannerOrWarningLine(line string) bool {
 	if trimmed == "" {
 		return true
 	}
+	// Host-injected wall-clock footers appended by Pi PostToolUse must never
+	// displace the real tool output or error line in activity.summary.
+	if strings.HasPrefix(line, "⏱ ") || strings.Contains(line, "⏱ 现在(") {
+		return true
+	}
 	low := strings.ToLower(line)
 	for _, noise := range []string{
 		"insecurerequestwarning",
@@ -248,6 +253,7 @@ func isErrorSignalLine(line string) bool {
 		"timeout", "not found", "invalid", "exit status", "errno",
 		"401 ", "403 ", "404 ", "500 ", "502 ", "503 ",
 		"报错", "错误", "失败", "拒绝", "超时",
+		"不属于", "禁止", "严禁", "必须是", "不能为空",
 	} {
 		if strings.Contains(low, kw) {
 			return true

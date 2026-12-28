@@ -1756,7 +1756,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"priority":            intp("优先级 0-10，默认 5"),
 			"pinned_profile_id":   idp("可选：升档模型 profile id"),
 			"model_reason":        str("可选：换模型理由"),
-			"tool_budget":         intp("工具调用预算(30~600)"),
+			"tool_budget":         intp("工具调用预算(30~600，超界自动夹紧)"),
 			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
 			"run_seconds":         intp("墙钟秒数上限(180~3600，超界自动夹紧)"),
 			"target_host":         str("主目标主机/域名"),

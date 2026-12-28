@@ -90,11 +90,14 @@ func TestToolCallBudgetAndWallClockCeiling(t *testing.T) {
 	if v, err := NormalizeToolBudget(250); err != nil || v != 250 {
 		t.Fatalf("NormalizeToolBudget(250) = (%d, %v)", v, err)
 	}
-	if _, err := NormalizeToolBudget(10); err == nil {
-		t.Fatal("expected tool_budget < 30 to error")
+	if v, err := NormalizeToolBudget(10); err != nil || v != MinToolBudget {
+		t.Fatalf("expected tool_budget < 30 clamped to %d, got (%d, %v)", MinToolBudget, v, err)
 	}
-	if _, err := NormalizeToolBudget(999); err == nil {
-		t.Fatal("expected tool_budget > 600 to error")
+	if v, err := NormalizeToolBudget(999); err != nil || v != MaxToolBudget {
+		t.Fatalf("expected tool_budget > 600 clamped to %d, got (%d, %v)", MaxToolBudget, v, err)
+	}
+	if _, err := NormalizeToolBudget(-5); err == nil {
+		t.Fatal("expected negative tool_budget to error")
 	}
 
 	mk := func(payload string) *db.Node {

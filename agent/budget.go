@@ -127,14 +127,22 @@ var budgetTierToolCalls = map[string]toolCallBudgetSpec{
 	BudgetTierEndgame:  {Calls: 400, Grace: 20},
 }
 
-// NormalizeToolBudget validates Planner's optional explicit tool_budget
-// parameter (0 = unset / use budget_tier fallback, otherwise 30..600 calls).
+// NormalizeToolBudget normalizes Planner's optional explicit tool_budget
+// parameter (0 = unset / use budget_tier fallback; positive out-of-range
+// values are clamped into 30..600 calls so minor boundary misses do not waste
+// a Planner round, consistent with NormalizeCheckInMinutes and NormalizeIntentBudget).
 func NormalizeToolBudget(calls int) (int, error) {
 	if calls == 0 {
 		return 0, nil
 	}
-	if calls < MinToolBudget || calls > MaxToolBudget {
-		return 0, fmt.Errorf("tool_budget 必须在 %d~%d 次之间，收到 %d", MinToolBudget, MaxToolBudget, calls)
+	if calls < 0 {
+		return 0, fmt.Errorf("tool_budget 不能为负数，收到 %d", calls)
+	}
+	if calls < MinToolBudget {
+		return MinToolBudget, nil
+	}
+	if calls > MaxToolBudget {
+		return MaxToolBudget, nil
 	}
 	return calls, nil
 }
