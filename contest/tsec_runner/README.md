@@ -11,10 +11,11 @@
      - **后台副业**：`PUT /api/settings` 关闭 `auto_verify_findings`、`traffic_capture`、`worker_full_mitm_capture`、`task_auto_title_enabled`、`task_concurrency_enabled`、`notify_enabled`。
    - 结束或收到 `SIGINT`/`SIGTERM` 时自动恢复原配置。
 
-2. **面向竞赛规则的三段式调度（Sweep → Partial → Retry）**
+2. **面向竞赛规则的四段式调度（Sweep → Partial → Retry → Overtime）**
    - **P0 首轮广扫（Sweep）**：优先扫完所有未碰过的题（8h 档 `4~7 min`，45m 档 `2.5~4.5 min`），吃满简单/中等题；
    - **P1 半成品追击（Partial）**：`0 < accepted < total` 的多 Flag 题最优先续跑；
-   - **P2 轮转攻坚（Retry）**：每轮结束必关容器、下轮开**全新干净靶场**，并通过 `zhixu` 原生 `source_task_ids` 继承上轮 PG 黑板情报；第 3 轮起时间盒自动放大 `1.35x` 并支持切强模型 Profile；
+   - **P2 轮转攻坚（Retry）**：每轮结束必关容器、下轮开**全新干净靶场**，并通过 `zhixu` 原生 `source_task_ids` 继承上轮 PG 黑板情报；第 3 轮起时间盒自动放大 `1.35x` 并按轮次**循环轮换 `ZHIXU_STRONG_LLM_PROFILE_IDS` 领衔模型**（避免同一模型连撞死胡同）；
+   - **P3 加时兜底（Overtime）**：全题均达 `max_attempts` 后只要评测时间窗仍有余量（`TSEC_OVERTIME_CONTINUE=1`），自动顺延加时轮次不提前交卷、不空槽，并默认清空历史继承包袱（`TSEC_OVERTIME_FRESH_EYES=1`）换新领衔模型破局；
    - 自动传 `seed_first_intent: true`（多端口题也跳过首轮 Planner 直接开打）与 `coverage_enabled: false`、`isolate_assets: true`；
    - 感知平台 `max active` 自动回退并发水位且不消耗该题 `attempt`。
 

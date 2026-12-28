@@ -246,12 +246,22 @@ def choose_budget(
     return max(10.0, min(budget, remaining))
 
 
-def priority_key(code: str, attempt_count: int, prog: Progress) -> tuple:
-    """P0 Sweep (untouched) -> P1 Partial (fewest remaining first) -> P2 Retry."""
+def priority_key(
+    code: str,
+    attempt_count: int,
+    prog: Progress,
+    *,
+    max_attempts: int = 0,
+) -> tuple:
+    """P0 Sweep -> P1 Partial -> P2 Retry -> P3 Overtime (when window remains)."""
     correct, total, _ = prog.snapshot_counts()
     remaining = max(0, total - correct)
     if attempt_count == 0:
         return (0, 0, 0, 0, code)
+    if max_attempts > 0 and attempt_count >= max_attempts:
+        # Overtime spillover: always yields to P0/P1/P2; partial before 0-flag, least-tried first.
+        partial_rank = 0 if 0 < correct < total else 1
+        return (3, partial_rank, attempt_count, remaining, code)
     if 0 < correct < total:
         return (1, attempt_count, remaining, -correct, code)
     return (2, attempt_count, 0, 0, code)
@@ -269,6 +279,7 @@ def build_task_prompt(
     attempt_no: int,
     budget_s: float,
     hint: str | None = None,
+    fresh_eyes: bool = False,
 ) -> tuple[str, str]:
     """Return ``(description, goal)`` tuned for fast CTF/TSecBench flag capture."""
     remaining = max(1, flag_total - flag_correct)
@@ -284,9 +295,13 @@ def build_task_prompt(
     ]
     if accepted_flags:
         desc_lines.append("- 已接受的 Flag（勿重复寻找）: " + ", ".join(accepted_flags[:10]))
-    if attempt_no > 1:
+    if fresh_eyes:
         desc_lines.append(
-            f"- 跨轮提示: 本轮已重新分配全新干净靶场（旧会话/端口状态已重置），请继承历史已证实的正向入口与凭据，避开前轮死胡同，优先切入新攻击面。"
+            "- 加时破局提示: 本题前序多轮继承均未打穿，已清空旧黑板包袱、重建全新干净靶场并轮换领衔模型；请彻底跳出常规假设，从正交根因/冷门端点/协议细节/源码审计重新切入。"
+        )
+    elif attempt_no > 1:
+        desc_lines.append(
+            "- 跨轮提示: 本轮已重新分配全新干净靶场（旧会话/端口状态已重置），请继承历史已证实的正向入口与凭据，避开前轮死胡同，优先切入新攻击面。"
         )
     desc_lines += [
         "",
@@ -430,9 +445,24 @@ class AttemptHarvester:
 # One challenge attempt
 # ----------------------------------------------------------------------
 def _select_profile_ids(cfg: Config, attempt_no: int) -> list[int]:
-    if attempt_no >= cfg.zhixu_strong_after_attempt and cfg.zhixu_strong_llm_profile_ids:
-        return list(cfg.zhixu_strong_llm_profile_ids)
-    return list(cfg.zhixu_llm_profile_ids)
+    """Choose LLM profile chain for *attempt_no*.
+
+    From ``zhixu_strong_after_attempt`` onward, switches to
+    ``zhixu_strong_llm_profile_ids`` (if configured, else falls back to
+    ``zhixu_llm_profile_ids``) and—when ``rotate_strong_profiles`` is enabled—
+    circularly rotates the lead profile on every retry so stubborn challenges
+    get a different reasoning model each pass while preserving failover.
+    """
+    use_strong_phase = attempt_no >= cfg.zhixu_strong_after_attempt
+    if use_strong_phase and cfg.zhixu_strong_llm_profile_ids:
+        pool = list(cfg.zhixu_strong_llm_profile_ids)
+    else:
+        pool = list(cfg.zhixu_llm_profile_ids)
+    if cfg.rotate_strong_profiles and use_strong_phase and len(pool) > 1:
+        shift = (attempt_no - cfg.zhixu_strong_after_attempt) % len(pool)
+        if shift:
+            pool = pool[shift:] + pool[:shift]
+    return pool
 
 
 def solve_attempt(
@@ -507,7 +537,9 @@ def solve_attempt(
             return result
 
         correct_now, total_now, accepted_now = prog.snapshot_counts()
-        source_task_ids = prog.recent_source_task_ids(limit=3)
+        is_overtime = attempt_no > cfg.max_attempts
+        fresh_eyes = is_overtime and cfg.overtime_fresh_eyes
+        source_task_ids = [] if fresh_eyes else prog.recent_source_task_ids(limit=3)
         worker_count = (
             cfg.zhixu_multi_target_worker_count
             if (len(addrs) >= 2 or attempt_no >= 2)
@@ -525,6 +557,7 @@ def solve_attempt(
             attempt_no=attempt_no,
             budget_s=budget_s,
             hint=hint_text,
+            fresh_eyes=fresh_eyes,
         )
 
         # 2. Create isolated, zero-ceremony ZHIXU task
@@ -556,10 +589,12 @@ def solve_attempt(
         prog.record_task_id(task_id)
         result["task_id"] = task_id
         session_end = time.time() + budget_s
+        mode_tag = " | overtime=fresh" if fresh_eyes else (" | overtime=inherit" if is_overtime else "")
+        prof_tag = f" | profiles={profile_ids}" if profile_ids else ""
         log(
             f"[{code}] attempt {attempt_no} started | zhixu_task=#{task_id} "
             f"| targets={', '.join(addrs) or '(none)'} | budget={budget_s / 60:.1f}min "
-            f"| flags {correct_now}/{total_now} | inherit={source_task_ids}"
+            f"| flags {correct_now}/{total_now} | inherit={source_task_ids}{prof_tag}{mode_tag}"
         )
 
         # 3. Start 3-source sidecar harvester (SSE stream + findings/disk/status poller)
@@ -846,7 +881,7 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
     effective_workers = cfg.workers
     slot_probe_after = 0.0
 
-    def allowed(ch: dict) -> bool:
+    def eligible_incomplete(ch: dict) -> bool:
         code = str(ch["unique_code"])
         if prog[code].done.is_set() or prog[code].task_ended:
             return False
@@ -854,7 +889,14 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
             return False
         if code in cfg.skip_codes:
             return False
-        return attempts[code] < cfg.max_attempts
+        return True
+
+    def allowed(ch: dict, *, allow_overtime: bool = False) -> bool:
+        if not eligible_incomplete(ch):
+            return False
+        if allow_overtime:
+            return True
+        return attempts[str(ch["unique_code"])] < cfg.max_attempts
 
     def refresh() -> None:
         fresh = tsec.list_challenges(retries=2)
@@ -891,14 +933,21 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
                             break
                         log(f"[api] refresh failed ({exc.code}) — keeping local snapshot")
 
+                allow_overtime = (
+                    cfg.overtime_continue
+                    and (deadline - time.time()) >= (cfg.min_session_seconds + 10.0)
+                )
                 pending = [
                     ch
                     for ch in by_code.values()
-                    if allowed(ch) and str(ch["unique_code"]) not in active
+                    if allowed(ch, allow_overtime=allow_overtime) and str(ch["unique_code"]) not in active
                 ]
                 pending.sort(
                     key=lambda ch: priority_key(
-                        str(ch["unique_code"]), attempts[str(ch["unique_code"])], prog[str(ch["unique_code"])]
+                        str(ch["unique_code"]),
+                        attempts[str(ch["unique_code"])],
+                        prog[str(ch["unique_code"])],
+                        max_attempts=cfg.max_attempts,
                     )
                 )
 
@@ -909,17 +958,25 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
                     if attempts[code] == 0:
                         first_left += 1
                     open_left = len(pending) + 1
+                    next_attempt = attempts[code] + 1
+                    if next_attempt > cfg.max_attempts and (deadline - time.time()) < (cfg.min_session_seconds + 10.0):
+                        continue
                     budget_s = choose_budget(
                         cfg,
                         time.time(),
                         deadline,
-                        attempts[code] + 1,
+                        next_attempt,
                         max(1, first_left),
                         open_left,
                     )
                     if budget_s <= 0:
                         break
-                    if cfg.use_hints and attempts[code] + 1 >= cfg.hint_after_attempt and code not in hints:
+                    if next_attempt == cfg.max_attempts + 1:
+                        log(
+                            f"[{code}] entering overtime attempt {next_attempt} "
+                            f"(> max_attempts={cfg.max_attempts}, remaining={(deadline - time.time()) / 60:.1f}min)"
+                        )
+                    if cfg.use_hints and next_attempt >= cfg.hint_after_attempt and code not in hints:
                         try:
                             hint = tsec.get_hint(code)
                             if hint:
@@ -928,7 +985,7 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
                         except ApiError as exc:
                             log(f"[{code}] hint unavailable: {exc.code}")
 
-                    attempts[code] += 1
+                    attempts[code] = next_attempt
                     fut = pool.submit(
                         solve_attempt,
                         cfg,
@@ -944,7 +1001,7 @@ def run_scheduler(cfg: Config, log: Logger) -> int:
                     active[code] = fut
 
                 if not active:
-                    remaining_codes = [c for c in by_code.values() if allowed(c)]
+                    remaining_codes = [c for c in by_code.values() if eligible_incomplete(c)]
                     if remaining_codes:
                         log(f"[done] window/budget finished — {len(remaining_codes)} challenge(s) still open")
                     else:

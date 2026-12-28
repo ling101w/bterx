@@ -22,7 +22,13 @@ from contest.tsec_runner.flags import (
     looks_like_flag,
     score_candidate,
 )
-from contest.tsec_runner.runner import Progress, choose_budget, priority_key, run_with_config
+from contest.tsec_runner.runner import (
+    Progress,
+    _select_profile_ids,
+    choose_budget,
+    priority_key,
+    run_with_config,
+)
 from contest.tsec_runner.zhixu_api import ContestMuteGuard, ZhixuClient
 
 
@@ -127,6 +133,46 @@ class TestSchedulerMathAndPriority(unittest.TestCase):
         ]
         ordered = [code for code, _ in sorted(keys, key=lambda pair: pair[1])]
         self.assertEqual(ordered, ["c1", "c2", "c3", "c4"])
+
+    def test_priority_overtime_yields_to_normal_tiers(self) -> None:
+        p_retry = Progress("c_retry", total=1, correct=0)
+        p_ot_partial = Progress("c_ot_partial", total=2, correct=1)
+        p_ot_zero_5 = Progress("c_ot_5", total=1, correct=0)
+        p_ot_zero_6 = Progress("c_ot_6", total=1, correct=0)
+        keys = [
+            ("c_ot_6", priority_key("c_ot_6", 6, p_ot_zero_6, max_attempts=5)),
+            ("c_ot_5", priority_key("c_ot_5", 5, p_ot_zero_5, max_attempts=5)),
+            ("c_ot_partial", priority_key("c_ot_partial", 5, p_ot_partial, max_attempts=5)),
+            ("c_retry", priority_key("c_retry", 4, p_retry, max_attempts=5)),
+        ]
+        ordered = [code for code, _ in sorted(keys, key=lambda pair: pair[1])]
+        self.assertEqual(ordered, ["c_retry", "c_ot_partial", "c_ot_5", "c_ot_6"])
+
+    def test_strong_profile_rotation_across_retries(self) -> None:
+        cfg = Config(
+            benchmark_base_url="http://x",
+            benchmark_token="tok",
+            zhixu_llm_profile_ids=(1, 2, 3),
+            zhixu_strong_llm_profile_ids=(5, 2, 4),
+            zhixu_strong_after_attempt=3,
+            rotate_strong_profiles=True,
+        )
+        self.assertEqual(_select_profile_ids(cfg, 1), [1, 2, 3])
+        self.assertEqual(_select_profile_ids(cfg, 2), [1, 2, 3])
+        self.assertEqual(_select_profile_ids(cfg, 3), [5, 2, 4])
+        self.assertEqual(_select_profile_ids(cfg, 4), [2, 4, 5])
+        self.assertEqual(_select_profile_ids(cfg, 5), [4, 5, 2])
+        self.assertEqual(_select_profile_ids(cfg, 6), [5, 2, 4])
+
+        cfg_fixed = Config(
+            benchmark_base_url="http://x",
+            benchmark_token="tok",
+            zhixu_llm_profile_ids=(1, 2, 3),
+            zhixu_strong_llm_profile_ids=(5, 2, 4),
+            zhixu_strong_after_attempt=3,
+            rotate_strong_profiles=False,
+        )
+        self.assertEqual(_select_profile_ids(cfg_fixed, 4), [5, 2, 4])
 
 
 # ----------------------------------------------------------------------
@@ -763,6 +809,132 @@ class TestContestMuteGuardAndEndToEnd(unittest.TestCase):
                 drained = harvester.drain_deferred()
                 self.assertEqual(drained, 4)
                 self.assertEqual(len(tsec_state.submit_calls), 4)
+            finally:
+                tsrv.shutdown()
+                tsrv.server_close()
+                zsrv.shutdown()
+                zsrv.server_close()
+
+    def test_overtime_spillover_rotates_models_and_resets_inheritance_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tsec_state = _MockTsecState(
+                challenges=[
+                    {"unique_code": "tch3-ot", "title": "Stubborn", "flag_count": 1, "correct_flag_count": 0},
+                ],
+                answers={"tch3-ot": {"flag{overtime_breakthrough_333}"}},
+                max_active=2,
+            )
+            zstate = _MockZhixuState(root / "data")
+            seen_attempts = {"n": 0}
+
+            def on_task_created(tid: str, _body: dict) -> None:
+                time.sleep(0.1)
+                seen_attempts["n"] += 1
+                if seen_attempts["n"] < 3:
+                    # Attempts 1 and 2 finish without finding flag -> hits max_attempts=2
+                    with zstate.lock:
+                        zstate.tasks[tid]["status"] = "done"
+                else:
+                    # Attempt 3 (overtime > max_attempts=2) solves via live SSE
+                    with zstate.lock:
+                        zstate.sse_queues[tid].append(
+                            {
+                                "seq": 501,
+                                "kind": "tool_result",
+                                "summary": "flag{overtime_breakthrough_333}",
+                                "detail": "",
+                            }
+                        )
+
+            tsrv = _start_mock_tsec(tsec_state)
+            zsrv = _start_mock_zhixu(zstate, on_task_created=on_task_created)
+            try:
+                cfg = Config(
+                    benchmark_base_url=f"http://127.0.0.1:{tsrv.server_port}",
+                    benchmark_token="SECRET_BENCH_TOK",
+                    zhixu_base_url=f"http://127.0.0.1:{zsrv.server_port}",
+                    zhixu_password="pass123",
+                    zhixu_llm_profile_ids=(1, 2),
+                    zhixu_strong_llm_profile_ids=(5, 4, 2),
+                    zhixu_strong_after_attempt=2,
+                    preset="45m",
+                    workers=1,
+                    total_minutes=3.0,
+                    max_attempts=2,
+                    overtime_continue=True,
+                    overtime_fresh_eyes=True,
+                    rotate_strong_profiles=True,
+                    sweep_min_minutes=0.2,
+                    sweep_max_minutes=0.3,
+                    min_attempt_minutes=0.2,
+                    max_attempt_minutes=0.3,
+                    min_session_seconds=5.0,
+                    watch_interval_seconds=0.1,
+                    max_revives_per_attempt=0,
+                    runs_dir=root / "runs",
+                )
+                rc = run_with_config(cfg)
+                self.assertEqual(rc, 0)
+                summary = json.loads((root / "runs" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["completed"], 1)
+                self.assertEqual(summary["challenges"][0]["attempts"], 3)
+
+                reqs = zstate.create_requests
+                self.assertEqual(len(reqs), 3)
+                # Attempt 1: base profile chain, no inheritance
+                self.assertEqual(reqs[0]["llm_profile_ids"], [1, 2])
+                self.assertEqual(reqs[0].get("source_task_ids"), None)
+                # Attempt 2 (== strong_after_attempt): strong lead [5,4,2] + inherited attempt 1
+                self.assertEqual(reqs[1]["llm_profile_ids"], [5, 4, 2])
+                self.assertEqual(reqs[1]["source_task_ids"], ["1"])
+                # Attempt 3 (overtime > max_attempts=2): rotated lead [4,2,5] + fresh eyes (no inheritance)
+                self.assertEqual(reqs[2]["llm_profile_ids"], [4, 2, 5])
+                self.assertEqual(reqs[2].get("source_task_ids"), None)
+                self.assertIn("加时破局提示", reqs[2]["description"])
+            finally:
+                tsrv.shutdown()
+                tsrv.server_close()
+                zsrv.shutdown()
+                zsrv.server_close()
+
+    def test_overtime_disabled_stops_at_max_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tsec_state = _MockTsecState(
+                challenges=[
+                    {"unique_code": "tch3-cap", "title": "Capped", "flag_count": 1, "correct_flag_count": 0},
+                ],
+                answers={"tch3-cap": {"flag{unreachable_cap}"}},
+            )
+            zstate = _MockZhixuState(root / "data")
+
+            def on_task_created(tid: str, _body: dict) -> None:
+                time.sleep(0.1)
+                with zstate.lock:
+                    zstate.tasks[tid]["status"] = "done"
+
+            tsrv = _start_mock_tsec(tsec_state)
+            zsrv = _start_mock_zhixu(zstate, on_task_created=on_task_created)
+            try:
+                cfg = Config(
+                    benchmark_base_url=f"http://127.0.0.1:{tsrv.server_port}",
+                    benchmark_token="SECRET_BENCH_TOK",
+                    zhixu_base_url=f"http://127.0.0.1:{zsrv.server_port}",
+                    zhixu_password="pass123",
+                    preset="45m",
+                    workers=1,
+                    total_minutes=3.0,
+                    max_attempts=2,
+                    overtime_continue=False,
+                    min_session_seconds=5.0,
+                    watch_interval_seconds=0.1,
+                    max_revives_per_attempt=0,
+                    runs_dir=root / "runs",
+                )
+                rc = run_with_config(cfg)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(zstate.create_requests), 2)
             finally:
                 tsrv.shutdown()
                 tsrv.server_close()

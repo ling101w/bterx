@@ -135,6 +135,9 @@ class Config:
     max_attempt_minutes: float = 18.0
     late_pass_multiplier: float = 1.35
     max_attempts: int = 6
+    overtime_continue: bool = True
+    overtime_fresh_eyes: bool = True
+    rotate_strong_profiles: bool = True
     min_session_seconds: float = 20.0
     abort_after_start_errors: int = 3
     max_revives_per_attempt: int = 1
@@ -210,6 +213,9 @@ class Config:
             "attempt_minutes": [self.min_attempt_minutes, self.max_attempt_minutes],
             "late_pass_multiplier": self.late_pass_multiplier,
             "max_attempts": self.max_attempts,
+            "overtime_continue": self.overtime_continue,
+            "overtime_fresh_eyes": self.overtime_fresh_eyes,
+            "rotate_strong_profiles": self.rotate_strong_profiles,
             "stream_submit": self.stream_submit,
             "fast_lane_score_threshold": self.fast_lane_score_threshold,
             "max_live_submits_per_attempt": self.max_live_submits_per_attempt,
@@ -272,6 +278,9 @@ def load_config(*, preset_override: str | None = None) -> Config:
         max_attempt_minutes=_float("TSEC_MAX_ATTEMPT_MINUTES", float(p["max_attempt_minutes"])),
         late_pass_multiplier=_float("TSEC_LATE_PASS_MULTIPLIER", float(p["late_pass_multiplier"])),
         max_attempts=max(1, _int("TSEC_MAX_ATTEMPTS", int(p["max_attempts"]))),
+        overtime_continue=_bool("TSEC_OVERTIME_CONTINUE", True),
+        overtime_fresh_eyes=_bool("TSEC_OVERTIME_FRESH_EYES", True),
+        rotate_strong_profiles=_bool("TSEC_ROTATE_STRONG_PROFILES", True),
         min_session_seconds=max(5.0, _float("TSEC_MIN_SESSION_SECONDS", 20.0)),
         abort_after_start_errors=max(1, _int("TSEC_ABORT_AFTER_START_ERRORS", 3)),
         max_revives_per_attempt=max(0, _int("TSEC_MAX_REVIVES_PER_ATTEMPT", 1)),
