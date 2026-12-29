@@ -44,7 +44,7 @@
 | 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `69/69` 张表 0 幽灵表；`5` 个披露子域 0 幽灵名；CVSS 3.1 / `cvss_evaluate` / `strong_signature` / `reports-retest` 代码层 0 残留（仅保留防复活单测与触发器升级旧常量） |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 34/34 静态页全绿通过（已移除漏洞详情页 CVSS 3.1 UI）并同步至 `server/webui/dist` |
 | 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.20' ./cmd/artex` 成功；临时 PG 实机启动验证 `/`、`/api/health` 均 HTTP `200` |
-| 远端实例升级与 Benchmark 实跑 | `蓝旭 18919 已升级至 v2.8.24-chg035` | 蓝旭 `18919` 运行 `design-v2.8.24-chg035`（完整含 `CHG-032`~`CHG-035`）；`jkt-236` `18787` 运行 `design-v2.8.20` |
+| 远端实例升级与 Benchmark 实跑 | `蓝旭 18919 v2.8.24-chg035；jkt-236 18787 v2.8.25-chg036b` | 蓝旭 `18919` 运行 `design-v2.8.24-chg035`；`jkt-236` `18787` 运行 `design-v2.8.25-chg036b`（含 `CHG-032`~`CHG-036` 及其 6 项复核加固） |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）

@@ -91,10 +91,17 @@ func strParam(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
 
-// taskIDParam accepts either a string ("5") or an integer (5) so models that
-// pass numeric task IDs do not trip schema validation on cross-task tools.
+// taskIDParam accepts either a string ("5") or an integer (5) using JSON Schema
+// anyOf so OpenAI, Anthropic, DeepSeek, GLM, and Gemini-compatible gateways all
+// accept the schema without rejecting array-typed "type" fields.
 func taskIDParam(desc string) map[string]any {
-	return map[string]any{"type": []string{"string", "integer"}, "description": desc}
+	return map[string]any{
+		"anyOf": []map[string]any{
+			{"type": "string"},
+			{"type": "integer"},
+		},
+		"description": desc,
+	}
 }
 
 // parseTaskIDParam normalizes a task_id argument that may arrive as a JSON

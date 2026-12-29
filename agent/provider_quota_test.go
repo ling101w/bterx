@@ -26,6 +26,8 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`credit balance is too low`,
 		`账户余额不足，请充值`,
 		`status 429: {"error":{"code":"1310","message":"您已达到每周/每月使用上限，您的限额将在 2026-12-30 11:01:23 重置。"}}`,
+		`429 Too Many Requests: {"error":{"code":"1310","message":"您已达到每周/每月使用上限，您的限额将在 2026-12-30 11:01:23 重置。"}}`,
+		`{"error":{"type":"rate_limit_error","message":"You have reached your weekly limit"}}`,
 		`{"error":{"message":"You have reached your weekly limit"}}`,
 	}
 	for _, message := range positive {
@@ -37,6 +39,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 	negative := []string{
 		`status 429: rate limit exceeded`,
 		`status 429: {"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}`,
+		`429 Too Many Requests: {"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}`,
 		`RESOURCE_EXHAUSTED: rate limit exceeded`,
 		`too many requests per minute`,
 		`quota exceeded for quota metric GenerateRequestsPerMinutePerProjectPerBaseModel`,

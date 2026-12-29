@@ -19,51 +19,55 @@ import (
 const maxParsedResetCooldown = 7 * 24 * time.Hour
 
 var (
-	resetDateTimeRe = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b`)
+	resetDateTimeRe = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)\b`)
 	resetHintRe     = regexp.MustCompile(`(?i)(?:重置|限额将在|将在|reset|until|available\s+at|try\s+again\s+after)`)
 )
 
 // ParseResetTime extracts an explicit future quota/limit reset timestamp from
 // an upstream error body (e.g. Zhipu 1310 "您的限额将在 2026-12-30 11:01:23 重置。").
-// Parsed timestamps are clamped to at most maxParsedResetCooldown (7 days) so a
-// malformed far-future date cannot permanently wedge a profile.
+// It scans all timestamp candidates and picks the first future one so a leading
+// request/log timestamp never shadows the reset time. Parsed timestamps are
+// clamped to at most maxParsedResetCooldown (7 days) so a malformed far-future
+// date cannot permanently wedge a profile.
 func ParseResetTime(errMsg string, now time.Time) (time.Time, bool) {
 	if !resetHintRe.MatchString(errMsg) {
 		return time.Time{}, false
 	}
-	m := resetDateTimeRe.FindStringSubmatch(errMsg)
-	if len(m) < 2 {
+	matches := resetDateTimeRe.FindAllStringSubmatch(errMsg, -1)
+	if len(matches) == 0 {
 		return time.Time{}, false
 	}
-	raw := strings.TrimSpace(m[1])
-	var (
-		parsed time.Time
-		err    error
-	)
-	for _, layout := range []string{
+	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02 15:04:05-07:00",
 		"2006-01-02 15:04:05-0700",
 		"2006-01-02T15:04:05",
 		"2006-01-02 15:04:05",
-	} {
-		if strings.ContainsAny(layout, "Z-") && strings.Count(layout, "-") >= 3 {
-			parsed, err = time.Parse(layout, raw)
-		} else {
-			parsed, err = time.ParseInLocation(layout, raw, now.Location())
+		"2006-01-02T15:04",
+		"2006-01-02 15:04",
+	}
+	capUntil := now.Add(maxParsedResetCooldown)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
 		}
-		if err == nil {
+		raw := strings.TrimSpace(m[1])
+		for _, layout := range layouts {
+			parsed, err := time.ParseInLocation(layout, raw, now.Location())
+			if err != nil {
+				continue
+			}
+			if parsed.After(now) {
+				if parsed.After(capUntil) {
+					return capUntil, true
+				}
+				return parsed, true
+			}
 			break
 		}
 	}
-	if err != nil || !parsed.After(now) {
-		return time.Time{}, false
-	}
-	if capUntil := now.Add(maxParsedResetCooldown); parsed.After(capUntil) {
-		return capUntil, true
-	}
-	return parsed, true
+	return time.Time{}, false
 }
 
 // backoff is the cooling-off ladder, indexed by trip count: the 1st trip cools

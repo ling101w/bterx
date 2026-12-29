@@ -183,9 +183,16 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 			uncompressed[id] = true
 		}
 	}
-	blocks := g.groupWithSizes(uncompressed, c.params, func(id int64) int {
+	rawBlocks := g.groupWithSizes(uncompressed, c.params, func(id int64) int {
 		return nodeCompressionBytes(nodeByID[id])
 	})
+	var blocks []block
+	for _, b := range rawBlocks {
+		if c.isBadBlockCooling(ts.ID(), blockSignature(b, cvers)) {
+			continue
+		}
+		blocks = append(blocks, b)
+	}
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
@@ -251,21 +258,28 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	desired := map[string]bool{}
 	var toCreate []block
+	skippedCooling := false
 	for _, b := range blocks {
 		sig := blockSignature(b, cvers)
 		desired[sig] = true
 		if _, ok := bySig[sig]; ok {
 			continue // unchanged → reuse the existing digest, skip LLM (§5.3)
 		}
+		if c.isBadBlockCooling(ts.ID(), sig) {
+			skippedCooling = true
+			continue // poison block cooling down → do not starve healthy blocks or wipe old digests
+		}
 		toCreate = append(toCreate, b)
 	}
-	if c.maxBlocksPerRun > 0 && len(toCreate) > c.maxBlocksPerRun {
+	truncated := c.maxBlocksPerRun > 0 && len(toCreate) > c.maxBlocksPerRun
+	if truncated {
 		toCreate = toCreate[:c.maxBlocksPerRun]
 	}
 	// Supersede stale digests ONLY when they either overlap a block we are
 	// recreating in this bounded batch or no longer match any desired block
-	// (when we didn't truncate toCreate). That way bounded incremental runs
-	// never wipe digests we aren't rebuilding yet.
+	// (when we neither truncated toCreate nor skipped a cooling-down block).
+	// That way bounded incremental runs and poison-block cooldowns never wipe
+	// digests we aren't rebuilding yet.
 	rebuildMembers := map[int64]bool{}
 	for _, b := range toCreate {
 		for _, mid := range b.Members {
@@ -278,7 +292,7 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		if desired[sig] {
 			continue
 		}
-		if len(rebuildMembers) == 0 || c.maxBlocksPerRun <= 0 || len(blocks) <= c.maxBlocksPerRun {
+		if !skippedCooling && !truncated && (len(rebuildMembers) == 0 || c.maxBlocksPerRun <= 0 || len(blocks) <= c.maxBlocksPerRun) {
 			stale = append(stale, d.ID)
 			continue
 		}

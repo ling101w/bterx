@@ -21,15 +21,15 @@
 
 | 文件 | 修改说明 |
 |---|---|
-| `agent/provider.go`、`agent/provider_quota_test.go` | `IsQuotaExhaustedMessage` 增补智谱 `code:"1310"`、`使用上限`、`每周/每月`、`限额将在`、`weekly/monthly limit` 等硬限额信号，严格排除智谱 `code:"1302"` 瞬时速率限制；补齐正负单测。 |
-| `llmpool/health.go`、`llmpool/health_policy_test.go` | 新增 `ParseResetTime(errMsg, now)`（解析中英文重置时间戳并安全夹紧至 `<= 7d`）与 `Registry.TripUntil`；`Trip(..., hard=true)` 自动将 `OpenUntil` 延长至 `max(阶梯冷却, resetTime)`，保留 UI `Reset` 手动恢复能力；补齐单测。 |
+| `agent/provider.go`、`agent/provider_quota_test.go` | `IsQuotaExhaustedMessage` 拆分无歧义硬限额/欠费标记（智谱 `code:"1310"`、`使用上限`、`每周/每月`、`限额将在`、`weekly/monthly limit` 等）并置于 `transientQuotaLimit` 之前，避免网关/Pi 拼接 `Too Many Requests` 或 `rate_limit_error` 前缀导致漏判，同时严格排除智谱 `code:"1302"` 瞬时速率限制；补齐正负单测。 |
+| `llmpool/health.go`、`llmpool/health_policy_test.go` | 新增 `ParseResetTime(errMsg, now)`（`FindAllStringSubmatch` 遍历全部时间候选取首个未来时间并夹紧 `<= 7d`，统一 `time.ParseInLocation` 兼容 RFC3339 与分/秒格式，防止日志前缀时间遮蔽重置时间）与 `Registry.TripUntil`；`Trip(..., hard=true)` 自动将 `OpenUntil` 延长至 `max(阶梯冷却, resetTime)`，保留 UI `Reset` 手动恢复能力；补齐单测。 |
 | `server/pi_llm_proxy.go`、`server/pi_llm_proxy_test.go` | 命中 `isQuotaExhaustedError` 时 0 重试硬熔断切备；无备用候选需返回给 Pi CLI 时将 `429` 改写为 `402 Payment Required`（保留原 JSON body），阻断 Pi 内置 429 重试；补齐智谱 `1310` 回归单测。 |
-| `agent/commander.go`、`server/task_llm.go` | `PlannerLLMProfile` 新增零密钥字段 `CircuitOpen` / `CooldownUntil` 供 `graph_overview.llm_profiles` 透出；`SetProfileValidator` 与 `SetEscalateWork` 拦截已熔断目标配置并返回预计恢复时间。 |
+| `agent/commander.go`、`server/task_llm.go` | `PlannerLLMProfile` 新增零密钥字段 `CircuitOpen` / `CooldownUntil` 供 `graph_overview.llm_profiles` 透出；`SetProfileValidator` 与 `SetEscalateWork` 拦截已熔断目标配置，`escalateWorkTool` 校验失败时查 `listProfiles()` 直接回显精确恢复时间。 |
 | `server/engine.go`、`server/supervisor_probe.go`、`server/server.go`、`server/supervisor_test.go` | ① `retryableWorkerModelError` 排除 `isQuotaExhaustedError` 与 `isUpstreamAuthOrRestrictedError`；② 新增 `Engine.SetProfileHealthChecker` 接线 `s.llmHealth`；③ `resolveWorkerForIntent` 在 `pinned_profile_id` 熔断且无同家族健康替代时，**不降级不空跑，直接返回阻断原因由 `runWorkerStep` 标记 `blocked` 并唤醒 Planner 决策**；补齐单测。 |
 | `agent/dreamer.go`、`agent/dreamer_test.go` | 每次 `maxTok` 尝试独立分配 90s 超时上下文；为 `DreamerCitation` 与 `DreamerProposal` 增加弹性 JSON 反序列化，兼容 `"101"` / `"#102"` / `"fact#102"` 等字符串 ID，保持严格原文引用校验不变；补齐单测。 |
-| `agent/compaction.go`、`agent/compaction_test.go` | 新增确定性 4xx（`400`/`403`/`422`/`invalid_request_error`/`content_filter`）毒块 30 分钟冷却表（按 `expID:blockSignature` 键控，节点变化自动重试），根除每分钟重复撞 400；补齐单测。 |
-| `db/exploration.go` | `addNodeContext` 与 `Anchor` 写入 `exploration_anchors` 改为 `INSERT ... SELECT $1, id FROM assets WHERE id=$2 ON CONFLICT DO NOTHING`，自动过滤无效 `asset_id`，消除 `SQLSTATE 23503`。 |
-| `server/orchestration.go` | 新增 `taskIDParam`（`type: ["string","integer"]`）与 `parseTaskIDParam`，使 `pause_task`、`get_task_graph`、`list_task_findings`、`add_task_hint`、`get_task_worker_trace`、`list_task_worker_traces`、`search_task_worker_traces`、`get_task_node_detail` 兼容字符串与整型 `task_id`。 |
+| `agent/compaction.go`、`agent/compaction_test.go` | 新增确定性 4xx（`400`/`403`/`422`/`invalid_request_error`/`content_filter`）毒块 30 分钟冷却表（按 `expID:blockSignature` 键控，节点变化自动重试），并在 `minor()` 截取 `maxBlocksPerRun` 之前及 `major()` 计算 `toCreate`/`stale` 之前前置跳过冷却中坏块，防止饿死后续健康块或误删既有旧摘要；补齐单测。 |
+| `db/exploration.go`、`db/finding_traffic.go` | `addNodeContext`、`Anchor` 与 `RecordFindingTx` 写入 `exploration_anchors` 统一改为 `INSERT ... SELECT $1, id FROM assets WHERE id=$2 ON CONFLICT DO NOTHING`（并跳过 `<=0`），消除 `record_fact`/`report_finding` 的 `SQLSTATE 23503` 外键报错（守 `INV-009`）。 |
+| `server/orchestration.go`、`server/orchestration_migration_test.go` | 新增 `taskIDParam`（JSON Schema `anyOf: [string, integer]`，兼容 OpenAI/Anthropic/DeepSeek/GLM/Gemini 网关）与 `parseTaskIDParam`，使 8 个跨任务工具兼容字符串与整型 `task_id`；补齐单测。 |
 | `agent/worker_pi.go` | `piBridgeServer.Close()` 在 2s `Shutdown` 超时后自动调用 `b.srv.Close()` 强制断开悬挂连接并降噪超时日志。 |
 
 ---

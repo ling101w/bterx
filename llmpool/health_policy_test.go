@@ -80,6 +80,28 @@ func TestParseResetTimeAndHardTripExtendsCooldown(t *testing.T) {
 		t.Fatalf("parsed=%v, want %v", got, want)
 	}
 
+	// Leading request/log timestamp in the past must not shadow the future reset timestamp.
+	prefixedMsg := `[2026-12-29 10:00:00] status 429: {"error":{"code":"1310","message":"您的限额将在 2026-12-30 11:01:23 重置。"}}`
+	gotPrefixed, ok := ParseResetTime(prefixedMsg, now)
+	if !ok || !gotPrefixed.Equal(want) {
+		t.Fatalf("prefixed parsed=%v (ok=%v), want %v", gotPrefixed, ok, want)
+	}
+
+	// RFC3339 UTC timestamp must preserve UTC timezone accurately.
+	rfcMsg := `quota reset at 2026-12-30T03:01:23Z`
+	gotRFC, ok := ParseResetTime(rfcMsg, now)
+	if !ok || !gotRFC.Equal(want) {
+		t.Fatalf("rfc3339 parsed=%v (ok=%v), want %v", gotRFC, ok, want)
+	}
+
+	// Minute-precision timestamp (without seconds).
+	minMsg := `您的限额将在 2026-12-30 11:01 重置。`
+	wantMin := time.Date(2026, 12, 30, 11, 1, 0, 0, loc)
+	gotMin, ok := ParseResetTime(minMsg, now)
+	if !ok || !gotMin.Equal(wantMin) {
+		t.Fatalf("minute parsed=%v (ok=%v), want %v", gotMin, ok, wantMin)
+	}
+
 	// Far-future timestamps must be clamped to 7 days.
 	farMsg := `您的限额将在 2030-01-01 00:00:00 重置。`
 	clamped, ok := ParseResetTime(farMsg, now)

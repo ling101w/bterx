@@ -11,6 +11,7 @@ import (
 
 	"zhixu/agent"
 	"zhixu/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestServerRunOnceMigrationRollsBackOnErrorAndRetries(t *testing.T) {
@@ -190,5 +191,30 @@ func TestMaterialCredentialAutoBridgesToSealedVaultPG(t *testing.T) {
 	}
 	if jar.HeaderDomain != "api.sandbox.gov.de" || jar.Headers["X-Auth-Token"] != "abcd1234ef567890abcd1234ef567890" {
 		t.Fatalf("unexpected bridged jar: %+v", jar)
+	}
+}
+
+func TestTaskIDParamAcceptsStringAndInteger(t *testing.T) {
+	schema := objSchema(map[string]any{
+		"task_id":   taskIDParam("任务 id"),
+		"intent_id": map[string]any{"type": "integer"},
+	}, "task_id", "intent_id")
+
+	for _, raw := range []string{
+		`{"task_id":"5","intent_id":42}`,
+		`{"task_id":5,"intent_id":42}`,
+	} {
+		if err := actool.ValidateInput(schema, json.RawMessage(raw)); err != nil {
+			t.Fatalf("ValidateInput(%s) failed: %v", raw, err)
+		}
+		var head struct {
+			TaskID json.RawMessage `json:"task_id"`
+		}
+		if err := json.Unmarshal([]byte(raw), &head); err != nil {
+			t.Fatal(err)
+		}
+		if got := parseTaskIDParam(head.TaskID); got != "5" {
+			t.Fatalf("parseTaskIDParam(%s) = %q, want \"5\"", raw, got)
+		}
 	}
 }

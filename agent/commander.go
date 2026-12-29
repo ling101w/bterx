@@ -1192,6 +1192,14 @@ func (t *ToolSet) escalateWorkTool() actool.CoreTool {
 			if t.validateProfile != nil {
 				m, ok := t.validateProfile(targetID)
 				if !ok {
+					if t.listProfiles != nil {
+						for _, p := range t.listProfiles() {
+							if p.ID == targetID && p.CircuitOpen {
+								return actool.Errorf(fmt.Sprintf("target_profile_id %d (%s) 正在熔断冷却（预计恢复：%s），请从 graph_overview.llm_profiles 中选择 circuit_open!=true 的可用配置",
+									targetID, p.Name, p.CooldownUntil)), nil
+							}
+						}
+					}
 					return actool.Errorf(fmt.Sprintf("target_profile_id %d 无效、不可用或正在熔断冷却中，请从 graph_overview.llm_profiles 中选择 circuit_open!=true 的可用配置", targetID)), nil
 				}
 				modelName = m
