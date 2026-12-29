@@ -65,3 +65,36 @@ func TestZeroPolicyKeepsDefaults(t *testing.T) {
 		t.Fatalf("cooldown=%v, want the first ladder rung (~1min)", d)
 	}
 }
+
+func TestParseResetTimeAndHardTripExtendsCooldown(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, loc)
+
+	msg := `status 429: {"error":{"code":"1310","message":"您已达到每周/每月使用上限，您的限额将在 2026-12-30 11:01:23 重置。"}}`
+	got, ok := ParseResetTime(msg, now)
+	if !ok {
+		t.Fatalf("expected ParseResetTime to parse %q", msg)
+	}
+	want := time.Date(2026, 12, 30, 11, 1, 23, 0, loc)
+	if !got.Equal(want) {
+		t.Fatalf("parsed=%v, want %v", got, want)
+	}
+
+	// Far-future timestamps must be clamped to 7 days.
+	farMsg := `您的限额将在 2030-01-01 00:00:00 重置。`
+	clamped, ok := ParseResetTime(farMsg, now)
+	if !ok || !clamped.Equal(now.Add(maxParsedResetCooldown)) {
+		t.Fatalf("expected 7d clamp, got ok=%v t=%v", ok, clamped)
+	}
+
+	// Hard trip honors future reset time; soft trip does not.
+	reg := NewRegistry(nil, nil)
+	future := time.Now().Add(6 * time.Hour).Truncate(time.Second)
+	futureMsg := `status 429: {"error":{"code":"1310","message":"您的限额将在 ` + future.Format("2006-01-02 15:04:05") + ` 重置。"}}`
+	if !reg.Trip(9, futureMsg, true) {
+		t.Fatal("expected hard trip to open breaker")
+	}
+	if d := time.Until(reg.Get(9).OpenUntil); d < 5*time.Hour {
+		t.Fatalf("expected OpenUntil to honor reset timestamp (~6h), got remaining=%v", d)
+	}
+}

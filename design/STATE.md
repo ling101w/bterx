@@ -29,7 +29,8 @@
     - `CHG-032`：打通 Pi Worker `reasoning_effort=max` 原生透传与 Planner 同模型 `high`/`max` 思考档位感知（`agent/worker_pi.go` 以 `thinkingLevel="xhigh"` + `thinkingLevelMap:{"xhigh":"max"}` 替代原降级 `high`；`PlannerLLMProfile` 与 `graph_overview.llm_profiles` 透出 `reasoning_effort`/`thinking_type`；精炼更新 `plannerDefaultTmpl` 保持在 2,200 rune 红线内；`server/pi_llm_proxy.go` 故障转移至备用 Profile 时自动对齐/清理 `reasoning_effort` 防 400）；已在蓝旭实机 `pi@0.73.1` → `workbuddy2api-hub` 实测确认 `client_effort='max' -> upstream_effort='max'`；
     - `CHG-033`：根据蓝旭 6 小时 XBOW `#81272`（165 任务 / 5,592 次工具调用）实跑遥测修复 3 项本体框架损耗 Bug：① `ArtifactRegistry` 防伪后缀由 8 位缩为 4 位 Hex（保留老 8 位持久化 manifest 热更兼容），大幅降低模型抄错 1 位致 `record_dead_end`/`record_fact` 79 次拒收，`smartToolSummary` 同步过滤 `⏱ 现在(UTC+8)` 尾注并补充中文校验错关键词防覆盖真实报错摘要；② `Challenger` 写库分离 10s 独立提交上下文 `challengerWriteContext`（仅在自身 `MaxDuration` 刚到期且父任务未取消时兜底，严守 `INV-003`），并将超时/收尾/只读上限调为 `210s / 60s / 6 次`，根除 23 次 `challenger_open_intent`/`challenge_fact` `context deadline exceeded`（11/15 次新开 0 意图）；③ `NormalizeToolBudget` 对正数越界平滑夹紧至 `[30, 600]`（负数仍报错），消除 6 次 `add_intent` 越界退回；
     - `CHG-034`：补齐 `/system/intercept/` 前端「Jev 初筛 → LLM 二审」双层审核配置面板（`JudgeConfig.secondary_profile_id`、二审模型选择器、一键测试一审/二审连通与双层状态徽标），加固后端 `server/intercept.go` `maybeSecondaryLLMReview` 遇首选二审 403/429/不可解析时自动按健康状态回退至其他可用非-Jev、非 `pool_exclude` Profile（最多 3 候选），并将懒加载 SRC 发包/探测工具 `http_send`、`race_probe`、`ws_probe` 纳入 `intercept/intercept.go` `defaultEnabledTools`（11 项默认拦截）及前端「拦截范围」`SRC_NET_PROBE` 分组；
-    - `CHG-035`：复盘并根治蓝旭 Task `#169`「100 个严重漏洞」被 0 个 Critical（4 High / 77 Medium / 19 Low）误验收早停的问题：① `graph_overview` 新增 `findings_by_severity` 并在 `finding_list` 保留 `severity`；② `list_findings` 支持 `severity`/`limit` 过滤并截断超长摘要至 180 rune 防 122KB 截断盲查；③ 新增 `agent/goal_gate.go` 在 `prove_goal` 前对显式漏洞危级/数量目标执行纯 Go 确定性硬闸门校验。
+    - `CHG-035`：复盘并根治蓝旭 Task `#169`「100 个严重漏洞」被 0 个 Critical（4 High / 77 Medium / 19 Low）误验收早停的问题：① `graph_overview` 新增 `findings_by_severity` 并在 `finding_list` 保留 `severity`；② `list_findings` 支持 `severity`/`limit` 过滤并截断超长摘要至 180 rune 防 122KB 截断盲查；③ 新增 `agent/goal_gate.go` 在 `prove_goal` 前对显式漏洞危级/数量目标执行纯 Go 确定性硬闸门校验；
+    - `CHG-036`：根据 `jkt-236` 12-28～12-29 实跑遥测完成 5 层智谱 `1310` 周期限额熔断闭环与多项框架加固：① `IsQuotaExhaustedMessage` 识别智谱 `1310`/周期上限（不误伤 `1302` 瞬时限流），`llmpool.Registry` 解析重置时间戳自动延长 `open_until`（上限 7d），`pi_llm_proxy` 无备用时 `429->402` 阻断 Pi 内置重试，`engine.go` `retryableWorkerModelError` 排除额度/鉴权错误；② `PlannerLLMProfile` 透出 `circuit_open`/`cooldown_until`，`SetProfileValidator`/`EscalateWork` 拦截已熔断模型，存量 `pinned_profile_id` 熔断且无同家族替代时直接标 `blocked` 交还 Planner 决策；③ `Dreamer` 独立 90s 尝试超时 + 弹性字符串 ID 解析、`Compaction` 4xx 毒块 30m 冷却、`exploration_anchors` 过滤无效 `asset_id`、`orchestration` 跨任务工具兼容整型 `task_id`、`pi-bridge` 关停超时强制 `Close()`。
 - **最后更新**：2026-12-29
 - **代码仓库**：
   - GitHub：`https://github.com/ling101w/bterx`（开发分支 `feat/v2.8-muteki-src-absorption`，基线分支 `fix/v2.6-hardening-and-cleanup` / Tag `design-v2.7.1`）
@@ -60,7 +61,7 @@
 - [ ] **代码库巡检剩余中低优隐患（待排期修复）**：
   - [x] 同类 UTF-8 按字节截断与 `db.InsertLog` 清洗（已在 `CHG-026` 全部修复并补齐单测）；
   - [x] `server/task_llm.go` 上游 `401/403` 故障转移对齐及 `fastFallbackProvider` 降级（已在 `CHG-026` 全部修复并补齐单测）；
-  - [ ] `agent/compaction.go` 压缩块遭遇上游持续 403/失败后无坏块冷却跳过机制，会在后续轮次反复重放同一块加剧上游风控；
+  - [x] `agent/compaction.go` 压缩块遭遇上游持续 403/失败后无坏块冷却跳过机制，会在后续轮次反复重放同一块加剧上游风控（已在 `CHG-036` 补齐 30 分钟按签名冷却跳过与单测）；
   - [x] `server/intercept.go` (`maybeSecondaryLLMReview`) 二审 LLM 遭遇 403/429 时无备用 Profile 回退，直接降级 `ASK` 导致无人值守卡 5 分钟（已在 `CHG-034` 补齐最多 3 候选健康非-Jev 回退链与单测）；
   - [ ] `agent/src_tools.go` (`BuildWorkerSRCWorkbenchIndex`) 部分子项文案直接写 `调 coverage_audit`/`object_lease_acquire`/`project_memory_read`，弱模型易漏走 `bterx_tools_call`。
 - [ ] **P2 结构性代码拆分（独立 PR）**：按领域拆分 `server/server.go`、`server/server_mgmt.go` 与 `server/orchestration.go` 巨型文件。

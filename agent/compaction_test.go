@@ -6,6 +6,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	"zhixu/db"
 	"github.com/Autumn-27/norma/llm"
@@ -234,5 +235,27 @@ func TestCompactorCompressSplitsAndFallsBackOnExhaustedThinking(t *testing.T) {
 	}
 	if !strings.Contains(body, "#1,#2") || !strings.Contains(body, "#3") || !strings.Contains(body, "#4") {
 		t.Fatalf("unexpected merged body: %q", body)
+	}
+}
+
+func TestCompactorBadBlockCooldownSkipsRepeated400(t *testing.T) {
+	c := NewCompactor(nil, "test")
+	c.badBlockCooldown = 5 * time.Minute
+	sig := "1,2|v1"
+	if c.isBadBlockCooling(4, sig) {
+		t.Fatal("fresh block should not be cooling")
+	}
+	if !isDeterministicCompactionReject(errors.New(`openai: status 400: {"error":{"message":"The request could not be processed.","type":"invalid_request_error"}}`)) {
+		t.Fatal("expected status 400 invalid_request_error to be classified as deterministic reject")
+	}
+	if isDeterministicCompactionReject(errors.New("context deadline exceeded")) {
+		t.Fatal("timeout must not trigger poison-block cooldown")
+	}
+	c.markBadBlock(4, sig)
+	if !c.isBadBlockCooling(4, sig) {
+		t.Fatal("marked bad block should be cooling")
+	}
+	if c.isBadBlockCooling(4, "1,2|v2") {
+		t.Fatal("changed block signature must not be blocked by stale cooldown")
 	}
 }

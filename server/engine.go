@@ -89,11 +89,14 @@ const (
 
 var errWorkControlConflict = errors.New("work control conflict")
 
-// retryableWorkerModelError excludes errors already handled by the task router.
-// In particular, a quota error after partial streaming advances the task cursor
-// for the next LLM call but must not replay this whole intent on the backup.
+// retryableWorkerModelError excludes errors already handled by the task router,
+// as well as deterministic quota/billing exhaustion and upstream auth/restriction
+// errors (including Pi CLI errors that are not wrapped as *taskLLMError).
 func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
-	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err)
+	return reason == harness.ReasonModelError &&
+		!isTaskLLMRuntimeError(err) &&
+		!isQuotaExhaustedError(err) &&
+		!isUpstreamAuthOrRestrictedError(err)
 }
 
 // isLLMRateLimitError detects transient upstream LLM concurrency / rate-limit
@@ -255,6 +258,7 @@ type Engine struct {
 	onTaskTerminal       func(taskID, status, reason string)
 	planRunner           func(ctx context.Context, t *Task, planner *agent.Planner, triggers []agent.TriggerEvent, emit func(db.Activity)) (bool, string, error)
 	sameFamilyRotate     func(pinnedID int64) (int64, string)
+	profileHealth        func(profileID int64) (open bool, until time.Time, lastErr string)
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
@@ -322,6 +326,9 @@ func shouldSkipPlannerRound(src string, triggers []agent.TriggerEvent, hasActive
 func (e *Engine) SetProxyFailureHandler(fn func(string, error)) { e.proxyFailure = fn }
 func (e *Engine) SetSameFamilyProfileResolver(fn func(pinnedID int64) (int64, string)) {
 	e.sameFamilyRotate = fn
+}
+func (e *Engine) SetProfileHealthChecker(fn func(profileID int64) (bool, time.Time, string)) {
+	e.profileHealth = fn
 }
 
 type slotAvailability struct {
@@ -1668,7 +1675,26 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	if intent == nil {
 		return false
 	}
-	chosenWorker, pinnedID := e.resolveWorkerForIntent(t, name, intent, worker)
+	chosenWorker, pinnedID, blockedReason := e.resolveWorkerForIntent(t, name, intent, worker)
+	if blockedReason != "" {
+		iid := intent.ID
+		if err := transitionIntentState(t.Store, intent.ID, "running", "blocked"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 熔断阻断落库 blocked 失败: %v", name, t.ID, intent.ID, err)
+		}
+		_ = t.Store.SetIntentStopReason(intent.ID, blockedReason)
+		log.Printf("[worker %s] task %s 意图 #%d %s", name, t.ID, intent.ID, blockedReason)
+		e.emitActivity(t, db.Activity{
+			NodeID:  &iid,
+			Worker:  name,
+			Kind:    "result",
+			IsError: true,
+			Summary: blockedReason,
+			Detail:  blockedReason,
+		})
+		e.touch(t.ID)
+		t.NotifyDone(intent.ID)
+		return true
+	}
 	if pinnedID > 0 {
 		log.Printf("[worker %s] task %s 领取意图 #%d (pinned profile #%d)", name, t.ID, intent.ID, pinnedID)
 	} else {

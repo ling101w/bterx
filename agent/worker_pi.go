@@ -1343,7 +1343,10 @@ func (b *piBridgeServer) Close() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := b.srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("[pi-bridge] shutdown: %v", err)
+			_ = b.srv.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("[pi-bridge] shutdown: %v", err)
+			}
 		}
 	}
 	if b.socketPath != "" {

@@ -704,10 +704,19 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWorkByPlanner)
 	pl.SetEscalateWork(func(intentID, targetProfileID int64, reason string) error {
+		if s.llmHealth != nil {
+			if st := s.llmHealth.Get(targetProfileID); st.Open() {
+				return fmt.Errorf("目标强模型配置 #%d 正在熔断冷却（预计恢复：%s），请从 graph_overview.llm_profiles 改选其他可用配置或维持当前模型",
+					targetProfileID, st.OpenUntil.Local().Format("2006-01-02 15:04"))
+			}
+		}
 		return s.engine.EscalateWork(t, intentID, targetProfileID, reason)
 	})
 	pl.SetProfileLister(s.plannerLLMProfiles)
 	pl.SetProfileValidator(func(id int64) (string, bool) {
+		if s.llmHealth != nil && s.llmHealth.IsOpen(id) {
+			return "", false
+		}
 		_, cfg, ok := s.providerForProfile(id)
 		if !ok {
 			return "", false
@@ -784,7 +793,7 @@ func (s *Server) plannerLLMProfiles() []agent.PlannerLLMProfile {
 	}
 	out := make([]agent.PlannerLLMProfile, 0, len(profs))
 	for _, p := range profs {
-		out = append(out, agent.PlannerLLMProfile{
+		item := agent.PlannerLLMProfile{
 			ID:              p.ID,
 			Name:            p.Name,
 			Model:           p.Model,
@@ -792,7 +801,14 @@ func (s *Server) plannerLLMProfiles() []agent.PlannerLLMProfile {
 			ReasoningEffort: p.ReasoningEffort,
 			ThinkingType:    p.ThinkingType,
 			IsDefault:       p.IsDefault,
-		})
+		}
+		if s.llmHealth != nil {
+			if st := s.llmHealth.Get(p.ID); st.Open() {
+				item.CircuitOpen = true
+				item.CooldownUntil = st.OpenUntil.Local().Format("2006-01-02 15:04")
+			}
+		}
+		out = append(out, item)
 	}
 	return out
 }

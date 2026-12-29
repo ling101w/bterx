@@ -37,32 +37,36 @@ type Compactor struct {
 	model    string
 	params   coldParams
 	n, m            int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown        time.Duration // min gap between compactions per task (§7 60s)
-	maxDur          time.Duration // hard cap on one background compaction
-	blockTimeout    time.Duration // per-block LLM timeout so one slow block never eats the whole run
-	maxBlocksPerRun int           // cap blocks compressed per run so giant tasks finish incrementally
+	cooldown         time.Duration // min gap between compactions per task (§7 60s)
+	badBlockCooldown time.Duration // cooldown for deterministic 4xx poison blocks (30m)
+	maxDur           time.Duration // hard cap on one background compaction
+	blockTimeout     time.Duration // per-block LLM timeout so one slow block never eats the whole run
+	maxBlocksPerRun  int           // cap blocks compressed per run so giant tasks finish incrementally
 
 	mu           sync.Mutex
 	running      map[int64]bool
 	lastRun      map[int64]time.Time
-	minMaxTokens int // learned output budget floor for always-thinking models (0 = default)
+	badBlocks    map[string]time.Time // "expID:sig" -> cooldown deadline
+	minMaxTokens int                  // learned output budget floor for always-thinking models (0 = default)
 }
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:               20,
-		m:               8,
-		cooldown:        60 * time.Second,
-		maxDur:          8 * time.Minute,
-		blockTimeout:    90 * time.Second,
-		maxBlocksPerRun: 6,
-		running:         map[int64]bool{},
-		lastRun:         map[int64]time.Time{},
+		prov:             prov,
+		model:            model,
+		params:           defaultColdParams(),
+		n:                20,
+		m:                8,
+		cooldown:         60 * time.Second,
+		badBlockCooldown: 30 * time.Minute,
+		maxDur:           8 * time.Minute,
+		blockTimeout:     90 * time.Second,
+		maxBlocksPerRun:  6,
+		running:          map[int64]bool{},
+		lastRun:          map[int64]time.Time{},
+		badBlocks:        map[string]time.Time{},
 	}
 }
 
@@ -309,9 +313,18 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	sig := blockSignature(b, cvers)
+	if c.isBadBlockCooling(ts.ID(), sig) {
+		return
+	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		if isDeterministicCompactionReject(err) {
+			c.markBadBlock(ts.ID(), sig)
+			log.Printf("[compaction] compress exp=%d block=%v: %v (冷却 %v 跳过重复提交)", ts.ID(), b.Members, err, c.effectiveBadBlockCooldown())
+		} else {
+			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		}
 		return
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
@@ -334,6 +347,69 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 	if _, err := ts.AddDigest(payload, members); err != nil {
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
 	}
+}
+
+func (c *Compactor) effectiveBadBlockCooldown() time.Duration {
+	if c.badBlockCooldown > 0 {
+		return c.badBlockCooldown
+	}
+	return 30 * time.Minute
+}
+
+func (c *Compactor) isBadBlockCooling(expID int64, sig string) bool {
+	key := fmt.Sprintf("%d:%s", expID, sig)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.badBlocks == nil {
+		return false
+	}
+	until, ok := c.badBlocks[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(c.badBlocks, key)
+		return false
+	}
+	return true
+}
+
+func (c *Compactor) markBadBlock(expID int64, sig string) {
+	key := fmt.Sprintf("%d:%s", expID, sig)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.badBlocks == nil {
+		c.badBlocks = map[string]time.Time{}
+	}
+	// Opportunistically prune expired entries so the map stays bounded.
+	for k, until := range c.badBlocks {
+		if !now.Before(until) {
+			delete(c.badBlocks, k)
+		}
+	}
+	c.badBlocks[key] = now.Add(c.effectiveBadBlockCooldown())
+}
+
+func isDeterministicCompactionReject(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"status 400",
+		"status 403",
+		"status 422",
+		"invalid_request_error",
+		"content_filter",
+		"the request could not be processed",
+	} {
+		if strings.Contains(s, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 // generationFor computes a digest's重摘代次 (§1): 1 for a fresh fold; for a major

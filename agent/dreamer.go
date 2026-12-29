@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -45,6 +46,27 @@ type DreamerCitation struct {
 	Quote string `json:"quote"`
 }
 
+// UnmarshalJSON tolerates LLMs emitting citation IDs as either JSON numbers (123)
+// or numeric strings ("123", "#123", "fact#123").
+func (c *DreamerCitation) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Kind  string          `json:"kind"`
+		ID    json.RawMessage `json:"id"`
+		Quote string          `json:"quote"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	id, err := parseFlexInt64(raw.ID)
+	if err != nil {
+		return err
+	}
+	c.Kind = raw.Kind
+	c.ID = id
+	c.Quote = raw.Quote
+	return nil
+}
+
 type DreamerProposal struct {
 	Kind       string            `json:"kind"` // "cross_asset_relation" | "chain_upgrade_advice" | "candidate_fact" | "cross_subdomain_transfer" | "chain_gap_diagnosis"
 	Text       string            `json:"text"`
@@ -52,6 +74,63 @@ type DreamerProposal struct {
 	FromFactID int64             `json:"from_fact_id,omitempty"`
 	ToFactID   int64             `json:"to_fact_id,omitempty"`
 	Evidence   []DreamerCitation `json:"evidence"`
+}
+
+// UnmarshalJSON tolerates LLMs emitting from_fact_id / to_fact_id as numeric strings.
+func (p *DreamerProposal) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Kind       string            `json:"kind"`
+		Text       string            `json:"text"`
+		Relation   string            `json:"relation,omitempty"`
+		FromFactID json.RawMessage   `json:"from_fact_id,omitempty"`
+		ToFactID   json.RawMessage   `json:"to_fact_id,omitempty"`
+		Evidence   []DreamerCitation `json:"evidence"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	fromID, err := parseFlexInt64(raw.FromFactID)
+	if err != nil {
+		return err
+	}
+	toID, err := parseFlexInt64(raw.ToFactID)
+	if err != nil {
+		return err
+	}
+	p.Kind = raw.Kind
+	p.Text = raw.Text
+	p.Relation = raw.Relation
+	p.FromFactID = fromID
+	p.ToFactID = toID
+	p.Evidence = raw.Evidence
+	return nil
+}
+
+func parseFlexInt64(raw json.RawMessage) (int64, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, nil
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		if idx := strings.LastIndexByte(s, '#'); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid integer string %q: %w", s, err)
+		}
+		return v, nil
+	}
+	return 0, fmt.Errorf("expected integer or numeric string, got %s", trimmed)
 }
 
 type DreamerReview struct {
@@ -115,20 +194,23 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 		return nil, usage, errors.New("dreamer: source window exceeds 24 KiB")
 	}
 	env := newDataEnvelope()
-	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 	userPrompt := env.intro() + "\n" + env.wrap("dreamer_sources", string(raw))
 	var msg llm.Message
 	var stop string
 	var callUsage llm.Usage
 	budgets := []int{4096, 8192}
 	for i, maxTok := range budgets {
+		// Give each budget attempt its own independent 90s timeout so an 8192-token
+		// retry after a slow 4096-token max_tokens truncation is not starved by the
+		// first attempt's elapsed time.
+		rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		msg, stop, callUsage, err = d.Provider.Complete(rctx, llm.CompletionRequest{
 			System:    []string{dreamerSystem},
 			Messages:  []llm.Message{llm.UserText(userPrompt)},
 			MaxTokens: maxTok,
 			Thinking:  "disabled",
 		})
+		cancel()
 		usage.InputTokens += callUsage.InputTokens
 		usage.OutputTokens += callUsage.OutputTokens
 		usage.CacheReadTokens += callUsage.CacheReadTokens

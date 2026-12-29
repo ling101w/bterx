@@ -309,6 +309,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return s.workerForTaskSlot(t, slot)
 	})
 	s.engine.SetSameFamilyProfileResolver(s.sameFamilyHealthyProfile)
+	s.engine.SetProfileHealthChecker(func(profileID int64) (bool, time.Time, string) {
+		if s.llmHealth == nil || profileID <= 0 {
+			return false, time.Time{}, ""
+		}
+		st := s.llmHealth.Get(profileID)
+		return st.Open(), st.OpenUntil, st.LastError
+	})
 	s.engine.SetDreamerProvider(s.fastModelProvider)
 	s.engine.SetChallengerProvider(s.fastModelProvider)
 	s.engine.SetAutoVerifyFindingsResolver(s.autoVerifyFindingsEnabled)

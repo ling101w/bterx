@@ -421,3 +421,57 @@ func TestPiLLMProxySharesProfileMaxConcurrencyLimiter(t *testing.T) {
 		t.Fatalf("peak upstream concurrency = %d, want 3..4 (shared cap 5 with 1 Go slot held, overriding legacy gate 2)", got)
 	}
 }
+
+func TestPiLLMProxyZhipu1310QuotaExhaustionNoRetryAnd402Rewrite(t *testing.T) {
+	var hits int32
+	future := time.Now().Add(4 * time.Hour).Truncate(time.Second)
+	errBody := `{"error":{"code":"1310","message":"您已达到每周/每月使用上限，您的限额将在 ` + future.Format("2006-01-02 15:04:05") + ` 重置。"}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(errBody))
+	}))
+	defer upstream.Close()
+
+	health := llmpool.NewRegistry(nil, nil)
+	proxy := &piLLMProxy{
+		label: "test-1310",
+		resolve: func(llm.Format) ([]piProxyCandidate, error) {
+			return []piProxyCandidate{{
+				profileID: 1,
+				name:      "glm",
+				cfg: agent.Config{
+					Format:  llm.FormatOpenAI,
+					BaseURL: upstream.URL + "/v1",
+					APIKey:  "sk-test",
+					Model:   "glm-5.4",
+				},
+			}}, nil
+		},
+		health:    health,
+		gate:      newLLMConcurrencyGate(2),
+		backoffFn: func(int, bool, agent.RetryConfig) time.Duration { return time.Millisecond },
+		clients:   map[string]*http.Client{},
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(`{"model":"glm-5.4","messages":[]}`))
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected 1 upstream attempt (0 retries) on Zhipu 1310 quota exhaustion, got %d", got)
+	}
+	if rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected 429->402 rewrite when no backup exists so Pi CLI stops retrying, got %d", rec.Code)
+	}
+	if strings.TrimSpace(rec.Body.String()) != errBody {
+		t.Fatalf("expected original body preserved, got %q", rec.Body.String())
+	}
+	if !health.IsOpen(1) {
+		t.Fatal("expected profile 1 breaker to be open")
+	}
+	if rem := time.Until(health.Get(1).OpenUntil); rem < 3*time.Hour {
+		t.Fatalf("expected OpenUntil honored from reset timestamp (~4h), got %v", rem)
+	}
+}

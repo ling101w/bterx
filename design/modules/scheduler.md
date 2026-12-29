@@ -40,7 +40,7 @@
    - `llm_profiles` 支持 Profile 级 `max_concurrency`（`>= 0`，`0` 表示不限制），由共享的 `agent.RequestLimiter` 以 in-flight 并发信号量 + 滚动 RPS/RPM 窗口统一管控；Go 侧 Agent（Planner/Challenger/Compactor/Norma/Chat）经 `releaseOnCloseBody` 持有槽位直至流式 `resp.Body.Close()`，Pi Worker 经 `pi_llm_proxy.acquireSlot` 复用同一 Profile 的 `RequestLimiter`；
    - Profile 配置 `max_concurrency > 0` 时，Go 侧与 Pi 侧共享同一并发上限，并保留按 `baseURL + apiKey hash` 维护的 429 自适应冷却（`WaitPacing`）；未配置 `max_concurrency` 时沿用默认 3 并发闸门（`ARTEX_LLM_MAX_CONCURRENCY` 可调）；
    - 通过 `POST /api/llm/profiles` 更新限流或并发参数后即刻调用 `RequestLimiter.Configure` 热生效并唤醒等待协程；
-   - 流开始前遇 429/4055 自动抖动退避重试（最多 4 次）并给同源兄弟 Worker 打 1.5s 自适应冷却；配额耗尽时按 `llmpool` 切换备用 Profile 并重写上游请求 `model`。
+   - 流开始前遇 429/4055 自动抖动退避重试（最多 4 次）并给同源兄弟 Worker 打 1.5s 自适应冷却；硬额度耗尽（含智谱 `code:"1310"` 等周期上限）0 重试硬熔断并解析重置时间戳延长 `open_until`（最长 7d），有备用时切换 Profile 并重写 `model`，无备用时将 `429` 改写为 `402` 阻断 Pi 内层重试；`pinned_profile_id` 熔断且无同家族健康替代时直接标 `blocked` 交还 Planner 决策。
 
 ## 4. 上下游依赖关系
 

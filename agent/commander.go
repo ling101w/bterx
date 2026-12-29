@@ -23,6 +23,8 @@ type PlannerLLMProfile struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	ThinkingType    string `json:"thinking_type,omitempty"`
 	IsDefault       bool   `json:"is_default,omitempty"`
+	CircuitOpen     bool   `json:"circuit_open,omitempty"`
+	CooldownUntil   string `json:"cooldown_until,omitempty"`
 }
 
 const (
@@ -1190,7 +1192,7 @@ func (t *ToolSet) escalateWorkTool() actool.CoreTool {
 			if t.validateProfile != nil {
 				m, ok := t.validateProfile(targetID)
 				if !ok {
-					return actool.Errorf(fmt.Sprintf("target_profile_id %d 无效或已不可用，请从 graph_overview.llm_profiles 中选择", targetID)), nil
+					return actool.Errorf(fmt.Sprintf("target_profile_id %d 无效、不可用或正在熔断冷却中，请从 graph_overview.llm_profiles 中选择 circuit_open!=true 的可用配置", targetID)), nil
 				}
 				modelName = m
 			}

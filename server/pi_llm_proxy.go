@@ -769,8 +769,19 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				if cand.fromTaskChain && p.advanceTaskChain != nil {
 					_ = p.advanceTaskChain(cand, statusErr)
 				}
-				log.Printf("[pi-llm-proxy] %s profile=%s 额度耗尽，切换备用配置: status=%d", p.label, cand.name, resp.StatusCode)
-				break
+				if hasMore {
+					log.Printf("[pi-llm-proxy] %s profile=%s 额度耗尽，切换备用配置: status=%d", p.label, cand.name, resp.StatusCode)
+					break
+				}
+				// No backup candidate left: rewrite 429 -> 402 (preserving original body)
+				// so pi's built-in 429 retry loop stops immediately instead of hammering
+				// an exhausted quota window.
+				if lastStatus == http.StatusTooManyRequests {
+					lastStatus = http.StatusPaymentRequired
+				}
+				log.Printf("[pi-llm-proxy] %s profile=%s 额度耗尽且无备用配置，立即终止重试(status=%d->%d)", p.label, cand.name, resp.StatusCode, lastStatus)
+				writeBufferedResponse(w, lastStatus, lastHeaders, lastBody)
+				return
 			}
 
 			// 2) Upstream auth/permission failure (401/403): hard-trip and try backup if available.

@@ -506,11 +506,14 @@ func (e *Engine) RunningIntentTelemetryForPlanner(taskID string) []agent.IntentT
 // resolveWorkerForIntent returns the pinned worker when an intent explicitly
 // carries a Supervisor/Commander-assigned pinned_profile_id; otherwise fallback.
 // When the pinned profile is currently circuit-broken, Watchdog transparently
-// rotates to a healthy same-model / same-family profile before falling back.
-func (e *Engine) resolveWorkerForIntent(t *Task, slotName string, intent *db.Node, fallback *agent.Worker) (*agent.Worker, int64) {
+// rotates to a healthy same-model / same-family profile. If no healthy
+// same-family replacement exists, it returns a non-empty blockedReason so the
+// intent fails fast as blocked and hands control back to Planner instead of
+// hammering the tripped profile or silently downgrading models.
+func (e *Engine) resolveWorkerForIntent(t *Task, slotName string, intent *db.Node, fallback *agent.Worker) (*agent.Worker, int64, string) {
 	pinnedID := intentPinnedProfileID(intent)
 	if pinnedID <= 0 || e.workerResolve == nil {
-		return fallback, pinnedID
+		return fallback, pinnedID, ""
 	}
 	effectiveID := pinnedID
 	if e.sameFamilyRotate != nil {
@@ -528,6 +531,16 @@ func (e *Engine) resolveWorkerForIntent(t *Task, slotName string, intent *db.Nod
 			})
 		}
 	}
+	if effectiveID == pinnedID && e.profileHealth != nil {
+		if open, until, lastErr := e.profileHealth(pinnedID); open {
+			reason := fmt.Sprintf("指定模型配置 #%d 正在熔断冷却（预计恢复：%s），且无同家族可用替代，已直接标记 blocked 交还 Planner 决策",
+				pinnedID, until.Local().Format("2006-01-02 15:04"))
+			if strings.TrimSpace(lastErr) != "" {
+				reason += "；最后错误：" + truncateErrRunes(strings.TrimSpace(lastErr), 160)
+			}
+			return nil, pinnedID, reason
+		}
+	}
 	pinnedWorker, err := e.workerResolve(t, WorkerSlot{Name: slotName, ProfileID: effectiveID})
 	if err != nil || pinnedWorker == nil {
 		iid := intent.ID
@@ -543,7 +556,15 @@ func (e *Engine) resolveWorkerForIntent(t *Task, slotName string, intent *db.Nod
 			Summary: msg,
 			Detail:  msg,
 		})
-		return fallback, 0
+		return fallback, 0, ""
 	}
-	return pinnedWorker, effectiveID
+	return pinnedWorker, effectiveID, ""
+}
+
+func truncateErrRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
 }

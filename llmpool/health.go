@@ -10,9 +10,61 @@
 package llmpool
 
 import (
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
+
+const maxParsedResetCooldown = 7 * 24 * time.Hour
+
+var (
+	resetDateTimeRe = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b`)
+	resetHintRe     = regexp.MustCompile(`(?i)(?:重置|限额将在|将在|reset|until|available\s+at|try\s+again\s+after)`)
+)
+
+// ParseResetTime extracts an explicit future quota/limit reset timestamp from
+// an upstream error body (e.g. Zhipu 1310 "您的限额将在 2026-12-30 11:01:23 重置。").
+// Parsed timestamps are clamped to at most maxParsedResetCooldown (7 days) so a
+// malformed far-future date cannot permanently wedge a profile.
+func ParseResetTime(errMsg string, now time.Time) (time.Time, bool) {
+	if !resetHintRe.MatchString(errMsg) {
+		return time.Time{}, false
+	}
+	m := resetDateTimeRe.FindStringSubmatch(errMsg)
+	if len(m) < 2 {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(m[1])
+	var (
+		parsed time.Time
+		err    error
+	)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+	} {
+		if strings.ContainsAny(layout, "Z-") && strings.Count(layout, "-") >= 3 {
+			parsed, err = time.Parse(layout, raw)
+		} else {
+			parsed, err = time.ParseInLocation(layout, raw, now.Location())
+		}
+		if err == nil {
+			break
+		}
+	}
+	if err != nil || !parsed.After(now) {
+		return time.Time{}, false
+	}
+	if capUntil := now.Add(maxParsedResetCooldown); parsed.After(capUntil) {
+		return capUntil, true
+	}
+	return parsed, true
+}
 
 // backoff is the cooling-off ladder, indexed by trip count: the 1st trip cools
 // for a minute, the 2nd for five, everything after that for half an hour. A
@@ -132,11 +184,27 @@ func (r *Registry) Pass(id int64) {
 }
 
 // Trip records a failed call. hard=true marks a deterministic failure (no credit,
-// invalid key, missing model) which opens the breaker immediately; hard=false is a
-// transient one (429 / 5xx / network) that needs softTripAfter in a row. Returns
-// true when this call is what opened the breaker, so the caller can log it once.
+// invalid key, missing model, periodic usage cap) which opens the breaker immediately;
+// hard=false is a transient one (429 / 5xx / network) that needs softTripAfter in a row.
+// When hard=true and errMsg carries a future reset timestamp (e.g. Zhipu 1310),
+// the cooldown extends to at least that reset time. Returns true when this call
+// is what opened the breaker, so the caller can log it once.
 func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
+	var until time.Time
+	if hard {
+		if parsed, ok := ParseResetTime(errMsg, time.Now()); ok {
+			until = parsed
+		}
+	}
+	return r.TripUntil(id, errMsg, hard, until)
+}
+
+// TripUntil records a failed call and, when opening the breaker, ensures the
+// cooling-off window extends at least until openUntil (when non-zero and after
+// the standard cooldown).
+func (r *Registry) TripUntil(id int64, errMsg string, hard bool, openUntil time.Time) (tripped bool) {
 	r.mu.Lock()
+	now := time.Now()
 	st := r.m[id]
 	if st == nil {
 		st = &State{}
@@ -144,11 +212,15 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	}
 	st.Fails++
 	st.LastError = errMsg
-	st.LastAt = time.Now()
+	st.LastAt = now
 	softTrip := r.tripAfter()
 	if hard || (softTrip > 0 && st.Fails >= softTrip) {
 		st.Trips++
-		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
+		until := now.Add(r.coolFor(st.Trips))
+		if !openUntil.IsZero() && openUntil.After(until) {
+			until = openUntil
+		}
+		st.OpenUntil = until
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}

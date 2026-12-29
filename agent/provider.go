@@ -338,7 +338,10 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"余额不足", "额度不足", "额度已用尽", "欠费",
+		"weekly limit", "monthly limit", "usage limit reached", "reached your usage limit",
+		"\"code\":\"1310\"", "\"code\": \"1310\"", "\"code\":1310", "\"code\": 1310", "code 1310",
+		"余额不足", "额度不足", "额度已用尽", "额度已耗尽", "额度已用完", "欠费",
+		"使用上限", "每周/每月", "限额将在", "配额已用尽", "配额已耗尽",
 	}
 	for _, marker := range markers {
 		if strings.Contains(message, marker) {

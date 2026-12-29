@@ -86,16 +86,29 @@ func TestResolveWorkerForIntentUsesPinnedProfile(t *testing.T) {
 
 	// Without pinned_profile_id → fallback.
 	normalIntent := &db.Node{ID: 10, Payload: json.RawMessage(`{"summary":"recon"}`)}
-	w, pid := e.resolveWorkerForIntent(task, "work#1", normalIntent, fallback)
-	if w != fallback || pid != 0 {
-		t.Fatalf("expected fallback worker for unpinned intent, got pid=%d", pid)
+	w, pid, blocked := e.resolveWorkerForIntent(task, "work#1", normalIntent, fallback)
+	if w != fallback || pid != 0 || blocked != "" {
+		t.Fatalf("expected fallback worker for unpinned intent, got pid=%d blocked=%q", pid, blocked)
 	}
 
 	// With pinned_profile_id → pinned worker via workerResolve.
 	pinnedIntent := &db.Node{ID: 11, Payload: json.RawMessage(`{"summary":"deep chain","pinned_profile_id":42}`)}
-	w, pid = e.resolveWorkerForIntent(task, "work#1", pinnedIntent, fallback)
-	if w != pinned || pid != 42 || gotSlot.ProfileID != 42 || gotSlot.Name != "work#1" {
-		t.Fatalf("expected pinned worker for profile 42, got pid=%d slot=%+v", pid, gotSlot)
+	w, pid, blocked = e.resolveWorkerForIntent(task, "work#1", pinnedIntent, fallback)
+	if w != pinned || pid != 42 || blocked != "" || gotSlot.ProfileID != 42 || gotSlot.Name != "work#1" {
+		t.Fatalf("expected pinned worker for profile 42, got pid=%d blocked=%q slot=%+v", pid, blocked, gotSlot)
+	}
+
+	// Circuit-open pinned profile with no same-family replacement → blocked for Planner decision.
+	cooldownUntil := time.Now().Add(2 * time.Hour)
+	e.profileHealth = func(profileID int64) (bool, time.Time, string) {
+		if profileID == 42 {
+			return true, cooldownUntil, `status 429: {"error":{"code":"1310","message":"您已达到每周/每月使用上限"}}`
+		}
+		return false, time.Time{}, ""
+	}
+	w, pid, blocked = e.resolveWorkerForIntent(task, "work#1", pinnedIntent, fallback)
+	if w != nil || pid != 42 || !strings.Contains(blocked, "blocked") || !strings.Contains(blocked, "Planner") {
+		t.Fatalf("expected circuit-open pinned intent to return blocked reason, got w=%v pid=%d blocked=%q", w, pid, blocked)
 	}
 }
 

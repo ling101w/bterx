@@ -30,3 +30,18 @@ func TestParseDreamerReviewToleratesExtraFieldsAndWrapperProse(t *testing.T) {
 		t.Fatalf("expected verbatim citation check to reject fabricated quote, got %v", err)
 	}
 }
+
+func TestParseDreamerReviewToleratesStringEvidenceIDs(t *testing.T) {
+	sources := map[dreamerSourceKey]string{
+		{kind: "fact", id: 101}: "host A exposes /res/res-areas sort SQLi",
+		{kind: "fact", id: 102}: "host B shares identical /res/* auth middleware",
+	}
+	raw := `{"proposals":[{"kind":"cross_asset_relation","relation":"chains_with","from_fact_id":"101","to_fact_id":"fact#102","text":"跨子域迁移 /res/res-areas 注入手法","evidence":[{"kind":"fact","id":"101","quote":"sort SQLi"},{"kind":"fact","id":"#102","quote":"identical /res/* auth middleware"}]}]}`
+	props, dropped, err := parseDreamerReview(raw, sources)
+	if err != nil {
+		t.Fatalf("expected string evidence/relation IDs to parse cleanly, got err=%v", err)
+	}
+	if len(props) != 1 || len(dropped) != 0 || props[0].FromFactID != 101 || props[0].ToFactID != 102 || props[0].Evidence[0].ID != 101 || props[0].Evidence[1].ID != 102 {
+		t.Fatalf("unexpected parsed proposals=%+v dropped=%+v", props, dropped)
+	}
+}
