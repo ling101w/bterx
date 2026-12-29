@@ -18,7 +18,7 @@
 两者在触发时机、工具权限与职责上严格正交：
 
 - **顺风正向拼图 · `Dreamer`（`server/dreamer.go` + `agent/dreamer.go`）**：每新增 ≥6 条 `confirmed` 事实（按单调递增 `lastMaxFactID`）且满 10m 冷却触发；**0 工具、单轮纯文本**（`Thinking: "disabled"`，`MaxTokens 4096→8192`），仅覆盖 4 类正向角度（`cross_asset_relation` 的 `supports`/`chains_with`/`duplicates`、`chain_upgrade_advice`、`cross_subdomain_transfer`、`chain_gap_diagnosis`、`candidate_fact`），逐条原文引用校验后仅通过 `dreamer_advice` 提建议、绝不直接改图；已剔除原越界的停滞换面与矛盾推翻角度。
-- **逆风停滞翻案 · `Challenger`（`server/challenger.go` + `agent/challenger.go`）**：连续 ≥3 条结案意图无新漏洞或高信号突破原语时单飞触发（`db.ComputeBarrenStreak` 已修复，普通指纹/403 观察不再清零 `barren_streak`），硬门禁先调用 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）再执行 `supersede_fact` / `challenge_fact` 并新开 1~2 条正交破局意图。
+- **逆风停滞翻案 · `Challenger`（`server/challenger.go` + `agent/challenger.go`）**：主条件连续 `≥3` 条结案意图无新漏洞或高信号突破原语（冷却 `≥3` 结案），或兜底条件连续 `≥12` 条结案意图零新漏洞（`FindingslessTrailing`，独立 `≥10` 结案冷却并跳过显式目标全闭环任务）时单飞触发；启动自动预取近 2 条停滞意图精简一手输出至 `challenger_snapshot.prefetched_evidence`，只读工具返回附 `[只读配额已用 k/N]` 且移除易撞墙的 `query_graph_history`；写库始终派生独立 `10s` 提交窗并经 `context.AfterFunc` 联动父任务取消（`INV-003`）；硬门禁先调用 `peek_intent_evidence` 再执行 `supersede_fact` / `challenge_fact` 并新开 1~2 条正交破局意图。
 
 ## 4. Pi 上下文压缩检查点
 

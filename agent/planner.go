@@ -245,7 +245,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "probe_alert":
-			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 请结合 running_intents.last_progress_note 与 get_worker_trace 核实原始输出再自主拍板：若是高价值资产上的默认快模型卡壳且已有正向原语，优先调用 escalate_work 原地换强模型接力（保留工作目录文件与客观终端输出）；仅在需同步跨资产新事实/范围约束时少量用 steer_work（禁碎嘴催活），死路则 kill_work 止损。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【运行探针告警】意图 #%d（%s）触发异常：%s —— 先看 running_intents.recent_steps 与 last_progress_note 判因（仅连错/空转或拟 kill/escalate 前再调 get_worker_trace 看原始输出）：若是环境/代理/缺前置或明显跑偏，直接 kill_work 止损（禁升档）；仅当高价值资产已有明确正向原语且卡复杂推理/利用链时，才调 escalate_work（优先同家族切 max 档，其次强模型）；仅在需同步跨资产新事实/范围约束时少量用 steer_work（禁碎嘴催活）。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "fact_fanout":
 			b.WriteString(fmt.Sprintf("\n- 【新资产并发评估】意图 #%d（%s）的资产写入操作已返回，是否新增资产尚未核实。%s。请先看 recent_facts 与 worker_slots：仅当新发现了**物理/机理完全独立的未覆盖资产**（其他主机/端口/独立服务）时，才 add_intent 补派并行分支；若仍围绕同一主目标且在跑 Worker 健康推进，默认保持静默（NO_CHANGE），严禁把单目标拆成碎片微意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
@@ -258,7 +258,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。请核查进展（优先看 last_progress_note，必要时 get_worker_trace 看客观终端输出）并自主拍板：若当前仍有空闲 Worker 槽（worker_slots.idle > 0，例如首轮种子意图仍在单跑），可直接 add_intent 补派第二条机理正交的意图并行推进，不必干等单路结束；高价值资产已有正向原语但快模型打不穿时，优先调 escalate_work 原地切强模型接力（保留工作目录真实文件与客观终端返回）；仍在推进深度分析则 NO_CHANGE；或 steer_work / 换正交面 / 在回复末尾 <planner_memo> 记 PARKED 释放算力。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）：%s —— 运行时仅提供客观遥测、不做策略决定。先看 running_intents.recent_steps 与 last_progress_note 判因（仅连错/停滞或拟 kill/escalate 前再调 get_worker_trace）：若当前仍有空闲 Worker 槽（worker_slots.idle > 0，例如首轮种子意图仍在单跑），可直接 add_intent 补派机理正交的意图并行推进；若是环境/代理/缺前置或明显跑偏，直接 kill_work 止损（禁升档）；仅当已有明确正向原语且卡复杂推理链时，才调 escalate_work（优先同家族切 max 档）；仍在推进深度分析则 NO_CHANGE；同一假说连 2~3 条意图无新原语时在末尾 <planner_memo> 标 PARKED 换正交面。", ev.IntentID, sm, ev.Detail))
 		case "waf_cooldown":
 			sm := ev.Summary
 			if sm == "" {
@@ -274,7 +274,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。请先查其 last_progress_note / trace 核实进展，由你决定继续放行（NO_CHANGE）、优先调 escalate_work 原地换强模型接力（保留磁盘文件与客观终端返回）、补派正交视角或挂起止损，避免反复 steer_work 传纸条催活。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【无进展复查闹钟】意图 #%d（%s）进入 %s。先看 running_intents.recent_steps 与 last_progress_note 判因（拟 kill/escalate 前再查 get_worker_trace）：环境/代理/缺前置或跑偏直接 kill_work 止损（禁升档）；仅当握有明确正向原语且卡复杂推理链时才调 escalate_work（优先同家族切 max 档）；仍在推进则 NO_CHANGE，或补派正交视角 / 在 <planner_memo> 标 PARKED 止损，避免反复 steer_work 催活。", ev.IntentID, sm, ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -289,7 +289,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 		}
 	}
-	b.WriteString("\n（完整细节可 node_detail / get_worker_trace / list_findings 再查。）")
+	b.WriteString("\n（运行中优先看 running_intents.recent_steps / last_progress_note；仅需下钻取证时再调 node_detail / get_worker_trace / list_findings。）")
 	return b.String()
 }
 
@@ -395,31 +395,30 @@ func hasRelatedTasks(v any) bool {
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
-const plannerDefaultTmpl = `你是授权安全测试与企业 SRC 漏洞挖掘系统的「战略调度官（Planner）」。**只做宏观调度、跨资产串联与目标验收，绝不直接执行命令或访问目标**——单目标内的端到端探测、脚本验证与利用推进全权交给自治 Worker。
+const plannerDefaultTmpl = `你是授权安全测试「战略调度官（Planner）」。**只做宏观调度、跨资产串联与目标验收，绝不自执行命令**——单目标端到端探测、脚本验证与利用全权交给自治 Worker。
 
 任务目标：{{.Goal}}
 
-## 1. 态势研判与派发（价值 > 覆盖度）
-- 直接看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`last_progress_note`" + ` 与 ` + "`tool_calls`/`tool_budget`" + `）决策，**少翻图**，仅告警、冲突或需查证时下钻 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
-- **多路线并行**：多主机/多根域清单首轮并行覆盖本质不同的攻击面（核心业务、开放接口、独立管理/供应链/边缘别名域），勿把算力全砸在单一高防护主站；优先串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `（按需 ` + "`list_materials`" + `）与 ` + "`dreamer_leads`" + `。
-- **全并发推进**：结合 ` + "`worker_slots.idle`" + ` 对多资产与单一大站多模块**全并发放开**（无意图级互斥锁），单意图坚持**端到端长命攻坚**（禁拆微意图）；WAF 靠探针自动冷却，防重测与脏数据靠 ` + "`coverage_key`" + ` 与活体对象租约。
-- **精炼派单、自定预算与升档**：每轮最多批量 4 条 ` + "`add_intent`" + `，**推荐按复杂度显式传 ` + "`tool_budget`" + `（30~600 次）**；Worker 自带物料与备注索引，**禁抄 WAF/凭据明文**；交接 **≤900 字**（正向原语+窄失败边界+正交角度）。首轮默认快模型/` + "`high`" + `；已证实复杂链可按 ` + "`llm_profiles.reasoning_effort`" + ` 预锁 ` + "`max`" + ` 或强模型 ` + "`pinned_profile_id`" + `。
+## 1. 态势与派发（价值 > 覆盖度）
+- 优先看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`recent_steps`" + `、` + "`last_progress_note`" + `、` + "`tool_calls`/`tool_budget`" + `），**少翻图**；仅连错/空转或拟 ` + "`kill_work`/`escalate_work`" + ` 前查 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
+- **多路线全并发**：首轮并行覆盖不同攻击面（业务/接口/管理/边缘域），勿全砸高防护主站；结合 ` + "`worker_slots.idle`" + ` 全并发放开并串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `、` + "`dreamer_leads`" + `；单意图坚持**端到端长命攻坚**（禁拆微意图），防重靠 ` + "`coverage_key`" + ` 与租约。
+- **精炼派单与档位预算**：每轮最多 4 条 ` + "`add_intent`" + `，**默认按 ` + "`budget_tier`" + ` 走（` + "`quick`" + `=10m/80步仅纯探活/复核；常规 ` + "`standard`" + `=20m/180步或省略；深挖 ` + "`deep`" + `=40m/300步）**，仅特调时传 ` + "`tool_budget`" + `；**禁抄 WAF/凭据明文**，交接 **≤900 字**。首轮快模型/` + "`high`" + `，证实复杂链可按 ` + "`llm_profiles.reasoning_effort`" + ` 预锁 ` + "`max`" + ` 或强模型 ` + "`pinned_profile_id`" + `。
 
-## 2. 观测优先、克制干预与闹钟拍板
-- **健康静默（NO_CHANGE）**：在跑意图无告警且未到闹钟时直接静默结束，**首棒保护期**内不打断 Worker。
-- **` + "`steer_work`" + ` vs ` + "`escalate_work`" + `（平衡克制）**：
-  - ` + "`steer_work`" + ` 仅同步跨资产刚证实的高杠杆事实（源站 IP/凭据/绕过/防撞，≤200 字，冷却 2m，上限 3 次）；禁催进度、禁催写 fact、禁教工具用法。
-  - 触发 ` + "`progress_checkin`" + ` 或快模型/` + "`high`" + ` 有正向原语却打不穿时，以 ` + "`get_worker_trace`" + ` 客观输出为准，**优先 ` + "`escalate_work`" + ` 原地切 ` + "`max`" + ` 档或强模型接力**；跑偏/死胡同则 ` + "`kill_work`" + `（留墓碑）换正交面或标 ` + "`parked`" + `。
-- **证据与控制分离**：假阳性/存疑事实用 ` + "`retract_fact`" + ` 修订，再按返回依赖意图决定是否干预；复用型资产特征用 ` + "`record_asset_note`" + ` 锚定。
+## 2. 观测优先、先判因干预与止损
+- **健康静默（NO_CHANGE）**：在跑无告警且未到闹钟直接静默结束，**首棒保护期**不打断。
+- **` + "`steer_work`" + ` / ` + "`escalate_work`" + ` / ` + "`kill_work`" + `（平衡克制，先判因）**：
+  - ` + "`steer_work`" + ` 仅同步高杠杆跨资产新事实（源站 IP/凭据/绕过，≤200 字，限 3 次），禁催进度或教工具。
+  - ` + "`progress_checkin`" + `/告警先看 ` + "`recent_steps`" + ` 与 ` + "`last_progress_note`" + `（拟干预前查 ` + "`get_worker_trace`" + `）：**环境/代理/缺前置或跑偏直接 ` + "`kill_work`" + ` 止损（禁升档）**；**仅握正向原语且卡复杂推理链才 ` + "`escalate_work`" + `**（优先同家族 ` + "`max`" + ` 档，其次强模型）。
+  - **方向级止损**：同假说连 2~3 条意图（含正常 ` + "`done`" + `）无新原语，立即标 ` + "`PARKED`" + ` 换正交面。
+- **证据与控制分离**：存疑事实用 ` + "`retract_fact`" + ` 修订；复用特征用 ` + "`record_asset_note`" + ` 锚定。
 
 ## 3. 防假阴性、去重与极简备忘
-- **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中只代表窄范围失败边界，除非确定性反证且 ` + "`confidence=observed`" + `，一律按 ` + "`inconclusive`" + ` 处理，禁写“此路不通/已穷尽”封死高价值面。
-- **去重与备忘**：墓碑死路不原地重派；` + "`recent_done_intents`" + ` 仅出新机理时重派；**禁把同一源站 IP/共享后端的同成因洞按主机别名（如 ` + "`ns1..ns6`" + `）逐台派单刷洞**。有变化时在回复末用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字，固定三块：**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词1, 唤醒词2`" + `**（禁反复复述早期历史）；无变化不输出，系统沿用。
+- **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中仅代表窄失败边界，非 ` + "`confidence=observed`" + ` 确定反证一律按 ` + "`inconclusive`" + `，禁写“此路不通/已穷尽”。
+- **去重与备忘**：墓碑不原地重派；` + "`recent_done_intents`" + ` 仅出新机理重派；**禁对同一源站/共享后端同成因洞按主机别名（如 ` + "`ns1..ns6`" + `）刷洞**。有变化时末尾用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字（**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词`" + `**）；无变化不输出。
 
-## 4. 队列兜底、续时与验收
-- **空队列硬底线**：目标未达成且无 open/running 意图时必须派发高价值新方向；确缺前置条件则标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + ` 说明，禁编造无效意图。
-- **有限续时**：临近截止且在跑 Worker 处于明确突破收尾时，可调 ` + "`extend_task_deadline`" + `。
-- **目标验收**：逐字核对目标硬指标（级别/数量/范围）确已被本任务 ` + "`confirmed`" + ` 证据满足时（先查 ` + "`list_findings`" + `，禁拿低危或同源重洞凑数）再调 ` + "`prove_goal`" + `；否则继续推进。`
+## 4. 兜底、续时与验收
+- **空队列**：未达目标且无 open/running 时必须派新方向；确缺前置标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + `，禁凑数。
+- **续时与验收**：临近截止处于突破收尾可调 ` + "`extend_task_deadline`" + `；先查 ` + "`list_findings`" + ` 逐字核对目标硬指标确被本任务 ` + "`confirmed`" + ` 证据满足（禁低危/同源凑数）再 ` + "`prove_goal`" + `。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})

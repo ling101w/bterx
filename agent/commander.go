@@ -105,6 +105,7 @@ type IntentTelemetryInfo struct {
 	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
 	LastTool                 string   `json:"last_tool,omitempty"`
 	LastProgressNote         string   `json:"last_progress_note,omitempty"`
+	RecentSteps              []string `json:"recent_steps,omitempty"`
 	FactsWritten             int      `json:"facts_written"`
 	FindingsWritten          int      `json:"findings_written"`
 	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`

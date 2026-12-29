@@ -23,6 +23,8 @@ const (
 	probeSoftErrorStreakLimit   = 3                // passive indicator on overview only (does not wake Planner)
 	probeHardConsecutiveErrCap  = 5                // active NotifyProbeAlert wakeup threshold
 	probeRepeatedToolCallLimit  = 5                // exact full-payload SHA-256 repeat threshold
+	probeRecentStepsCap         = 5                // rolling 5-step tool pulse for Planner overview
+	probeRecentStepMaxRunes     = 60               // per-step pulse rune cap (zero DB cost)
 	probeMinWakeAgeForErrors    = 90 * time.Second // ignore early startup command-typo bursts
 	probeAlertWakeCooldown      = 3 * time.Minute
 	defaultUnpinnedCheckIn      = 15 * time.Minute // default zero-policy check-in alarm for fast-tier workers
@@ -85,6 +87,7 @@ type intentTelemetry struct {
 	consecutiveErrors      int
 	lastTool               string
 	lastProgressNote       string
+	recentSteps            []string
 	lastToolHash           string
 	repeatedToolCalls      int
 	factsWritten           int
@@ -117,6 +120,7 @@ type IntentTelemetrySnapshot struct {
 	RepeatedToolCalls        int      `json:"repeated_tool_calls"`
 	LastTool                 string   `json:"last_tool,omitempty"`
 	LastProgressNote         string   `json:"last_progress_note,omitempty"`
+	RecentSteps              []string `json:"recent_steps,omitempty"`
 	FactsWritten             int      `json:"facts_written"`
 	FindingsWritten          int      `json:"findings_written"`
 	CheckInMinutes           int      `json:"check_in_minutes,omitempty"`
@@ -298,6 +302,76 @@ func isWAFOrRateLimitSignal(tool, summary, detail string) bool {
 	return false
 }
 
+func clipStepRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+// formatRecentStep builds a single-line <=60-rune tool pulse entry for
+// running_intents.recent_steps so Planner sees live worker actions without
+// querying get_worker_trace.
+func formatRecentStep(tool, summary string) string {
+	tool = strings.TrimSpace(tool)
+	sum := strings.Join(strings.Fields(strings.TrimSpace(summary)), " ")
+	var entry string
+	switch {
+	case tool != "" && sum != "":
+		entry = tool + ": " + sum
+	case tool != "":
+		entry = tool
+	default:
+		entry = sum
+	}
+	if entry == "" {
+		return ""
+	}
+	return clipStepRunes(entry, probeRecentStepMaxRunes)
+}
+
+func appendRecentStep(steps []string, entry string) []string {
+	if entry == "" {
+		return steps
+	}
+	if len(steps) >= probeRecentStepsCap {
+		steps = append([]string(nil), steps[len(steps)-probeRecentStepsCap+1:]...)
+	}
+	return append(steps, entry)
+}
+
+func markRecentStepError(steps []string, tool string) {
+	if len(steps) == 0 {
+		return
+	}
+	const errTag = " [ERR]"
+	idx := -1
+	tool = strings.TrimSpace(tool)
+	if tool != "" {
+		prefix := tool + ":"
+		for i := len(steps) - 1; i >= 0; i-- {
+			if strings.HasSuffix(steps[i], errTag) {
+				continue
+			}
+			if steps[i] == tool || strings.HasPrefix(steps[i], prefix) {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		idx = len(steps) - 1
+	}
+	if strings.HasSuffix(steps[idx], errTag) {
+		return
+	}
+	steps[idx] = clipStepRunes(steps[idx], probeRecentStepMaxRunes-len([]rune(errTag))) + errTag
+}
+
 // observe updates in-memory telemetry for one emitted activity and returns
 // immediate high-confidence anomaly alerts (rate-limited by probeAlertWakeCooldown)
 // when the Task Commander should be woken proactively.
@@ -329,6 +403,9 @@ func (tm *intentTelemetry) observeWithSignals(r db.Activity) (alerts []string, d
 		if r.Tool != "" {
 			tm.lastTool = r.Tool
 		}
+		if step := formatRecentStep(r.Tool, r.Summary); step != "" {
+			tm.recentSteps = appendRecentStep(tm.recentSteps, step)
+		}
 		hash := toolCallFingerprint(r.Tool, r.Summary, r.Detail)
 		if hash != "" && hash == tm.lastToolHash {
 			tm.repeatedToolCalls++
@@ -351,6 +428,7 @@ func (tm *intentTelemetry) observeWithSignals(r db.Activity) (alerts []string, d
 		}
 		if r.IsError {
 			tm.toolErrors++
+			markRecentStepError(tm.recentSteps, r.Tool)
 			if !isTransientOrBenignToolError(r.Tool, r.Summary, r.Detail) {
 				tm.consecutiveErrors++
 			}
@@ -440,6 +518,7 @@ func (tm *intentTelemetry) snapshot(now time.Time) IntentTelemetrySnapshot {
 		RepeatedToolCalls:        tm.repeatedToolCalls,
 		LastTool:                 tm.lastTool,
 		LastProgressNote:         tm.lastProgressNote,
+		RecentSteps:              append([]string(nil), tm.recentSteps...),
 		FactsWritten:             tm.factsWritten,
 		FindingsWritten:          tm.findingsWritten,
 		CheckInMinutes:           checkInMin,
@@ -492,6 +571,7 @@ func (e *Engine) RunningIntentTelemetryForPlanner(taskID string) []agent.IntentT
 			RepeatedToolCalls:        s.RepeatedToolCalls,
 			LastTool:                 s.LastTool,
 			LastProgressNote:         s.LastProgressNote,
+			RecentSteps:              append([]string(nil), s.RecentSteps...),
 			FactsWritten:             s.FactsWritten,
 			FindingsWritten:          s.FindingsWritten,
 			CheckInMinutes:           s.CheckInMinutes,

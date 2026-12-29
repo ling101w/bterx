@@ -369,10 +369,12 @@ type RootFactImpact struct {
 // BarrenStreakReport captures graph-level stagnation metrics for automatic
 // Blindspot Challenger triggering.
 type BarrenStreakReport struct {
-	TotalConcluded        int              `json:"total_concluded"`
-	BarrenStreak          int              `json:"barren_streak"`
-	RecentBarrenIntentIDs []int64          `json:"recent_barren_intent_ids,omitempty"`
-	HighImpactRootFacts   []RootFactImpact `json:"high_impact_root_facts,omitempty"`
+	TotalConcluded              int              `json:"total_concluded"`
+	BarrenStreak                int              `json:"barren_streak"`
+	FindingslessTrailing        int              `json:"findingsless_trailing"`
+	RecentBarrenIntentIDs       []int64          `json:"recent_barren_intent_ids,omitempty"`
+	RecentFindingslessIntentIDs []int64          `json:"recent_findingsless_intent_ids,omitempty"`
+	HighImpactRootFacts         []RootFactImpact `json:"high_impact_root_facts,omitempty"`
 }
 
 // ComputeBarrenStreak evaluates trailing concluded intents (done/exhausted/blocked)
@@ -434,6 +436,7 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 	}
 
 	intentIsBarren := make(map[int64]bool, len(intents))
+	intentYieldedFinding := make(map[int64]bool, len(intents))
 	var concluded []*Node
 	for _, it := range intents {
 		if it == nil {
@@ -447,9 +450,11 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 		}
 		productive := false
 		for _, dst := range yieldsByIntent[it.ID] {
-			if findingSet[dst] || breakthroughFactSet[dst] {
+			if findingSet[dst] {
+				intentYieldedFinding[it.ID] = true
 				productive = true
-				break
+			} else if breakthroughFactSet[dst] {
+				productive = true
 			}
 		}
 		if !productive {
@@ -466,6 +471,15 @@ func (s *ExplorationStore) ComputeBarrenStreak() (BarrenStreakReport, error) {
 		rep.BarrenStreak++
 		if len(rep.RecentBarrenIntentIDs) < 8 {
 			rep.RecentBarrenIntentIDs = append(rep.RecentBarrenIntentIDs, it.ID)
+		}
+	}
+	for _, it := range concluded {
+		if intentYieldedFinding[it.ID] {
+			break
+		}
+		rep.FindingslessTrailing++
+		if len(rep.RecentFindingslessIntentIDs) < 8 {
+			rep.RecentFindingslessIntentIDs = append(rep.RecentFindingslessIntentIDs, it.ID)
 		}
 	}
 

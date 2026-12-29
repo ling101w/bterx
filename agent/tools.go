@@ -525,6 +525,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if tm.LastProgressNote != "" {
 				runningCompact[i]["last_progress_note"] = tm.LastProgressNote
 			}
+			if len(tm.RecentSteps) > 0 {
+				runningCompact[i]["recent_steps"] = tm.RecentSteps
+			}
 			runningCompact[i]["facts_written"] = tm.FactsWritten
 			if tm.CheckInMinutes > 0 {
 				runningCompact[i]["check_in_minutes"] = tm.CheckInMinutes
@@ -1784,7 +1787,7 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent",
-		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。推荐按目标复杂度显式指定 tool_budget（30~600次），省略则按 budget_tier 兜底（quick=80/standard=180/deep=300/endgame=400）。",
+		"派发探索意图写入 frontier。优先用 intents 数组批量提交（单条用顶层 summary）。常规留空 pinned_profile_id 走快模型，复杂攻坚再升档。默认按 budget_tier 分配墙钟与步数（quick=10m/80步仅用于纯探活或单点复核；常规探索与利用默认 standard=20m/180步或省略；复杂深挖用 deep=40m/300步；终局用 endgame=60m/400步），仅确需覆盖档位时再显式指定 tool_budget（30~600次）。",
 		obj(map[string]any{
 			"intents":             map[string]any{"type": "array", "description": "批量派单数组，字段同顶层", "items": map[string]any{"type": "object"}},
 			"summary":             str("[单条] 一句话目标：做什么+为什么"),
@@ -1793,8 +1796,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"priority":            intp("优先级 0-10，默认 5"),
 			"pinned_profile_id":   idp("可选：升档模型 profile id"),
 			"model_reason":        str("可选：换模型理由"),
-			"tool_budget":         intp("工具调用预算(30~600，超界自动夹紧)"),
-			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位"},
+			"tool_budget":         intp("可选覆盖：显式工具调用预算(30~600，通常省略改用 budget_tier)"),
+			"budget_tier":         map[string]any{"type": "string", "enum": []string{BudgetTierQuick, BudgetTierStandard, BudgetTierDeep, BudgetTierEndgame}, "description": "预算档位（quick 仅探活/复核=10m/80步；常规用 standard=20m/180步或省略；深挖用 deep=40m/300步；终局用 endgame=60m/400步）"},
 			"run_seconds":         intp("墙钟秒数上限(180~3600，超界自动夹紧)"),
 			"target_host":         str("主目标主机/域名"),
 			"check_in_minutes":    intp("复查间隔(5~60m，超界自动夹紧)"),
@@ -2626,7 +2629,7 @@ func (t *ToolSet) addHint() actool.CoreTool {
 // killWorkTool lets the planner terminate a running (or queued/paused) intent
 // and record a concise stop_reason tombstone so future rounds don't re-dispatch it.
 func (t *ToolSet) killWorkTool() actool.CoreTool {
-	return t.writeExpTool("kill_work", "终止一条正在运行（或尚未执行）的意图(work)。用于叫停空转、连错、重复循环或无意义的探索；被终止的意图标记为 stopped 并保留 stop_reason 墓碑，不再自动重领。先用 get_worker_trace / get_worker_output 核实再决定。",
+	return t.writeExpTool("kill_work", "终止一条正在运行（或尚未执行）的意图(work)。用于叫停空转、连错、重复循环或无意义的探索；被终止的意图标记为 stopped 并保留 stop_reason 墓碑，不再自动重领。先看 running_intents.recent_steps / last_progress_note，必要时再用 get_worker_trace 核实再决定。",
 		obj(map[string]any{
 			"intent_id": idp("要终止的意图 id（= work 句柄）"),
 			"reason":    str("可选但强烈建议：一句话止损原因（写入墓碑，防止后续轮次重复派发同一方向）"),

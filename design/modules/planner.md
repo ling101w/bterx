@@ -9,7 +9,7 @@
 每次唤醒 Planner 时，引擎先向其注入**全局态势摘要（`graph_overview`）**，需要更多细节时由 Planner 按三层结构逐级下钻，避免一次性塞入过多原文：
 
 1. **第一层 · 全局态势摘要（引擎每轮自动预取，Nonce 围栏包裹）**：
-   - `running_intents`：所有在跑 Worker 的实时状态快照（由 Go 内存探针提供，含已用步数 `tool_calls`、预算 `tool_budget`、最近工具 `last_tool`、最新一句进展 `last_progress_note`、距上次进展秒数 `since_last_progress_seconds`）；
+   - `running_intents`：所有在跑 Worker 的实时状态快照（由 Go 内存探针提供，含已用步数 `tool_calls`、预算 `tool_budget`、最近工具 `last_tool`、近 5 步动作脉搏 `recent_steps`（单行 `≤60` 字含 `[ERR]` 标记）、最新一句进展 `last_progress_note`、距上次进展秒数 `since_last_progress_seconds`）；
    - `chain_view`（按资产分组的探索链路与已止损墓碑）、`cross_asset_clues`（跨资产关联线索）、`recent_done_intents`（含 `worker_summary`）、`recent_facts`、`finding_list`、`identity_matrix`、`dreamer_leads`、`worker_slots`、`graph_seq` 增量游标，以及当工作台已配置内容时的只读 SRC 态势块（`BuildPlannerSRCWorkbenchSummary`：密封身份角色、加签器、细粒度覆盖率/阻塞项、未清理脏对象与待处理人工建议，空配置 0 字符损耗）。
 2. **第二层 · 分类列表检索（按需调用）**：`list_facts`、`list_findings`、`list_assets`、`list_untested_assets`、`list_goals`、`list_materials`、`get_worker_trace(intent_id [, q])`、`search_all_worker_traces`。
 3. **第三层 · 原始详情钻取（定点拉取）**：`node_detail(id)`（单节点完整内容）、`get_worker_trace(intent_id, step_ids=[...])`（拉取运行中或已完成 Worker 指定步骤的完整原始输出，单次最多 5 步）。
@@ -24,15 +24,15 @@
   - 被动实时概览：每轮自动随 `graph_overview.running_intents` 下发，无需调用工具；
   - 主动详情查看：`get_worker_trace(intent_id)` 查看任意运行中或已完成 Worker 的逐步动作摘要流，支持 `q` 关键字过滤与 `step_ids` 拉取完整原始输出。
 - **执行控制（`execution_control`）**：
-  - `add_intent`：每轮最多批量派发 4 条意图；支持自主指定 `tool_budget`（`30~600` 次，未填时按任务档位自动兜底 `quick 80 / standard 180 / deep 300 / endgame 400`）、`asset_ids`、`coverage_key` 与指定模型 Profile（结合 `graph_overview.llm_profiles[].reasoning_effort` 区分默认 `high` 档与 `max` 深度思考档）；全并发放开（无 `host_lock` / `resource_key` / `lane` 意图互斥锁，避免跨站或同站多模块假死锁）；
+  - `add_intent`：每轮最多批量派发 4 条意图；默认按 `budget_tier` 分配墙钟与步数（`quick` 10m/80 步仅纯探活/复核、`standard` 20m/180 步常规默认、`deep` 40m/300 步深挖、`endgame` 60m/400 步终局），仅特调时显式传 `tool_budget`（`30~600` 次）；支持 `asset_ids`、`coverage_key` 与指定模型 Profile（结合 `graph_overview.llm_profiles[].reasoning_effort` 区分默认 `high` 档与 `max` 深度思考档）；全并发放开（无 `host_lock` / `resource_key` / `lane` 意图互斥锁，避免跨站或同站多模块假死锁）；
   - `steer_work`：向运行中的 Worker 注入纠偏提示（单意图冷却 2m，上限 3 次）；
-  - `escalate_work`：原地终止当前弱模型或 `high` 档 Worker，保留意图 ID 与工作目录真实产物，切换至指定的同模型 `max` 档或更强模型 Profile 并仅移交分层客观终端输出重新入队；
-  - `kill_work`：中止无效探索并写入墓碑，防止重复派发死路。
+  - `escalate_work`：先判因再动作——仅当握有明确正向原语且卡复杂推理链时，原地终止当前弱模型或 `high` 档 Worker，保留意图 ID 与工作目录真实产物，优先切至同家族 `max` 档或更强模型 Profile 并仅移交分层客观终端输出重新入队（环境/代理/缺前置或跑偏禁止升档，直接 `kill_work`）；
+  - `kill_work`：中止环境受阻、跑偏或无效探索并写入墓碑；同假说连续 2~3 条意图（含正常 `done`）无新原语时标 `PARKED` 换正交面。
 - **证据修订（`evidence_revision`）**：`retract_fact`（将失实事实标记为 `disputed` / `retracted` 并追加不可覆盖的 `retraction_history` 审计记录）、`record_asset_note`。
 - **目标验收（`goal_verification`）**：逐字核对目标硬指标（严重级别、数量、指定范围），结合 `list_findings` 核实本任务 `confirmed` 实证后，调用 `prove_goal` 完成验收。
 - **一正一反双后台协同（`Dreamer` + `Challenger` 职责严密隔离）**：
   - **正向拼图官 `Dreamer`**（`agent/dreamer.go` + `server/dreamer.go`）：新增 ≥6 条 `confirmed` 事实且满 10m 冷却时触发，0 工具单轮只读，专注跨资产串联、跨子域迁移、高危链缺口诊断与活动线索补遗（已剔除与 Challenger 重叠的停滞换面与矛盾推翻），经逐条原文引用校验后通过 `dreamer_advice` 喂给 Planner；
-  - **停滞盲点破局官 `Challenger`**（`agent/challenger.go` + `server/challenger.go`）：连续 ≥3 条已结案意图无新漏洞或高信号突破原语（`ComputeBarrenStreak` 已修复，普通指纹/403 观察不再清零）时异步单飞触发（限 8 步/90s）：**硬门禁先调 `peek_intent_evidence`（8 KB 直读原始命令与 `.tool-results/`）**再执行 `supersede_fact` 淘汰毒 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核并新开 1~2 条正交破局意图。
+  - **停滞盲点破局官 `Challenger`**（`agent/challenger.go` + `server/challenger.go`）：主条件连续 `≥3` 条结案意图无漏洞或高信号突破原语（冷却 `≥3` 结案）或兜底条件连续 `≥12` 条结案意图零新漏洞（独立 `≥10` 结案冷却且跳过显式目标全闭环任务）时异步单飞触发（限 8 步/210s/6 次只读，写库分离 10s 独立提交窗并联动父取消）：启动自动预取近 2 条停滞意图精简一手输出，只读返回附 `[只读配额已用 k/N]`，**硬门禁先调 `peek_intent_evidence`**再执行 `supersede_fact` 淘汰毒 Fact 或过宽 `dead_end`，配套 `challenge_fact` 轻复核并新开 1~2 条正交破局意图。
 
 ## 4. 唤醒条件与 Quiet Gate
 

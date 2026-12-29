@@ -18,26 +18,25 @@ import (
 )
 
 const (
-	challengerDefaultMaxTurns   = 8
-	challengerDefaultTimeout    = 210 * time.Second
-	challengerWrapUpReserve     = 60 * time.Second
-	challengerDefaultMaxReads   = 6
-	challengerWriteCommitGrace  = 10 * time.Second
-	challengerMaxOpenedIntents  = 2
-	ChallengerSupersedeToolName = "supersede_fact"
-	ChallengerOpenToolName      = "challenger_open_intent"
+	challengerDefaultMaxTurns    = 8
+	challengerDefaultTimeout     = 210 * time.Second
+	challengerWrapUpReserve      = 60 * time.Second
+	challengerDefaultMaxReads    = 6
+	challengerWriteCommitGrace   = 10 * time.Second
+	challengerMaxOpenedIntents   = 2
+	challengerPrefetchMaxIntents = 2
+	challengerPrefetchMaxBytes   = 2400
+	ChallengerSupersedeToolName  = "supersede_fact"
+	ChallengerOpenToolName       = "challenger_open_intent"
 )
 
-// challengerWriteContext decouples fast local PG write commits from Challenger's
-// own MaxDuration timer when the LLM already emitted its final write tool calls
-// right as MaxDuration elapsed, while still strictly honoring parent task
-// cancellation / terminal state (INV-003).
+// challengerWriteContext ALWAYS decouples fast local PG write commits from
+// Challenger's own MaxDuration timer (including critical near-expiry windows
+// where toolCtx.Err() is still nil with <1s remaining), while strictly
+// propagating parent task cancellation / terminal state via AfterFunc (INV-003).
 func challengerWriteContext(parentCtx, toolCtx context.Context) (context.Context, context.CancelFunc) {
 	if parentCtx != nil && parentCtx.Err() != nil {
 		return parentCtx, func() {}
-	}
-	if toolCtx != nil && toolCtx.Err() == nil {
-		return toolCtx, func() {}
 	}
 	base := context.Background()
 	if toolCtx != nil {
@@ -45,15 +44,94 @@ func challengerWriteContext(parentCtx, toolCtx context.Context) (context.Context
 	} else if parentCtx != nil {
 		base = context.WithoutCancel(parentCtx)
 	}
-	return context.WithTimeout(base, challengerWriteCommitGrace)
+	wctx, cancel := context.WithTimeout(base, challengerWriteCommitGrace)
+	if parentCtx == nil {
+		return wctx, cancel
+	}
+	stop := context.AfterFunc(parentCtx, cancel)
+	return wctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func appendReadQuotaNotice(out actool.Result, used, maxReads int) actool.Result {
+	if out.IsError || maxReads <= 0 {
+		return out
+	}
+	var notice string
+	switch {
+	case used >= maxReads:
+		notice = fmt.Sprintf("\n\n[只读配额已用 %d/%d，已达上限：下次只读将被拦截，请立即基于已读一手证据调用 supersede_fact / challenge_fact / challenger_open_intent 落库或总结结束]", used, maxReads)
+	case used == maxReads-1:
+		notice = fmt.Sprintf("\n\n[只读配额已用 %d/%d，仅剩最后 1 次只读，请尽快收尾落库]", used, maxReads)
+	default:
+		notice = fmt.Sprintf("\n\n[只读配额已用 %d/%d]", used, maxReads)
+	}
+	return actool.Text(out.Flatten() + notice)
+}
+
+func prefetchChallengerEvidence(taskDir string, ts *db.ExplorationStore, report db.BarrenStreakReport) []map[string]any {
+	if ts == nil {
+		return nil
+	}
+	seen := map[int64]bool{}
+	candidates := make([]int64, 0, challengerPrefetchMaxIntents*2)
+	addCandidate := func(id int64) {
+		if id <= 0 || seen[id] {
+			return
+		}
+		seen[id] = true
+		candidates = append(candidates, id)
+	}
+	for _, id := range report.RecentBarrenIntentIDs {
+		addCandidate(id)
+	}
+	for _, id := range report.RecentFindingslessIntentIDs {
+		addCandidate(id)
+	}
+	for _, rf := range report.HighImpactRootFacts {
+		addCandidate(rf.ProducingIntentID)
+	}
+	out := make([]map[string]any, 0, challengerPrefetchMaxIntents)
+	for _, id := range candidates {
+		if len(out) >= challengerPrefetchMaxIntents {
+			break
+		}
+		ev, err := PeekIntentEvidence(taskDir, ts, fmt.Sprintf("i%d", id), challengerPrefetchMaxBytes)
+		if err != nil || ev == nil {
+			continue
+		}
+		if len(ev.ToolResults) == 0 && len(ev.Artifacts) == 0 && strings.TrimSpace(ev.BriefExcerpt) == "" {
+			continue
+		}
+		entry := map[string]any{
+			"intent_id":    ev.IntentID,
+			"node_summary": ev.NodeSummary,
+		}
+		if len(ev.ToolResults) > 0 {
+			entry["tool_results"] = ev.ToolResults
+		}
+		if len(ev.Artifacts) > 0 {
+			entry["artifacts"] = ev.Artifacts
+		}
+		if strings.TrimSpace(ev.BriefExcerpt) != "" {
+			entry["brief_excerpt"] = ev.BriefExcerpt
+		}
+		if ev.Truncated {
+			entry["truncated"] = true
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Blindspot Challenger）】，只做原始证据审查与破局规划，不直接对目标发包执行。
 
-当前任务已连续多个已结案意图（barren_streak）没有产出新漏洞或有效正向原语，这通常意味着图中至少存在一条把“未读源码的黑盒脑补”或“超范围局部阴性结论”写成既定事实的毒 Fact/死路，或遗漏了跨资产/跨子域的组合利用链条。
+当前任务已连续多个已结案意图（barren_streak 或 findingsless_trailing）没有产出新漏洞或有效突破，这通常意味着图中至少存在一条把“未读源码的黑盒脑补”或“超范围局部阴性结论”写成既定事实的毒 Fact/死路，或遗漏了跨资产/跨子域的组合利用链条。
 
 强制工作纪律：
-1. 先看输入里的 high_impact_root_facts 和 recent_barren_intent_ids；
+1. 先看输入里已预取的 prefetched_evidence（最近 2 条停滞意图的精简一手输出）、high_impact_root_facts 和 recent_barren_intent_ids，避免重复翻查已预取内容；
 2. 在淘汰任何 Fact 或开启破局方向前，**必须先调用 peek_intent_evidence(target_id)** 核查其底层真实执行的命令和 .tool-results/ 原始输出（严禁仅凭摘要脑补判案）：
    - 核对 Worker 到底有没有看到真实源码/响应，还是仅凭一次报错/状态码臆断了后端语言、WAF 规则或认证逻辑？
    - 核对实测输出是否与其写入的结论自相矛盾，或测试样本是否过于单一（例如只测了一种编码/方法/无登录态就下全局否定）？
@@ -62,7 +140,7 @@ const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Bli
    - 需要短平快实测判别的存疑 Fact → 调 challenge_fact(fact_id, reason, verification_goal)；
    - 调 challenger_open_intent 开启 **1~2 条** 跳出原假说框架的异构高优验证意图（必填 summary、coverage_key、expected_observable、stop_condition）；
 4. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图；
-5. 控制取证节奏：单次审计最多进行 2~3 轮（每轮最多并行 2~3 次 peek，累计不超过 6 次）只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
+5. 控制取证节奏：留意每次只读返回末尾的 [只读配额已用 k/N] 余量提示，单次审计最多进行 2~3 轮只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
 
 // Challenger performs bounded primary-evidence audits when exploration stalls
 // (barren_streak >= threshold), retiring poisoned assumptions and opening 1-2
@@ -133,20 +211,20 @@ func (c Challenger) Run(
 	// once either the read-call budget is reached or only challengerWrapUpReserve
 	// remains on the wall clock, preventing Challenger from spending its entire
 	// timeout reading evidence without committing supersede_fact / open_intent.
-	checkReadWrapUp := func(isPeek bool) (bool, string) {
+	checkReadWrapUp := func(isPeek bool) (bool, int, string) {
 		mu.Lock()
 		defer mu.Unlock()
 		hasPeeked := len(res.PeekedTargets) > 0
 		if isPeek && !hasPeeked {
 			readCalls++
-			return false, ""
+			return false, readCalls, ""
 		}
 		remaining := maxDur - time.Since(started)
 		timeWrap := maxDur > challengerWrapUpReserve && remaining <= challengerWrapUpReserve
 		readCapHit := hasPeeked && readCalls >= maxReads
 		if !timeWrap && !readCapHit {
 			readCalls++
-			return false, ""
+			return false, readCalls, ""
 		}
 		reason := fmt.Sprintf("只读取证次数已达上限（%d/%d）", readCalls, maxReads)
 		if timeWrap {
@@ -156,7 +234,7 @@ func (c Challenger) Run(
 			}
 			reason = fmt.Sprintf("剩余墙钟时间不足（约 %ds）", remSec)
 		}
-		return true, fmt.Sprintf("【盲点破局已进入收尾落库阶段】%s，已禁止继续调用只读核查工具。请立即基于已读一手证据调用 supersede_fact / challenge_fact / challenger_open_intent 提交裁决与破局意图（若确认无毒假说且无新面，直接输出简明总结结束）。", reason)
+		return true, readCalls, fmt.Sprintf("【盲点破局已进入收尾落库阶段】%s，已禁止继续调用只读核查工具。请立即基于已读一手证据调用 supersede_fact / challenge_fact / challenger_open_intent 提交裁决与破局意图（若确认无毒假说且无新面，直接输出简明总结结束）。", reason)
 	}
 
 	wrapReadTool := func(raw actool.CoreTool) actool.CoreTool {
@@ -170,10 +248,15 @@ func (c Challenger) Run(
 				return permission.Allowed()
 			},
 			Run: func(rctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-				if blocked, msg := checkReadWrapUp(false); blocked {
+				blocked, used, msg := checkReadWrapUp(false)
+				if blocked {
 					return actool.Errorf(msg), nil
 				}
-				return raw.Call(rctx, in, tc)
+				out, err := raw.Call(rctx, in, tc)
+				if err == nil {
+					out = appendReadQuotaNotice(out, used, maxReads)
+				}
+				return out, err
 			},
 		})
 	}
@@ -191,7 +274,8 @@ func (c Challenger) Run(
 			return permission.Allowed()
 		},
 		Run: func(rctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-			if blocked, msg := checkReadWrapUp(true); blocked {
+			blocked, used, msg := checkReadWrapUp(true)
+			if blocked {
 				return actool.Errorf(msg), nil
 			}
 			var a struct {
@@ -203,6 +287,9 @@ func (c Challenger) Run(
 				mu.Lock()
 				res.PeekedTargets = append(res.PeekedTargets, strings.TrimSpace(a.TargetID))
 				mu.Unlock()
+			}
+			if err == nil {
+				out = appendReadQuotaNotice(out, used, maxReads)
 			}
 			return out, err
 		},
@@ -328,7 +415,6 @@ func (c Challenger) Run(
 
 	tools := []actool.CoreTool{
 		peekTool,
-		wrapReadTool(tsx.queryGraphHistoryTool()),
 		wrapReadTool(tsx.nodeDetail()),
 		supersedeTool,
 		challengeTool,
@@ -338,6 +424,7 @@ func (c Challenger) Run(
 	overview := plannerCompactOverview(tsx.graphOverviewData())
 	snapshotObj := map[string]any{
 		"barren_streak":            report.BarrenStreak,
+		"findingsless_trailing":    report.FindingslessTrailing,
 		"total_concluded_intents":  report.TotalConcluded,
 		"recent_barren_intent_ids": report.RecentBarrenIntentIDs,
 		"high_impact_root_facts":   report.HighImpactRootFacts,
@@ -345,9 +432,15 @@ func (c Challenger) Run(
 		"recent_facts":             overview["recent_facts"],
 		"goals":                    overview["goals"],
 	}
+	if len(report.RecentFindingslessIntentIDs) > 0 {
+		snapshotObj["recent_findingsless_intent_ids"] = report.RecentFindingslessIntentIDs
+	}
+	if prefetched := prefetchChallengerEvidence(taskDir, ts, report); len(prefetched) > 0 {
+		snapshotObj["prefetched_evidence"] = prefetched
+	}
 	snapJSON, _ := json.MarshalIndent(snapshotObj, "", "  ")
 	env := newDataEnvelope()
-	userPrompt := "当前探索图已连续停滞，请按工作流程先调用 peek_intent_evidence 核查关键 Fact 与停滞意图的原始输出，再做出破局决策。" +
+	userPrompt := "当前探索图已连续停滞，请先查看已预取的 prefetched_evidence 与关键 Fact，按需调用 peek_intent_evidence 核查原始输出后尽快落库破局决策。" +
 		env.intro() + "\n\n" + env.wrap("challenger_snapshot", string(snapJSON))
 
 	opts := agentcore.Options{
