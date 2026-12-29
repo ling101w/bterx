@@ -43,5 +43,5 @@
   - `go vet ./... && GOOS=linux GOARCH=amd64 go vet ./...`（独立干净工作树）：**`已通过测试`**（双平台 0 警告）
   - 临时 PG `go test -p 1 -race -count=1 ./llmpool ./intercept ./traffic ./evidence ./db ./agent ./server`（独立干净工作树，同步修正 `evidence/store_test.go` 适配 `CHG-036` 过滤无效 `asset_id` 与 `server/egress_probe_settings_test.go` 并发原子计数）：**`已通过测试`**（7/7 包全绿，0 failures，0 data races：`llmpool` 7.3s / `intercept` 4.2s / `traffic` 8.2s / `evidence` 5.7s / `db` 20.4s / `agent` 18.3s / `server` 99.9s）
   - `go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.27-chg038' ./cmd/artex` + 临时 PG 实机启动冒烟（`INV-012`）：**`已通过测试`**（`/`=200、`/system/logs/`=200、`/api/health`=200）
-  - 远端实例热更（蓝旭 `18919` / `jkt-236` `18787`）：**`尚未验证`**（待负责人确认时机后从干净 `origin/main` 编译热更）
+  - 远端实例热更（蓝旭 `18919` & `jkt-236` `18787`）：**`已通过测试`**（双机均已运行逐字节一致的 `design-v2.8.27-chg039-ua`，SHA-256 `9566d169807d657e6ede1d0423075faeefbdce3035185bf5a6f9ebad7be21584`，服务 `active`，`EMBEDUI` 完整）
 - **回退方式**：`git revert <commit>`；若已热更远端实例可回切上一版本二进制备份。
