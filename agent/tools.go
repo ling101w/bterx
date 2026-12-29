@@ -583,14 +583,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
 	// negative results) so the planner sees them in one call; full content
 	// via node_detail(id).
-	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
+	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 2000)
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)                      // 探索事实/结论数（含否定结论）
+	confirmedFindings, findingsBySev := summarizeFindingSeverities(vulnNodes)
+	out["findings_total"] = confirmedFindings        // 本任务有效确认漏洞总数（不含驳回/撤回项）
+	out["findings_by_severity"] = findingsBySev      // 按危级分桶计数（critical/high/medium/low），目标核验严禁拿裸总数充当严重/高危数
+	out["facts"] = len(factNodes)                    // 探索事实/结论数（含否定结论）
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
-	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
-	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
-	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
+	// 让 planner 每轮判目标时一眼看到最近确认的漏洞及其危级；全量/按危级筛选用 list_findings 取。
+	// 每条保留 {id, severity?, summary, from_intent?}；完整 evidence/assets 用 node_detail(id)。
 	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
@@ -599,7 +600,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
-		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
+		m := map[string]any{"id": n.ID}
+		if sv, _ := fp["severity"].(string); strings.TrimSpace(sv) != "" {
+			m["severity"] = normalizeFindingSeverity(sv)
+		}
+		if sm, ok := fp["summary"].(string); ok {
+			m["summary"] = truncateRunes(sm, 240)
+		} else if fp["summary"] != nil {
+			m["summary"] = fp["summary"]
+		}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
@@ -1347,9 +1356,25 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；单条探索节点详情用 node_detail(id)。",
-		obj(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
+	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+截断摘要+状态；全文用 node_detail(id))。可选 severity（如 critical/high/high+/critical,high）与 limit 过滤防截断。关联任务条目带 source_task_id/inherited=true 且只读。",
+		obj(map[string]any{
+			"severity": str("可选：按危级过滤，支持 critical/high/medium/low/info、逗号组合(critical,high)或下限写法(high+ / medium+)"),
+			"limit":    intp("可选：最多返回条数（1~500，默认全部匹配项）"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Severity string `json:"severity"`
+				Limit    int    `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			sevFilter := strings.TrimSpace(a.Severity)
+			limit := a.Limit
+			if limit < 0 {
+				limit = 0
+			}
+			if limit > 500 {
+				limit = 500
+			}
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -1362,6 +1387,15 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 			out := make([]map[string]any, 0, len(f))
 			for _, n := range f {
 				m := compactFinding(n)
+				if sevFilter != "" {
+					sev, _ := m["severity"].(string)
+					if !matchesSeverityFilter(sev, sevFilter) {
+						continue
+					}
+				}
+				if s, ok := m["summary"].(string); ok {
+					m["summary"] = truncateRunes(s, 180)
+				}
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
 				}
@@ -1374,6 +1408,9 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 					m["intent_id"] = iid
 				}
 				out = append(out, m)
+				if limit > 0 && len(out) >= limit {
+					break
+				}
 			}
 			return jsonResult(out)
 		})
@@ -1830,7 +1867,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "用本任务已确认的事实或发现证明目标。关联任务证据、共享备注和未确认节点不可验收。",
+	return t.writeExpTool("prove_goal", "用本任务已确认的事实或发现证明目标（注意：全部目标 met 将立即中止全部在跑 Worker 并结束任务）。关联任务证据、共享备注、未确认节点及不满足目标危级/数量硬指标的证据一律拒收。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
@@ -1849,6 +1886,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			t.goalMu.Lock()
 			defer t.goalMu.Unlock()
+			if err := validateGoalProofRequirement(ctx, t.ts, goal, ev); err != nil {
+				return actool.Errorf("prove_goal: " + err.Error()), nil
+			}
 			all, err := t.ts.ProveGoal(ctx, goal, ev)
 			if err != nil {
 				return actool.Errorf("prove_goal: " + err.Error()), nil
