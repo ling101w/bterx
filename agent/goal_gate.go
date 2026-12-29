@@ -26,7 +26,7 @@ var (
 	reGoalCountEN   = regexp.MustCompile(`(?i)\b(\d+)\s+([^0-9,.;!\n]{0,36}?)\b(?:vulnerabilit(?:y|ies)|vulns?|findings?)\b`)
 	reGoalSevZH     = regexp.MustCompile(`([^0-9，。；,;！!\n]{0,18}?)(?:漏洞|弱点)`)
 	reGoalSevEN     = regexp.MustCompile(`(?i)([^0-9,.;!\n]{0,28}?)\b(?:vulnerabilit(?:y|ies)|vulns?)\b`)
-	reNegatedClause = regexp.MustCompile(`(?i)(?:不含|排除|非|禁止|不要|不接受|不包括|excluding|without|\bno\s+)[^，。；,;）)\n]*`)
+	reNegatedClause = regexp.MustCompile(`(?i)(?:(?:不含|排除|禁止|不要|不接受|不包括|excluding|without)\s*(?:任何|所有|any\s+)?|非\s*)(?:(?:中低|低中|低|中|信息|low|medium|info|informational)(?:危|风险|级)?(?:[、,/及和与\s]+(?:中低|低中|低|中|信息|low|medium|info|informational)(?:危|风险|级)?)*)`)
 	reWordToken     = regexp.MustCompile(`[a-z]+`)
 )
 

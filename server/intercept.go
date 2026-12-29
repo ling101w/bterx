@@ -56,10 +56,22 @@ func (s *Server) wireInterceptReviewer() {
 			}
 			ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
 			judgeCfg := s.m.interceptor.GetJudgeConfig()
+			stageTimeout := time.Duration(judgeCfg.TimeoutSeconds) * time.Second
+			if stageTimeout <= 0 {
+				stageTimeout = 15 * time.Second
+			}
+			jevCtx := ctx
+			jevCancel := func() {}
+			if judgeCfg.SecondaryProfileID > 0 {
+				// Bound System 1 (Jev) to its own stage timeout so a Jev hang
+				// leaves parent ctx alive for System 2 LLM failover.
+				jevCtx, jevCancel = context.WithTimeout(ctx, stageTimeout)
+			}
 			started := time.Now()
 			decision, usage, reviewErr := (jev.Config{
 				BaseURL: profile.BaseURL, APIKey: profile.APIKey, Model: profile.Model, Proxy: profile.Proxy,
-			}).ReviewWithUsage(ctx, input, prompt, judgeCfg.ConfidenceThreshold, profileID)
+			}).ReviewWithUsage(jevCtx, input, prompt, judgeCfg.ConfidenceThreshold, profileID)
+			jevCancel()
 			s.recordJevJudgeUsage(ctx, profile, usage, started, reviewErr)
 			if secDecision, ok := s.maybeSecondaryLLMReview(ctx, profileID, judgeCfg.SecondaryProfileID, prompt, input, decision, reviewErr); ok {
 				return secDecision, nil
@@ -132,7 +144,7 @@ func (s *Server) secondaryJudgeCandidates(primaryID, secondaryID int64) []int64 
 	if len(out) == 0 {
 		return nil
 	}
-	all, err := s.m.pg.ListProfiles()
+	all, err := s.m.pg.PoolProfiles()
 	if err != nil {
 		return out
 	}

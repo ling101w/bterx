@@ -472,7 +472,7 @@ func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reporter, err := s.m.pg.GetAgentByKey("reporter")
-	if err != nil || reporter == nil || !reporter.Enabled || s.chatAgentRef() == nil {
+	if err != nil || reporter == nil || !reporter.Enabled || s.resolveChatAgent(&db.Conversation{AgentKey: "reporter"}) == nil {
 		writeErr(w, 409, "报告 Agent 未启用或模型不可用")
 		return
 	}

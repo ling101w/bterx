@@ -273,13 +273,17 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 		e.deleteMu.RUnlock()
 		return
 	}
-	if _, loaded := e.coordStarted.LoadOrStore(t.ID, true); loaded {
+	token := new(struct{})
+	if _, loaded := e.coordStarted.LoadOrStore(t.ID, token); loaded {
 		e.deleteMu.RUnlock()
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
 	e.deleteMu.RUnlock()
-	runTaskRoutine(rt, func(loopCtx context.Context) { e.deadlineCoordinator(loopCtx, t) })
+	runTaskRoutine(rt, func(loopCtx context.Context) {
+		defer e.coordStarted.CompareAndDelete(t.ID, token)
+		e.deadlineCoordinator(loopCtx, t)
+	})
 }
 
 // maybeNotifyPreDeadline fires a one-shot pre_deadline planner wake-up for

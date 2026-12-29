@@ -210,6 +210,8 @@ func (s *ExplorationStore) addNodeContext(ctx context.Context, kind string, payl
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	raw, _ := json.Marshal(payload)
+	raw = jsonbClean(raw)
+	origin = utf8Clean(origin)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -323,6 +325,7 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
+	raw = jsonbClean(raw)
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
@@ -1284,6 +1287,8 @@ func (s *ExplorationStore) AppendActivity(a Activity) (int64, error) {
 	metadata := a.Metadata
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
+	} else {
+		metadata = json.RawMessage(jsonbClean(metadata))
 	}
 	var id int64
 	err := s.db.QueryRow(`

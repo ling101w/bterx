@@ -297,6 +297,13 @@ func (s *ExplorationStore) SupersedeFactStandalone(nodeID int64, reason, by stri
 	}
 	defer tx.Rollback()
 
+	// Lock explorations row BEFORE exploration_nodes to match ProveGoal /
+	// addNodeContext / SupersedeFacts lock order and prevent AB-BA deadlocks.
+	var expRowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&expRowID); err != nil {
+		return nil, err
+	}
+
 	var kind, curState string
 	var rawPayload []byte
 	err = tx.QueryRowContext(ctx, `SELECT kind, state, payload FROM exploration_nodes

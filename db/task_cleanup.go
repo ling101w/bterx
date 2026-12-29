@@ -104,9 +104,9 @@ func (d *DB) TaskCleanupStep(ctx context.Context, step func(context.Context, *sq
 
 func (d *DB) FailTaskCleanup(ctx context.Context, id int64, cause error) error {
 	// Successful batches reset attempts, so slow but progressing jobs do not fail.
-	msg := cause.Error()
-	if len(msg) > 600 {
-		msg = msg[:600]
+	msg := utf8Clean(cause.Error())
+	if runes := []rune(msg); len(runes) > 600 {
+		msg = string(runes[:600])
 	}
 	_, err := d.ExecContext(ctx, `UPDATE task_cleanup_jobs SET attempts=attempts+1,last_error=$2,state=CASE WHEN attempts>=4 THEN 'failed' ELSE 'pending' END,next_attempt_at=now()+interval '5 seconds',updated_at=now() WHERE id=$1 AND state='pending'`, id, msg)
 	return err

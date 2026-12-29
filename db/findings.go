@@ -127,7 +127,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	err := d.QueryRow(
 		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
+		tid, nid, utf8Clean(vulnclass), utf8Clean(name), utf8Clean(severity), utf8Clean(summary), utf8Clean(evidence), utf8Clean(worker), string(aidsJSON),
 	).Scan(&id)
 	return id, err
 }
@@ -496,9 +496,14 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if err != nil {
 		return 0, Activity{}, err
 	}
+	raw = jsonbClean(raw)
+	seq, err := bumpGraphSeqTx(context.Background(), tx, s.expID)
+	if err != nil {
+		return 0, Activity{}, err
+	}
 	var intentID int64
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin,updated_seq)
+		VALUES ($1,'intent',$2,10,'open','human',$3) RETURNING id`, s.expID, string(raw), seq).Scan(&intentID); err != nil {
 		return 0, Activity{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
@@ -520,6 +525,8 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	metadata := audit.Metadata
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
+	} else {
+		metadata = json.RawMessage(jsonbClean(metadata))
 	}
 	if err := tx.QueryRow(`
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
@@ -777,9 +784,9 @@ func (d *DB) ResolveFindingReportConversation(findingID int64) (*int64, error) {
 	JOIN conversation_activities a ON a.conversation_id=c.id
 	WHERE c.agent_key='reporter' AND (
 	 c.title = '漏洞报告 · finding#' || $1::text OR
-	 c.title ILIKE '%finding#' || $1::text || '%' OR
-	 a.detail ILIKE '%finding_id=' || $1::text || '%' OR
-	 a.detail ILIKE '%"finding_id":' || $1::text || '%'
+	 c.title ~* ('finding#' || $1::text || '([^0-9]|$)') OR
+	 a.detail ~* ('finding_id=' || $1::text || '([^0-9]|$)') OR
+	 a.detail ~* ('"finding_id"\s*:\s*' || $1::text || '([^0-9]|$)')
 	)
 	ORDER BY CASE WHEN EXISTS (
 		SELECT 1 FROM conversation_activities r

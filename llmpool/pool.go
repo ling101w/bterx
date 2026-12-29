@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -105,13 +106,21 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			}
 			lastErr = failed
 			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
+			rawErr := failed.Error()
+			trimmed := trimErr(failed)
+			var resetUntil time.Time
+			if hard {
+				if parsed, ok := ParseResetTime(rawErr, time.Now()); ok {
+					resetUntil = parsed
+				}
+			}
+			if p.health.TripUntil(m.ID, trimmed, hard, resetUntil) {
+				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimmed)
 			}
 			if i+1 < len(order) {
 				n := order[i+1]
 				log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(failed))
+					m.Name, m.Model, n.Name, n.Model, trimmed)
 			}
 		}
 		if lastErr == nil {
@@ -137,20 +146,28 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			return msg, sr, usage, nil
 		}
 		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
+			// Non-failover error (e.g. ctx cancel, deadline, deterministic 4xx):
+			// surface as-is without tripping OR clearing active circuit-breaker
+			// state (matching Stream's early return on non-failover errors).
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
 		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+		rawErr := err.Error()
+		trimmed := trimErr(err)
+		var resetUntil time.Time
+		if hard {
+			if parsed, ok := ParseResetTime(rawErr, time.Now()); ok {
+				resetUntil = parsed
+			}
+		}
+		if p.health.TripUntil(m.ID, trimmed, hard, resetUntil) {
+			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimmed)
 		}
 		if i+1 < len(order) {
 			n := order[i+1]
 			log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-				m.Name, m.Model, n.Name, n.Model, trimErr(err))
+				m.Name, m.Model, n.Name, n.Model, trimmed)
 		}
 	}
 	if lastErr == nil {
@@ -259,11 +276,14 @@ func isHardFailure(err error) bool {
 	return false
 }
 
-// trimErr shortens an error for logs/UI — provider bodies can be long.
+// trimErr shortens an error for logs/UI on a UTF-8 rune boundary — provider
+// bodies can be long and contain multi-byte Chinese characters or NUL bytes.
 func trimErr(err error) string {
-	s := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
-	if len(s) > 300 {
-		s = s[:300] + "…"
+	s := strings.ToValidUTF8(strings.ReplaceAll(err.Error(), "\x00", ""), "")
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	runes := []rune(s)
+	if len(runes) > 300 {
+		return string(runes[:300]) + "…"
 	}
 	return s
 }

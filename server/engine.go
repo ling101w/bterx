@@ -211,8 +211,13 @@ type Engine struct {
 	// Per-work control lets the planner kill a worker and lets the UI pause/cancel
 	// one intent without pausing the whole task. The done channel closes only after
 	// runWorkerStep has stopped writing and committed its final state.
-	workMu sync.Mutex
-	work   map[int64]*workExecution
+	// claimedWork tracks intents already claimed by a live worker goroutine before
+	// registerWork installs its cancel handle, preventing EscalateWork from flipping
+	// a live worker's intent back to 'open' during startup prep.
+	workMu          sync.Mutex
+	work            map[int64]*workExecution
+	claimedWork     map[int64]bool
+	pendingEscalate map[int64]bool
 
 	// steerBox queues planner course-corrections for a running work (keyed by intent
 	// id). The worker's PreToolUse hook drains it before its next tool call and hands
@@ -623,15 +628,40 @@ func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix(
 func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
+		work: map[int64]*workExecution{}, claimedWork: map[int64]bool{}, pendingEscalate: map[int64]bool{},
+		steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+}
+
+func (e *Engine) markIntentClaimed(intentID int64) {
+	e.workMu.Lock()
+	if e.claimedWork == nil {
+		e.claimedWork = map[int64]bool{}
+	}
+	e.claimedWork[intentID] = true
+	e.workMu.Unlock()
+}
+
+func (e *Engine) unmarkIntentClaimed(intentID int64) {
+	e.workMu.Lock()
+	delete(e.claimedWork, intentID)
+	delete(e.pendingEscalate, intentID)
+	e.workMu.Unlock()
 }
 
 // registerWork records the cancel for the work currently running intentID.
 func (e *Engine) registerWork(intentID int64, cancel context.CancelCauseFunc) {
 	e.workMu.Lock()
+	if e.work == nil {
+		e.work = map[int64]*workExecution{}
+	}
 	e.work[intentID] = &workExecution{cancel: cancel, done: make(chan error, 1)}
+	escalateNow := e.pendingEscalate[intentID]
+	delete(e.pendingEscalate, intentID)
 	e.workMu.Unlock()
+	if escalateNow {
+		cancel(agent.AbortEscalateRelay)
+	}
 }
 
 // detachWork removes the live control handle once Execute has returned. complete
@@ -1039,29 +1069,51 @@ func (e *Engine) EscalateWork(t *Task, intentID, targetProfileID int64, reason s
 	}
 	e.workMu.Lock()
 	run := e.work[intentID]
+	claimed := e.claimedWork[intentID]
+	if run == nil && claimed {
+		if e.pendingEscalate == nil {
+			e.pendingEscalate = map[int64]bool{}
+		}
+		e.pendingEscalate[intentID] = true
+	}
 	e.workMu.Unlock()
 	if run != nil {
 		run.cancel(agent.AbortEscalateRelay)
 		log.Printf("[escalation] task %s 意图 #%d 正在运行，已发原地升档接力信号 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
 		return nil
 	}
-	switch state {
-	case "exhausted", "blocked", "stopped", "paused":
-		if err := transitionIntentState(t.Store, intentID, state, "open"); err != nil {
-			return fmt.Errorf("意图 #%d 重新入队失败: %w", intentID, err)
-		}
-		log.Printf("[escalation] task %s 意图 #%d (%s->open) 原地升档接力入队 (profile #%d -> #%d)", t.ID, intentID, state, prevID, targetProfileID)
+	if claimed {
+		log.Printf("[escalation] task %s 意图 #%d 正在启动领取，已登记原地升档接力信号 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
 		return nil
-	case "open":
-		log.Printf("[escalation] task %s 排队意图 #%d 已原地更新目标模型 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
-		return nil
-	case "running":
-		// DB says running but not in local work map (stale); return to open safely.
-		_ = transitionIntentState(t.Store, intentID, "running", "open")
-		return nil
-	default:
-		return fmt.Errorf("意图 #%d 当前状态为 %s，无法原地升档接力", intentID, state)
 	}
+	requeue := func(curState string) error {
+		switch curState {
+		case "exhausted", "blocked", "stopped", "paused":
+			if err := transitionIntentState(t.Store, intentID, curState, "open"); err != nil {
+				return fmt.Errorf("意图 #%d 重新入队失败: %w", intentID, err)
+			}
+			log.Printf("[escalation] task %s 意图 #%d (%s->open) 原地升档接力入队 (profile #%d -> #%d)", t.ID, intentID, curState, prevID, targetProfileID)
+			return nil
+		case "open":
+			log.Printf("[escalation] task %s 排队意图 #%d 已原地更新目标模型 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
+			return nil
+		default:
+			return fmt.Errorf("意图 #%d 当前状态为 %s，无法原地升档接力", intentID, curState)
+		}
+	}
+	if state == "running" {
+		// DB says running and no local worker owns it: attempt CAS running->open;
+		// if the worker finished right before we checked, re-read actual state.
+		if err := transitionIntentState(t.Store, intentID, "running", "open"); err == nil {
+			log.Printf("[escalation] task %s 僵尸运行意图 #%d (running->open) 原地升档接力入队 (profile #%d -> #%d)", t.ID, intentID, prevID, targetProfileID)
+			return nil
+		}
+		if latest, gerr := t.Store.GetNode(intentID); gerr == nil && latest != nil {
+			return requeue(latest.State)
+		}
+		return fmt.Errorf("意图 #%d 状态并发变更，重新入队失败", intentID)
+	}
+	return requeue(state)
 }
 
 // Broadcaster exposes the engine's live activity pub/sub (used by the SSE handler).
@@ -1675,6 +1727,8 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	if intent == nil {
 		return false
 	}
+	e.markIntentClaimed(intent.ID)
+	defer e.unmarkIntentClaimed(intent.ID)
 	chosenWorker, pinnedID, blockedReason := e.resolveWorkerForIntent(t, name, intent, worker)
 	if blockedReason != "" {
 		iid := intent.ID

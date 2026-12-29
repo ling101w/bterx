@@ -226,7 +226,11 @@ func PeekIntentEvidence(taskDir string, ts *db.ExplorationStore, targetRef strin
 
 	for _, art := range citedArtifacts {
 		if art.Path != "" {
-			addArtifactFile(art.ID, art.Path)
+			p := art.Path
+			if !filepath.IsAbs(p) && intentID > 0 && absTaskDir != "" {
+				p = filepath.Join(absTaskDir, fmt.Sprintf("i%d", intentID), p)
+			}
+			addArtifactFile(art.ID, p)
 		}
 	}
 	if intentID > 0 && absTaskDir != "" && budget > 256 {
@@ -259,13 +263,40 @@ func PeekIntentEvidence(taskDir string, ts *db.ExplorationStore, targetRef strin
 	}
 
 	// 3. Fallback: inspect Pi session.jsonl tail tool events if DB tool_results were empty.
+	// Check both container-mode (<taskDir>/i<id>/.pi-agent/session.jsonl) and
+	// host-mode (<workDir>/pi-sessions/exp<expID>-worker-i<id>*.jsonl) paths.
 	if len(res.ToolResults) == 0 && intentID > 0 && absTaskDir != "" && budget > 256 {
-		sessPath := filepath.Join(absTaskDir, fmt.Sprintf("i%d", intentID), ".pi-agent", "session.jsonl")
-		for _, rec := range extractPiSessionToolTail(sessPath, 8) {
-			if !consume(len(rec.Summary) + len(rec.Output) + 48) {
+		sessCandidates := []string{
+			filepath.Join(absTaskDir, fmt.Sprintf("i%d", intentID), ".pi-agent", "session.jsonl"),
+		}
+		if workDir := filepath.Dir(filepath.Dir(absTaskDir)); workDir != "" && ts.ID() > 0 {
+			pattern := filepath.Join(workDir, "pi-sessions", fmt.Sprintf("exp%d-worker-i%d*.jsonl", ts.ID(), intentID))
+			if matches, gerr := filepath.Glob(pattern); gerr == nil && len(matches) > 0 {
+				sort.Slice(matches, func(i, j int) bool {
+					fi, _ := os.Stat(matches[i])
+					fj, _ := os.Stat(matches[j])
+					if fi == nil || fj == nil {
+						return matches[i] > matches[j]
+					}
+					return fi.ModTime().UnixNano() > fj.ModTime().UnixNano()
+				})
+				sessCandidates = append(sessCandidates, matches...)
+			}
+		}
+		for _, sessPath := range sessCandidates {
+			recs := extractPiSessionToolTail(sessPath, 8)
+			if len(recs) == 0 {
+				continue
+			}
+			for _, rec := range recs {
+				if !consume(len(rec.Summary) + len(rec.Output) + 48) {
+					break
+				}
+				res.ToolResults = append(res.ToolResults, rec)
+			}
+			if len(res.ToolResults) > 0 {
 				break
 			}
-			res.ToolResults = append(res.ToolResults, rec)
 		}
 	}
 

@@ -2481,7 +2481,6 @@ func (w *Worker) executeWithPiSummary(
 		finalText                                  string
 		lastErrMsg                                 string
 		lastStopReason                             string
-		promptAccepted                             bool
 		sawAgentEnd                                bool
 		piToolCalls                                int
 		toolBudgetWarned                           bool
@@ -2523,12 +2522,13 @@ func (w *Worker) executeWithPiSummary(
 			if json.Unmarshal([]byte(trimmed), &ev) == nil {
 				switch ev.Type {
 				case "response":
-					if ev.ID == "prompt-1" {
-						promptAccepted = ev.Success
-						if !ev.Success && ev.Error != "" {
+					if ev.ID == "prompt-1" && !ev.Success {
+						if ev.Error != "" {
 							lastErrMsg = ev.Error
-							sawAgentEnd = true
+						} else {
+							lastErrMsg = "pi prompt-1 rejected"
 						}
+						sawAgentEnd = true
 					}
 				case "turn_start":
 					turnStartAt = time.Now()
@@ -2638,8 +2638,10 @@ func (w *Worker) executeWithPiSummary(
 						stateMu.Unlock()
 						if !suppressSettleAbortErr && (ev.Message.StopReason == "error" || ev.Message.ErrorMessage != "") {
 							status = "error"
-							if ev.Message.ErrorMessage != "" {
-								lastErrMsg = ev.Message.ErrorMessage
+							if msg := strings.TrimSpace(ev.Message.ErrorMessage); msg != "" {
+								lastErrMsg = msg
+							} else {
+								lastErrMsg = "assistant turn ended with stopReason=error"
 							}
 						} else if !suppressSettleAbortErr {
 							// A subsequent successful assistant turn (e.g. after pi's
@@ -2809,7 +2811,7 @@ func (w *Worker) executeWithPiSummary(
 		}
 		return harness.ReasonTimeout, tsx.Writes(), finalText, nil
 	}
-	if lastErrMsg != "" || (!sawAgentEnd && !promptAccepted) {
+	if lastErrMsg != "" || !sawAgentEnd {
 		stderrMu.Lock()
 		se := strings.TrimSpace(stderrBuf.String())
 		stderrMu.Unlock()

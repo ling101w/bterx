@@ -169,11 +169,16 @@ func TestMaybeSecondaryLLMReviewFallsBackToHealthyBackupProfile(t *testing.T) {
 	}
 	pBackupOK, err := d.SaveProfile(&db.LLMProfile{
 		Name: "Backup-Healthy", Format: "openai", BaseURL: "http://127.0.0.1:8789/v1",
-		Model: "glm-5.4", APIKey: "k3", Priority: 20,
+		Model: "glm-5.4", APIKey: "k3", Priority: 999,
 	})
 	if err != nil {
 		t.Fatalf("save backup: %v", err)
 	}
+	t.Cleanup(func() {
+		for _, pid := range []int64{pJev, pSecFail, pExcluded, pBackupOK} {
+			_ = d.DeleteProfile(pid)
+		}
+	})
 
 	s := &Server{
 		m: &Manager{pg: d, interceptor: intercept.New(d)},

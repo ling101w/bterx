@@ -247,6 +247,7 @@ func marshalJSONBArray(items []map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		b = jsonbClean(b)
 		// PostgreSQL array literal for jsonb[]: each element must be
 		// double-quoted with internal backslashes and double-quotes escaped.
 		s := strings.ReplaceAll(string(b), `\`, `\\`)
@@ -262,7 +263,10 @@ func marshalStringArray(items []string) string {
 	}
 	escaped := make([]string, len(items))
 	for i, s := range items {
-		escaped[i] = `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+		s = utf8Clean(s)
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `"`, `\"`)
+		escaped[i] = `"` + s + `"`
 	}
 	return "{" + strings.Join(escaped, ",") + "}"
 }
@@ -790,8 +794,8 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if cseg != "" {
 		csegVal = cseg
 	}
-	if req.PageTitle != "" {
-		titleVal = req.PageTitle
+	if title := utf8Clean(req.PageTitle); title != "" {
+		titleVal = title
 	}
 	if req.FaviconMMH3 != "" {
 		faviconVal = req.FaviconMMH3

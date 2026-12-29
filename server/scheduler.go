@@ -137,10 +137,12 @@ func (sc *Scheduler) step() {
 		return
 	}
 	triggers = filterRetiredAgentTriggers(triggers)
-	if len(triggers) == 0 {
-		return
+	if len(triggers) > 0 {
+		sc.fireIntervals(triggers)
 	}
-	sc.fireIntervals(triggers)
+	// Always advance event watermarks and enqueue auto_verify_findings even when
+	// no custom-agent triggers are enabled, so findings still verify and enabling
+	// a trigger later does not replay the entire historical backlog.
 	sc.fireFindings(triggers)
 	sc.fireGoals(triggers)
 	sc.fireTaskTimeouts(triggers)

@@ -91,6 +91,13 @@ func (s *ExplorationStore) RetractFact(factID int64, state, reason, by string, e
 	}
 	defer tx.Rollback()
 
+	// Lock explorations row BEFORE exploration_nodes to match ProveGoal /
+	// addNodeContext / SupersedeFacts lock order and prevent AB-BA deadlocks.
+	var expRowID int64
+	if err := tx.QueryRow(`SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&expRowID); err != nil {
+		return nil, err
+	}
+
 	var kind, curState string
 	var rawPayload []byte
 	err = tx.QueryRow(`SELECT kind, state, payload FROM exploration_nodes
@@ -557,16 +564,32 @@ func (s *ExplorationStore) EscalateIntentModel(intentID, targetProfileID int64, 
 	if s == nil || s.db == nil || intentID <= 0 || targetProfileID <= 0 {
 		return 0, "", fmt.Errorf("intent_id 与 target_profile_id 必须为正整数")
 	}
-	node, err := s.GetNode(intentID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, "", err
 	}
-	if node == nil || node.Kind != KindIntent {
+	defer tx.Rollback()
+
+	var expRowID int64
+	if err := tx.QueryRow(`SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&expRowID); err != nil {
+		return 0, "", err
+	}
+	var rawPayload []byte
+	err = tx.QueryRow(`SELECT state, payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, intentID, s.expID).Scan(&state, &rawPayload)
+	if err == sql.ErrNoRows {
 		return 0, "", fmt.Errorf("意图 #%d 不存在", intentID)
 	}
+	if err != nil {
+		return 0, "", err
+	}
+	switch state {
+	case "open", "running", "exhausted", "blocked", "stopped", "paused":
+	default:
+		return 0, state, fmt.Errorf("意图 #%d 当前状态为 %s，无法原地升档接力", intentID, state)
+	}
 	var payload map[string]any
-	if len(node.Payload) > 0 {
-		_ = json.Unmarshal(node.Payload, &payload)
+	if len(rawPayload) > 0 {
+		_ = json.Unmarshal(rawPayload, &payload)
 	}
 	if payload == nil {
 		payload = map[string]any{}
@@ -595,13 +618,20 @@ func (s *ExplorationStore) EscalateIntentModel(intentID, targetProfileID int64, 
 		return 0, "", err
 	}
 	raw = jsonbClean(raw)
-	if _, err := s.db.Exec(
-		`UPDATE exploration_nodes SET payload=$1::jsonb WHERE id=$2 AND exploration_id=$3 AND kind='intent'`,
-		string(raw), intentID, s.expID,
+	seq, err := bumpGraphSeqTx(context.Background(), tx, s.expID)
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err := tx.Exec(
+		`UPDATE exploration_nodes SET payload=$1::jsonb, content_version=content_version+1, updated_seq=GREATEST(updated_seq, $4) WHERE id=$2 AND exploration_id=$3 AND kind='intent'`,
+		string(raw), intentID, s.expID, seq,
 	); err != nil {
 		return 0, "", err
 	}
-	return prevProfileID, node.State, nil
+	if err := tx.Commit(); err != nil {
+		return 0, "", err
+	}
+	return prevProfileID, state, nil
 }
 
 // RecentIntentToolResults returns ONLY objective raw tool execution outputs

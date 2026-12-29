@@ -150,6 +150,7 @@ type piProxyCandidate struct {
 	profileID     int64
 	name          string
 	cfg           agent.Config
+	isBackup      bool
 	fromTaskChain bool
 	task          *Task
 	revision      int64
@@ -276,6 +277,7 @@ func (r *taskLLMRuntime) resolvePiProxyCandidates(reqFormat llm.Format) ([]piPro
 			profileID:     id,
 			name:          name,
 			cfg:           cfg,
+			isBackup:      !isHead,
 			fromTaskChain: fromTaskChain,
 			task:          task,
 			revision:      rev,
@@ -653,7 +655,7 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	for idx, cand := range candidates {
 		hasMore := idx < len(candidates)-1
 		upURL := joinUpstreamLLMURL(cand.cfg.BaseURL, req.URL.Path, req.URL.RawQuery)
-		sendBody := rewriteRequestForCandidate(reqBody, cand.cfg, idx > 0)
+		sendBody := rewriteRequestForCandidate(reqBody, cand.cfg, idx > 0 || cand.isBackup)
 		gateKey := upstreamGateKey(cand.cfg.BaseURL, cand.cfg.APIKey)
 
 		client, cerr := p.clientForProxy(cand.cfg.Proxy)
@@ -686,13 +688,17 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				break
 			}
 			for hk, vals := range req.Header {
-				if isHopByHopHeader(hk) || strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "X-Api-Key") {
+				if isHopByHopHeader(hk) || strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "X-Api-Key") || strings.EqualFold(hk, "Accept-Encoding") {
 					continue
 				}
 				for _, v := range vals {
 					upReq.Header.Add(hk, v)
 				}
 			}
+			// Request uncompressed responses from upstream so neither SSE frames
+			// nor non-2xx JSON error bodies (e.g. Zhipu 1310 quota reset) arrive
+			// as unreadable gzip/br binary bytes.
+			upReq.Header.Set("Accept-Encoding", "identity")
 			if upReq.Header.Get("Content-Type") == "" {
 				upReq.Header.Set("Content-Type", "application/json")
 			}
@@ -759,7 +765,8 @@ func (p *piLLMProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			lastStatus = resp.StatusCode
 			lastHeaders = resp.Header.Clone()
 			lastBody = errBody
-			statusErr := fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+			cleanErrBody := strings.ToValidUTF8(strings.ReplaceAll(string(errBody), "\x00", ""), "")
+			statusErr := fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(cleanErrBody))
 
 			// 1) Real quota/billing exhaustion → immediately trip & fail over.
 			if isQuotaExhaustedError(statusErr) {

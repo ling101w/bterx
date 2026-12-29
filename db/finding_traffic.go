@@ -361,10 +361,22 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	vulnClass := utf8Clean(in.VulnClass)
+	name := utf8Clean(in.Name)
+	severity := utf8Clean(in.Severity)
+	summary := utf8Clean(in.Summary)
+	evidence := utf8Clean(in.Evidence)
+	worker := utf8Clean(in.Worker)
+
+	seq, seqErr := bumpGraphSeqTx(ctx, tx, in.ExplorationID)
+	if seqErr != nil {
+		return nil, seqErr
+	}
+	payload, _ := json.Marshal(map[string]any{"vulnclass": vulnClass, "name": name, "severity": severity, "summary": summary, "evidence": map[string]any{"by": worker, "poc": evidence}})
+	payload = jsonbClean(payload)
 	out := &RecordedFinding{}
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin,updated_seq)
+VALUES($1,'finding',$2,9,'confirmed',$3,$4) RETURNING id`, in.ExplorationID, string(payload), worker, seq).Scan(&out.NodeID); err != nil {
 		return nil, err
 	}
 	for _, asset := range in.AssetIDs {
@@ -386,7 +398,7 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	}
 	raw, _ := json.Marshal(assets)
 	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, vulnClass, name, severity, summary, evidence, worker, string(raw)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -396,10 +408,10 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 		Kind:      notify.EventFindingCreated,
 		FindingID: out.FindingID,
 		TaskID:    in.TaskID,
-		VulnClass: in.VulnClass,
-		Name:      in.Name,
-		Severity:  in.Severity,
-		Summary:   in.Summary,
+		VulnClass: vulnClass,
+		Name:      name,
+		Severity:  severity,
+		Summary:   summary,
 		AssetIDs:  assets,
 	})
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {

@@ -180,15 +180,17 @@ func (s *Server) detectSameOriginDuplicateFinding(taskID int64, f *db.DBFinding)
 		if p == nil || p.ID == f.ID || p.ID > f.ID {
 			continue
 		}
-		switch p.Status {
-		case db.FindingFalsePositive, db.FindingDuplicate, db.FindingIgnored:
+		// Only auto-deduplicate against already-confirmed findings; deduplicating
+		// against a concurrent pending peer risks killing a real finding if that
+		// peer is later rejected as a false positive.
+		if p.Status != db.FindingConfirmed {
 			continue
 		}
 		psig := findingOriginSignature(p)
 		if psig.vulnClass != sig.vulnClass {
 			continue
 		}
-		if sig.endpoint != "" && psig.endpoint == sig.endpoint {
+		if sig.endpoint != "" && sig.endpoint != "/" && psig.endpoint == sig.endpoint {
 			if (sig.origin != "" && psig.origin == sig.origin) || shareAnyAssetID(f.AssetIDs, p.AssetIDs) {
 				return p.ID, fmt.Sprintf("同源同端点重复漏洞（与 finding#%d 同为 %s @ %s）", p.ID, sig.vulnClass, sig.endpoint)
 			}
@@ -217,10 +219,23 @@ func findingOriginSignature(f *db.DBFinding) originSig {
 		vulnClass: strings.ToLower(strings.TrimSpace(f.VulnClass)),
 	}
 	blob := strings.Join([]string{f.Name, f.Summary, f.Evidence}, "\n")
-	if rawURL := verifierURLRe.FindString(blob); rawURL != "" {
-		if u, err := url.Parse(rawURL); err == nil {
-			out.origin = strings.ToLower(strings.TrimSpace(u.Hostname()))
-			out.endpoint = normalizeEndpointPath(u.Path)
+	for _, rawURL := range verifierURLRe.FindAllString(blob, -1) {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		ep := normalizeEndpointPath(u.Path)
+		if out.origin == "" && host != "" {
+			out.origin = host
+		}
+		if ep != "" && ep != "/" {
+			out.origin = host
+			out.endpoint = ep
+			break
+		}
+		if out.endpoint == "" {
+			out.endpoint = ep
 		}
 	}
 	if out.origin == "" {
@@ -228,9 +243,11 @@ func findingOriginSignature(f *db.DBFinding) originSig {
 			out.origin = ip
 		}
 	}
-	if out.endpoint == "" {
+	if out.endpoint == "" || out.endpoint == "/" {
 		if m := verifierPathRe.FindStringSubmatch(blob); len(m) == 2 {
-			out.endpoint = normalizeEndpointPath(m[1])
+			if ep := normalizeEndpointPath(m[1]); ep != "" && ep != "/" {
+				out.endpoint = ep
+			}
 		}
 	}
 	return out
@@ -571,8 +588,13 @@ func (s *Server) applyFindingVerificationResult(ctx context.Context, taskID int6
 
 	switch res.Verdict {
 	case db.FindingConfirmed:
-		if _, _, _, err := s.m.pg.SetFindingStatusWithNotify(ctx, f.ID, db.FindingConfirmed); err != nil {
+		from, _, applied, _, err := s.m.pg.SetFindingStatusIfPendingWithNotify(ctx, f.ID, db.FindingConfirmed)
+		if err != nil {
 			return fmt.Errorf("mark finding#%d confirmed: %w", f.ID, err)
+		}
+		if !applied {
+			log.Printf("[finding-verifier] finding#%d status already %q (triaged concurrently), skip confirmed", f.ID, from)
+			return nil
 		}
 		emitNote(fmt.Sprintf("[FindingVerifier] confirmed finding#%d (%s)", f.ID, res.Stage), res.Reason)
 		s.enqueueVerifiedFindingReport(f, taskID, task)
@@ -587,13 +609,23 @@ func (s *Server) applyFindingVerificationResult(ctx context.Context, taskID int6
 			}
 		}
 	case db.FindingDuplicate:
-		if _, _, _, err := s.m.pg.SetFindingStatusWithNotify(ctx, f.ID, db.FindingDuplicate); err != nil {
+		from, _, applied, _, err := s.m.pg.SetFindingStatusIfPendingWithNotify(ctx, f.ID, db.FindingDuplicate)
+		if err != nil {
 			return fmt.Errorf("mark finding#%d duplicate: %w", f.ID, err)
+		}
+		if !applied {
+			log.Printf("[finding-verifier] finding#%d status already %q (triaged concurrently), skip duplicate", f.ID, from)
+			return nil
 		}
 		emitNote(fmt.Sprintf("[FindingVerifier] duplicate finding#%d -> #%d", f.ID, res.DuplicateOfFindingID), res.Reason)
 	case db.FindingFalsePositive:
-		if _, _, _, err := s.m.pg.SetFindingStatusWithNotify(ctx, f.ID, db.FindingFalsePositive); err != nil {
+		from, _, applied, _, err := s.m.pg.SetFindingStatusIfPendingWithNotify(ctx, f.ID, db.FindingFalsePositive)
+		if err != nil {
 			return fmt.Errorf("mark finding#%d false_positive: %w", f.ID, err)
+		}
+		if !applied {
+			log.Printf("[finding-verifier] finding#%d status already %q (triaged concurrently), skip false_positive", f.ID, from)
+			return nil
 		}
 		detail := fmt.Sprintf("finding#%d [%s/%s] 经自动复核判定为误报（%s）：%s。请勿将其计入达标，可换面继续探索。",
 			f.ID, f.VulnClass, f.Severity, res.Stage, res.Reason)

@@ -424,6 +424,43 @@ func (d *DB) NotificationAssetNames(ctx context.Context, ids []int64) ([]string,
 	return out, nil
 }
 
+// NotificationTaskNames 批量解析任务 id 对应的名称，供汇总/单条推送按任务分组展示。
+// 不存在的 id 静默跳过，不阻塞通知投递。
+func (d *DB) NotificationTaskNames(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := map[int64]string{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	ph, args := placeholders(1, unique)
+	rows, err := d.QueryContext(ctx, `SELECT id, name FROM tasks WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name sql.NullString
+		if err := rows.Scan(&id, &name); err != nil {
+			return out, err
+		}
+		if name.String != "" {
+			out[id] = name.String
+		}
+	}
+	return out, rows.Err()
+}
+
 // assetDisplayName 按资产类型挑选最具辨识度的标识。
 // 兜底返回空串，由调用方决定怎么呈现「名字取不到的资产」——本函数不臆造占位符，
 // 否则「资产#42」这种噪音会混进推送消息里，读者还以为是真实域名。
@@ -468,6 +505,30 @@ func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status st
 		return txErr
 	})
 	return from, found, notified, err
+}
+
+// SetFindingStatusIfPendingWithNotify atomically transitions a finding out of
+// 'pending' inside a FOR UPDATE transaction. If an operator already triaged the
+// finding to another status while background verification was running, applied
+// is false and neither the row nor any notification event is modified.
+func (d *DB) SetFindingStatusIfPendingWithNotify(ctx context.Context, id int64, status string) (from string, found bool, applied bool, notified bool, err error) {
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		if scanErr := tx.QueryRowContext(ctx, `SELECT status FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&cur); scanErr == sql.ErrNoRows {
+			return nil
+		} else if scanErr != nil {
+			return scanErr
+		}
+		from = cur
+		found = true
+		if cur != FindingPending {
+			return nil
+		}
+		var txErr error
+		from, found, applied, notified, txErr = SetFindingStatusTx(ctx, tx, id, status)
+		return txErr
+	})
+	return from, found, applied, notified, err
 }
 
 // SetFindingStatusTx 在**调用方的事务**内更新漏洞状态并登记状态变更推送事件。

@@ -745,7 +745,7 @@ func (s *Server) startTriggeredRun(agentKey, title, message string, taskID int64
 		// reporter with verifiedReportMarker once the finding reaches status=confirmed.
 		return
 	}
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	// A trigger body can outlive a prompt/trigger migration when it was queued

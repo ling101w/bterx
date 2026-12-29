@@ -121,6 +121,7 @@ func (s *ExplorationStore) ActiveDigests() ([]*Node, error) {
 // signature (see cold-digest §1). Returns the new digest id.
 func (s *ExplorationStore) AddDigest(payload map[string]any, memberIDs []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
+	raw = jsonbClean(raw)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err

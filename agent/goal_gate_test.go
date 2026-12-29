@@ -71,6 +71,24 @@ func TestParseGoalVulnRequirement(t *testing.T) {
 			wantSev: "high",
 		},
 		{
+			name:    "Chinese non-auth prefix does not erase vuln requirement",
+			text:    "针对非登录态接口挖掘 5 个高危漏洞",
+			wantCnt: 5,
+			wantSev: "high",
+		},
+		{
+			name:    "Chinese illegal prefix does not erase critical requirement",
+			text:    "排查非法越权导致的 2 个严重漏洞",
+			wantCnt: 2,
+			wantSev: "critical",
+		},
+		{
+			name:    "English no-auth phrase does not erase critical requirement",
+			text:    "Verify no auth bypass and find 3 critical vulnerabilities",
+			wantCnt: 3,
+			wantSev: "critical",
+		},
+		{
 			name:    "English critical count",
 			text:    "Discover 100 verifiable critical vulnerabilities across 2954 targets",
 			wantCnt: 100,

@@ -224,6 +224,11 @@ func (r *Registry) TripUntil(id int64, errMsg string, hard bool, openUntil time.
 		if !openUntil.IsZero() && openUntil.After(until) {
 			until = openUntil
 		}
+		// Never shrink an already-active longer cooldown (e.g. a 24h Zhipu 1310
+		// reset window hit by an in-flight sibling returning a plain 502/timeout).
+		if st.OpenUntil.After(until) {
+			until = st.OpenUntil
+		}
 		st.OpenUntil = until
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true

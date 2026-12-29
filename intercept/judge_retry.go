@@ -47,10 +47,17 @@ func reviewWithRetry(ctx context.Context, cfg JudgeConfig, rv Reviewer, input Re
 		attemptCtx := ctx
 		cancel := func() {}
 		if cfg.TimeoutSeconds > 0 {
-			attemptCtx, cancel = context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+			attemptTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+			if cfg.SecondaryProfileID > 0 {
+				// Reserve separate timeout budgets for System 1 (primary/Jev)
+				// and System 2 (secondary LLM) so a primary timeout does not
+				// expire attemptCtx before secondary failover can execute.
+				attemptTimeout *= 2
+			}
+			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
 		}
 		out, err = rv(attemptCtx, cfg.ProfileID, cfg.Prompt, input)
-		if attemptCtx.Err() != nil {
+		if err == nil && attemptCtx.Err() != nil && out.Action == "" {
 			err = attemptCtx.Err()
 		}
 		cancel()

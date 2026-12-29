@@ -281,6 +281,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -507,7 +510,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
+			pattern:  `(?i)axios\.delete\s*\(|['"]?method['"]?\s*[:=]\s*['"]DELETE['"]`,
 			action:   "deny",
 			message:  "禁止在脚本中声明并发送 HTTP DELETE 请求",
 			priority: 80,
@@ -616,4 +619,26 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4 upgrades the untouched v1 DELETE-method rule so it
+// also matches JSON tool inputs like {"method":"DELETE"} from http_send/race_probe
+// (the v1 pattern missed the closing quote between method and :). Only updates rows
+// that still carry the exact original v1 pattern, preserving user customizations.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	const (
+		ruleName   = "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）"
+		oldPattern = `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`
+		newPattern = `(?i)axios\.delete\s*\(|['"]?method['"]?\s*[:=]\s*['"]DELETE['"]`
+	)
+	if _, err := d.Exec(
+		`UPDATE intercept_rules SET pattern = $1 WHERE name = $2 AND pattern = $3`,
+		newPattern, ruleName, oldPattern,
+	); err != nil {
+		return fmt.Errorf("upgrade rule %q: %w", ruleName, err)
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }

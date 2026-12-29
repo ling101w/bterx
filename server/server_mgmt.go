@@ -1812,8 +1812,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey    string `json:"api_key"`
-		Streaming *bool  `json:"streaming"`
+		APIKey         string `json:"api_key"`
+		Streaming      *bool  `json:"streaming"`
+		MaxConcurrency *int   `json:"max_concurrency"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1822,6 +1823,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	if body.MaxConcurrency != nil {
+		p.MaxConcurrency = *body.MaxConcurrency
+	} else if p.ID > 0 {
+		// Preserve stored max_concurrency when older/partial callers omit it.
+		if existing, err := pg.ProfileByID(p.ID); err == nil && existing != nil {
+			p.MaxConcurrency = existing.MaxConcurrency
+		}
+	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
