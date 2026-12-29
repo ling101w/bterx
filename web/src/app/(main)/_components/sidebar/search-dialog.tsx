@@ -134,20 +134,21 @@ export function SearchDialog() {
     <>
       <Button
         onClick={() => handleOpenChange(true)}
-        variant="link"
-        className="px-0! font-normal text-muted-foreground hover:no-underline"
+        variant="ghost"
+        size="sm"
+        className="h-8 gap-2 rounded-lg border border-border/80 bg-card/70 px-2.5 font-normal text-muted-foreground hover:bg-card hover:text-foreground"
       >
-        <Search data-icon="inline-start" />
-        Search
-        <kbd className="inline-flex h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px]">
-          <span className="text-xs">⌘</span>J
+        <Search className="size-3.5" data-icon="inline-start" />
+        <span className="text-xs">搜索</span>
+        <kbd className="hidden h-5 select-none items-center gap-0.5 rounded-sm border border-border/80 bg-muted/70 px-1.5 font-mono text-[10px] font-medium text-muted-foreground sm:inline-flex">
+          <span>⌘</span>J
         </kbd>
       </Button>
       <CommandDialog open={open} onOpenChange={handleOpenChange}>
         <Command>
-          <CommandInput placeholder="Search dashboards, users, and more…" value={query} onValueChange={setQuery} />
+          <CommandInput placeholder="搜索页面、功能或系统配置…" value={query} onValueChange={setQuery} />
           <CommandList>
-            <CommandEmpty>No results found.</CommandEmpty>
+            <CommandEmpty>未找到匹配项</CommandEmpty>
             {query ? renderGroups(searchItems) : renderGroups(recommendations)}
           </CommandList>
         </Command>

@@ -14,13 +14,13 @@
   --color-severity-high: var(--severity-high);
   --color-severity-medium: var(--severity-medium);
   --color-severity-low: var(--severity-low);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --radius-2xl: calc(var(--radius) + 8px);
-  --radius-3xl: calc(var(--radius) + 12px);
-  --radius-4xl: calc(var(--radius) + 16px);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 20px;
+  --radius-4xl: 24px;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -63,7 +63,7 @@ Xuanmo-Cinnabar (玄墨朱砂) unified canvas + elevated white cards for 执徐 
   --severity-high: #dc2626;
   --severity-medium: #d97706;
   --severity-low: #475569;
-  --radius: 0.625rem;
+  --radius: 0.5rem;
   --card: #ffffff;
   --card-foreground: #18181b;
   --popover: #ffffff;
@@ -73,7 +73,7 @@ Xuanmo-Cinnabar (玄墨朱砂) unified canvas + elevated white cards for 执徐 
   --secondary: #ecebe8;
   --secondary-foreground: #18181b;
   --muted: #ecebe8;
-  --muted-foreground: #71717a;
+  --muted-foreground: #52525b;
   --accent: #eae9e6;
   --accent-foreground: #18181b;
   --destructive: #dc2626;

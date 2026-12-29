@@ -67,13 +67,13 @@ export default function SetupPage() {
       <AuthBrandPanel />
 
       {/* Right panel */}
-      <div className="flex w-full flex-1 flex-col items-center justify-center bg-card px-6 py-12 sm:px-10">
-        <div className="w-full max-w-[400px] space-y-8">
-          <div className="flex items-center justify-center gap-2.5 lg:hidden">
+      <div className="flex w-full flex-1 flex-col items-center justify-center bg-background px-6 py-12 sm:px-10 lg:bg-card">
+        <div className="w-full max-w-[420px] space-y-6 sm:rounded-2xl sm:border sm:border-border/80 sm:bg-card sm:p-8 sm:shadow-[0_2px_12px_rgba(24,24,27,0.04)] lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none">
+          <div className="flex items-center justify-start gap-2.5 lg:hidden">
             <ZhixuLogo size={30} />
             <div className="flex items-baseline gap-1.5">
               <span className="font-bold text-xl tracking-[0.08em]">{APP_CONFIG.name}</span>
-              <span className="font-semibold text-muted-foreground text-xs tracking-[0.16em]">{APP_CONFIG.enName}</span>
+              <span className="font-semibold text-xs tracking-[0.16em] text-muted-foreground">{APP_CONFIG.enName}</span>
             </div>
           </div>
 
@@ -81,10 +81,10 @@ export default function SetupPage() {
             <h2 className="font-semibold text-2xl tracking-tight">
               {unavailable ? "无法确认初始化状态" : "初始化管理员密码"}
             </h2>
-            <p className="text-muted-foreground text-sm">
+            <p className="text-pretty text-sm leading-relaxed text-muted-foreground">
               {unavailable
-                ? "后端或数据库暂时不可用。为避免覆盖实例上已有的密码，初始化入口已临时关闭——请恢复服务后重试。"
-                : `首次使用 ${APP_CONFIG.displayName}，请为操作员账户设置登录密码（至少 8 位）`}
+                ? "后端或数据库暂时不可用。为避免覆盖实例上已有的密码，初始化入口已临时关闭，请恢复服务后重试。"
+                : `首次使用 ${APP_CONFIG.displayName}，请设置至少 8 位的操作员登录密码`}
             </p>
           </div>
           {unavailable ? (

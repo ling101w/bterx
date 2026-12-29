@@ -819,13 +819,32 @@ export default function FindingsPage() {
     }
   }
 
-  const statCards = [
-    { label: "独立漏洞", value: stats.distinct?.total ?? stats.total, icon: BugIcon },
-    { label: "上报记录", value: stats.total, tone: "text-amber-500", icon: ClockIcon },
-    { label: "严重", value: stats.distinct?.critical ?? stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
-    { label: "高危", value: stats.distinct?.high ?? stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
-    { label: "中危", value: stats.distinct?.medium ?? stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
-    { label: "低危", value: stats.distinct?.low ?? stats.low, tone: "text-slate-500", icon: InfoIcon },
+  const distinctTotal = stats.distinct?.total ?? stats.total;
+  const severityMetrics = [
+    {
+      label: "严重",
+      value: stats.distinct?.critical ?? stats.critical,
+      activeTone: "text-rose-700 dark:text-rose-400",
+      dotClass: "bg-rose-600",
+    },
+    {
+      label: "高危",
+      value: stats.distinct?.high ?? stats.high,
+      activeTone: "text-red-700 dark:text-red-400",
+      dotClass: "bg-red-600",
+    },
+    {
+      label: "中危",
+      value: stats.distinct?.medium ?? stats.medium,
+      activeTone: "text-amber-700 dark:text-amber-400",
+      dotClass: "bg-amber-500",
+    },
+    {
+      label: "低危",
+      value: stats.distinct?.low ?? stats.low,
+      activeTone: "text-slate-700 dark:text-slate-300",
+      dotClass: "bg-slate-400",
+    },
   ];
 
   // 导出弹窗里「当前筛选」的条数:两个视图的筛选一致,只是统计口径来源不同。
@@ -890,14 +909,14 @@ export default function FindingsPage() {
   );
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">发现</h1>
-          <p className="text-muted-foreground text-sm">跨任务漏洞汇总</p>
+          <p className="mt-0.5 text-sm text-muted-foreground">跨任务漏洞汇总与归并视图</p>
         </div>
         <Tabs value={view} onValueChange={(v) => setView(v as FindingView)}>
-          <TabsList>
+          <TabsList className="h-auto flex-wrap justify-start">
             <TabsTrigger value="cases">按漏洞</TabsTrigger>
             <TabsTrigger value="flat">原始上报</TabsTrigger>
             <TabsTrigger value="grouped">按任务分组</TabsTrigger>
@@ -905,145 +924,185 @@ export default function FindingsPage() {
           </TabsList>
         </Tabs>
       </div>
-      <div className="flex flex-1 flex-col gap-4 md:gap-6">
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-          {statCards.map((stat) => {
-            const StatIcon = stat.icon;
-            return (
-              <Card key={stat.label} className="gap-1 py-4">
-                <CardHeader className="px-4">
-                  <CardDescription>{stat.label}</CardDescription>
-                  <CardTitle className={cn("flex items-center gap-2 text-2xl tabular-nums", stat.tone)}>
-                    <StatIcon className="size-5" aria-hidden="true" />
-                    {stat.value}
-                  </CardTitle>
-                </CardHeader>
-              </Card>
-            );
-          })}
-        </div>
+      <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
+        {/* 主次分明的漏洞态势概览：左核心汇总 + 右四级危级分布（0 值克制中性，有值点亮） */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <Card className="py-0 lg:col-span-5">
+            <div className="grid h-full grid-cols-2 divide-x divide-border/80">
+              <div className="flex flex-col justify-between gap-1.5 p-4">
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <BugIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>独立漏洞</span>
+                </div>
+                <div className="text-3xl font-semibold tracking-tight tabular-nums">{distinctTotal}</div>
+              </div>
+              <div className="flex flex-col justify-between gap-1.5 p-4">
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <ClockIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>上报记录</span>
+                </div>
+                <div className="text-3xl font-semibold tracking-tight text-foreground/85 tabular-nums">
+                  {stats.total}
+                </div>
+              </div>
+            </div>
+          </Card>
 
-        <div className="scrollbar-none flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto pb-1">
-          <InputGroup className="w-72 shrink-0">
-            <InputGroupInput
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="检索漏洞内容"
-              aria-label="检索漏洞内容"
-            />
-            <InputGroupAddon>
-              <SearchIcon aria-hidden="true" />
-            </InputGroupAddon>
-          </InputGroup>
-
-          <ToggleGroup
-            type="single"
-            value={severity}
-            onValueChange={(value) => value && setSeverity(value as "all" | Severity)}
-            variant="outline"
-            size="sm"
-            spacing={0}
-          >
-            {SEVERITY_FILTER_OPTIONS.map(([val, label]) => (
-              <ToggleGroupItem key={val} value={val} aria-label={`按${label}等级筛选`}>
-                {label}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-
-          <Select value={status} onValueChange={(v) => setStatus(v as "all" | FindingStatus)}>
-            <SelectTrigger size="sm" className="w-32 shrink-0">
-              <SelectValue placeholder="状态" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">全部状态</SelectItem>
-              {FINDING_STATUSES.map((st) => (
-                <SelectItem key={st} value={st}>
-                  {statusMeta("finding", st).label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <Select value={vulnclass} onValueChange={setVulnclass}>
-            <SelectTrigger size="sm" className="w-40 shrink-0">
-              <SelectValue placeholder="漏洞类型" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">全部类型</SelectItem>
-              {stats.vulnclasses.map((vc) => (
-                <SelectItem key={vc} value={vc}>
-                  {vc}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <Select value={task} onValueChange={setTask}>
-            <SelectTrigger size="sm" className="w-48 shrink-0">
-              <SelectValue placeholder="任务" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">全部任务</SelectItem>
-              <SelectItem value={UNASSIGNED_TASK}>未关联 / 任务已删除</SelectItem>
-              {(stats.tasks ?? []).map((t) => {
-                const id = String(t.id);
-                const label = t.name || t.description || `任务 #${id}（已删除）`;
+          <Card className="py-0 lg:col-span-7">
+            <div className="grid h-full grid-cols-2 divide-y divide-border/80 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+              {severityMetrics.map((m) => {
+                const hasItems = m.value > 0;
                 return (
-                  <SelectItem key={id} value={id}>
-                    <span className="flex w-full items-center gap-2">
-                      <span className="max-w-[14rem] truncate" title={label}>
-                        {label}
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-muted-foreground tabular-nums">
-                        <BugIcon className="size-3.5" aria-hidden="true" />
-                        {t.count}
-                      </span>
-                    </span>
-                  </SelectItem>
+                  <div key={m.label} className="flex flex-col justify-between gap-1.5 p-4">
+                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span
+                        className={cn("size-2 shrink-0 rounded-full", hasItems ? m.dotClass : "bg-muted-foreground/30")}
+                        aria-hidden="true"
+                      />
+                      <span>{m.label}</span>
+                    </div>
+                    <div
+                      className={cn(
+                        "text-2xl font-semibold tracking-tight tabular-nums",
+                        hasItems ? m.activeTone : "text-muted-foreground",
+                      )}
+                    >
+                      {m.value}
+                    </div>
+                  </div>
                 );
               })}
-            </SelectContent>
-          </Select>
+            </div>
+          </Card>
+        </div>
 
-          <FindingDateFilter value={dateRange} onChange={setDateRange} />
+        {/* 双层响应式筛选与操作栏：全端自然折行，零裁切 */}
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <InputGroup className="w-full sm:w-64 lg:w-72">
+              <InputGroupInput
+                type="search"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="检索漏洞标题、端点或摘要"
+                aria-label="检索漏洞内容"
+              />
+              <InputGroupAddon>
+                <SearchIcon aria-hidden="true" />
+              </InputGroupAddon>
+            </InputGroup>
 
-          <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "time")}>
-            <SelectTrigger size="sm" className="w-36 shrink-0">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="severity">按严重度</SelectItem>
-              <SelectItem value="time">按时间</SelectItem>
-            </SelectContent>
-          </Select>
-
-          <div className="ml-auto flex shrink-0 items-center gap-3">
-            {selectedIds.size > 0 && (
-              <span className="text-xs text-muted-foreground tabular-nums">已选 {selectedIds.size} 条</span>
-            )}
-            <Button
-              size="sm"
+            <ToggleGroup
+              type="single"
+              value={severity}
+              onValueChange={(value) => value && setSeverity(value as "all" | Severity)}
               variant="outline"
-              disabled={reviewing || selectedIds.size === 0}
-              onClick={async () => {
-                setReviewing(true);
-                try {
-                  await api.reviewFindingCases([...selectedIds]);
-                  toast.success("已提交整理，按任务分别执行");
-                } catch (e) {
-                  toast.error((e as Error).message);
-                } finally {
-                  setReviewing(false);
-                }
-              }}
+              size="sm"
+              spacing={0}
+              className="flex-wrap"
             >
-              {reviewing ? <Spinner /> : null}整理所选（{selectedIds.size}）
-            </Button>
-            <Button size="sm" variant="outline" onClick={openExport}>
-              <DownloadIcon /> 导出
-            </Button>
+              {SEVERITY_FILTER_OPTIONS.map(([val, label]) => (
+                <ToggleGroupItem key={val} value={val} aria-label={`按${label}等级筛选`}>
+                  {label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+
+            <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+              {selectedIds.size > 0 && (
+                <span className="text-xs text-muted-foreground tabular-nums">已选 {selectedIds.size} 条</span>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={reviewing || selectedIds.size === 0}
+                onClick={async () => {
+                  setReviewing(true);
+                  try {
+                    await api.reviewFindingCases([...selectedIds]);
+                    toast.success("已提交整理，按任务分别执行");
+                  } catch (e) {
+                    toast.error((e as Error).message);
+                  } finally {
+                    setReviewing(false);
+                  }
+                }}
+              >
+                {reviewing ? <Spinner /> : null}整理所选（{selectedIds.size}）
+              </Button>
+              <Button size="sm" variant="outline" onClick={openExport}>
+                <DownloadIcon /> 导出
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={status} onValueChange={(v) => setStatus(v as "all" | FindingStatus)}>
+              <SelectTrigger size="sm" className="w-[calc(50%-4px)] sm:w-32">
+                <SelectValue placeholder="状态" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部状态</SelectItem>
+                {FINDING_STATUSES.map((st) => (
+                  <SelectItem key={st} value={st}>
+                    {statusMeta("finding", st).label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select value={vulnclass} onValueChange={setVulnclass}>
+              <SelectTrigger size="sm" className="w-[calc(50%-4px)] sm:w-36">
+                <SelectValue placeholder="漏洞类型" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部类型</SelectItem>
+                {stats.vulnclasses.map((vc) => (
+                  <SelectItem key={vc} value={vc}>
+                    {vc}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select value={task} onValueChange={setTask}>
+              <SelectTrigger size="sm" className="w-full sm:w-44">
+                <SelectValue placeholder="任务" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部任务</SelectItem>
+                <SelectItem value={UNASSIGNED_TASK}>未关联 / 任务已删除</SelectItem>
+                {(stats.tasks ?? []).map((t) => {
+                  const id = String(t.id);
+                  const label = t.name || t.description || `任务 #${id}（已删除）`;
+                  return (
+                    <SelectItem key={id} value={id}>
+                      <span className="flex w-full items-center gap-2">
+                        <span className="max-w-[14rem] truncate" title={label}>
+                          {label}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-muted-foreground tabular-nums">
+                          <BugIcon className="size-3.5" aria-hidden="true" />
+                          {t.count}
+                        </span>
+                      </span>
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+
+            <FindingDateFilter value={dateRange} onChange={setDateRange} />
+
+            <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "time")}>
+              <SelectTrigger size="sm" className="w-32">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="severity">按严重度</SelectItem>
+                <SelectItem value="time">按时间</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
         </div>
 

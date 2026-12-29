@@ -1036,30 +1036,54 @@ export default function TasksPage() {
   );
 
   return (
-    <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-1 flex-col gap-4">
       <TaskCleanupStatus />
-      <TabsList className="mx-4 lg:mx-6">
-        <TabsTrigger value="current">当前任务</TabsTrigger>
-        <TabsTrigger value="archived">已归档</TabsTrigger>
-      </TabsList>
-      <TabsContent value="current">
-        <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
-            <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
-              <div className="relative w-full sm:max-w-xs">
-                <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold tracking-tight">任务</h1>
+          <TabsList>
+            <TabsTrigger value="current">当前任务</TabsTrigger>
+            <TabsTrigger value="archived">已归档</TabsTrigger>
+          </TabsList>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center [&>button]:w-full sm:[&>button]:w-auto">
+          <TaskColumnsSettingsDialog
+            visibleColumns={visibleColumns}
+            onChange={setVisibleColumns}
+          />
+          <ConcurrencySettingsDialog />
+          <CategoryManagementSheet
+            categories={categories}
+            tasks={tasks}
+            onChanged={refreshCategoriesAndTasks}
+            onTaskMoved={applyTaskCategoryMove}
+          />
+          <CreateTaskSheet
+            tasks={tasks}
+            categories={categories}
+            onCreated={refreshCategoriesAndTasks}
+            onCategoriesChanged={refreshCategoriesAndTasks}
+          />
+        </div>
+      </div>
+      <TabsContent value="current" className="mt-0 min-w-0">
+        <Card className="py-4">
+          <CardContent className="flex flex-col gap-4 px-0">
+            <div className="flex flex-wrap items-center gap-2 px-4">
+              <div className="relative w-full sm:w-64">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   placeholder="搜索描述 / 目标 / ID"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  className="pl-8"
+                  className="pl-9"
                 />
                 {query && (
                   <button
                     type="button"
                     onClick={() => setQuery("")}
                     aria-label="清除搜索"
-                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
+                    className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                   >
                     <XIcon className="size-4" />
                   </button>
@@ -1069,7 +1093,7 @@ export default function TasksPage() {
                 value={statusFilter}
                 onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}
               >
-                <SelectTrigger className="w-36">
+                <SelectTrigger size="sm" className="w-[calc(50%-4px)] sm:w-32">
                   <SelectValue placeholder="状态" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1084,7 +1108,7 @@ export default function TasksPage() {
                 </SelectContent>
               </Select>
               <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
+                <SelectTrigger size="sm" className="w-[calc(50%-4px)] sm:w-36">
                   <SelectValue placeholder="任务分类" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1099,104 +1123,87 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
-              <span className="text-muted-foreground text-xs tabular-nums">
-                {filtered.length}/{tasks.length} 条
+              <span className="text-xs text-muted-foreground tabular-nums sm:ml-auto">
+                共 {filtered.length} / {tasks.length} 条
               </span>
-              {selectedIds.size > 0 && (
-                <>
-                  <span className="text-xs tabular-nums">
-                    已选 {selectedIds.size} 个
-                  </span>
+            </div>
+            {selectedIds.size > 0 && (
+              <div className="flex flex-wrap items-center gap-2 border-y border-border/70 bg-muted/30 px-4 py-2">
+                <span className="text-xs font-medium tabular-nums">
+                  已选 {selectedIds.size} 个
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  取消选择
+                </Button>
+                {pausableTaskIDs.length > 0 && (
                   <Button
                     size="sm"
-                    variant="ghost"
-                    onClick={() => setSelectedIds(new Set())}
+                    variant="outline"
+                    disabled={batchControlling !== null}
+                    onClick={() =>
+                      void controlSelectedTasks("pause", pausableTaskIDs)
+                    }
                   >
-                    取消选择
+                    {batchControlling === "pause" ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <PauseIcon data-icon="inline-start" />
+                    )}
+                    暂停 {pausableTaskIDs.length}
                   </Button>
-                  {pausableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() =>
-                        void controlSelectedTasks("pause", pausableTaskIDs)
-                      }
-                    >
-                      {batchControlling === "pause" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PauseIcon data-icon="inline-start" />
-                      )}
-                      暂停 {pausableTaskIDs.length}
-                    </Button>
-                  )}
-                  {resumableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() =>
-                        void controlSelectedTasks("resume", resumableTaskIDs)
-                      }
-                    >
-                      {batchControlling === "resume" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PlayIcon data-icon="inline-start" />
-                      )}
-                      继续 {resumableTaskIDs.length}
-                    </Button>
-                  )}
-                  {archivableTaskIDs.length > 0 && (
-                    <ArchiveConfirmDialog
-                      count={archivableTaskIDs.length}
-                      onConfirm={archiveSelectedTasks}
-                      trigger={
-                        <Button size="sm" variant="outline">
-                          <ArchiveIcon data-icon="inline-start" />
-                          归档 {archivableTaskIDs.length}
-                        </Button>
-                      }
-                    />
-                  )}
-                  <MoveTasksCategoryDialog
-                    categories={categories}
-                    count={selectedIds.size}
-                    moving={movingCategory}
-                    onMove={moveSelectedTasksCategory}
+                )}
+                {resumableTaskIDs.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={batchControlling !== null}
+                    onClick={() =>
+                      void controlSelectedTasks("resume", resumableTaskIDs)
+                    }
+                  >
+                    {batchControlling === "resume" ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <PlayIcon data-icon="inline-start" />
+                    )}
+                    继续 {resumableTaskIDs.length}
+                  </Button>
+                )}
+                {archivableTaskIDs.length > 0 && (
+                  <ArchiveConfirmDialog
+                    count={archivableTaskIDs.length}
+                    onConfirm={archiveSelectedTasks}
+                    trigger={
+                      <Button size="sm" variant="outline">
+                        <ArchiveIcon data-icon="inline-start" />
+                        归档 {archivableTaskIDs.length}
+                      </Button>
+                    }
                   />
-                  <BulkDeleteTasksDialog
-                    ids={[...selectedIds]}
-                    onDelete={deleteTasks}
-                  />
-                </>
-              )}
-              <TaskColumnsSettingsDialog
-                visibleColumns={visibleColumns}
-                onChange={setVisibleColumns}
-              />
-              <ConcurrencySettingsDialog />
-              <CategoryManagementSheet
-                categories={categories}
-                tasks={tasks}
-                onChanged={refreshCategoriesAndTasks}
-                onTaskMoved={applyTaskCategoryMove}
-              />
-              <CreateTaskSheet
-                tasks={tasks}
-                categories={categories}
-                onCreated={refreshCategoriesAndTasks}
-                onCategoriesChanged={refreshCategoriesAndTasks}
-              />
-            </div>
+                )}
+                <MoveTasksCategoryDialog
+                  categories={categories}
+                  count={selectedIds.size}
+                  moving={movingCategory}
+                  onMove={moveSelectedTasksCategory}
+                />
+                <BulkDeleteTasksDialog
+                  ids={[...selectedIds]}
+                  onDelete={deleteTasks}
+                />
+              </div>
+            )}
 
             {tasks.length === 0 ? (
-              <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
+              <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-16 text-sm text-muted-foreground">
                 暂无任务，点击右上角「新建任务」开始。
               </div>
             ) : filtered.length === 0 ? (
-              <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
+              <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-16 text-sm text-muted-foreground">
                 没有匹配的任务。
               </div>
             ) : (

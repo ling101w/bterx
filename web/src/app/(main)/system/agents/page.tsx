@@ -62,34 +62,38 @@ function AgentGridCard({
     }
   }
   return (
-    <div className="hover:border-primary/50 group relative flex flex-col gap-2 rounded-lg border p-4 transition-colors">
-      <button type="button" onClick={onOpen} className="flex flex-col gap-2 text-left">
-        <div className="flex flex-wrap items-center gap-2">
-          <Bot className="text-muted-foreground size-4" />
-          <span className="text-sm font-medium">{agent.name}</span>
-          <span className="text-muted-foreground font-mono text-xs">{agent.key}</span>
-          {agent.builtin ? (
-            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-              内置
-            </Badge>
-          ) : (
-            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-              自定义
-            </Badge>
-          )}
-          {!agent.enabled && (
-            <Badge variant="outline" className="text-destructive px-1.5 py-0 text-[10px]">
-              已停用
-            </Badge>
-          )}
+    <div className="group relative flex min-w-0 flex-col gap-3 rounded-xl border border-border/90 bg-card p-4 shadow-[0_1px_2px_rgba(24,24,27,0.03)] transition-colors hover:border-foreground/30">
+      <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 flex-col gap-2.5 text-left">
+        <div className="flex min-w-0 items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Bot className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate text-sm font-medium text-foreground">{agent.name}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {agent.builtin ? (
+              <Badge variant="secondary" className="px-1.5 py-0 text-[11px]">
+                内置
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
+                自定义
+              </Badge>
+            )}
+            {!agent.enabled && (
+              <Badge variant="outline" className="border-destructive/30 px-1.5 py-0 text-[11px] text-destructive">
+                已停用
+              </Badge>
+            )}
+          </div>
         </div>
-        <p className="text-muted-foreground line-clamp-2 min-h-8 text-xs">
+        <div className="truncate font-mono text-xs text-muted-foreground">{agent.key}</div>
+        <p className="line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-muted-foreground">
           {agent.description || "（无描述）"}
         </p>
-        <div className="text-muted-foreground flex flex-wrap gap-1.5 text-[10px]">
-          <span className="rounded border px-1.5 py-0.5">MCP {agent.mcp_count ?? 0}</span>
-          <span className="rounded border px-1.5 py-0.5">Skill {agent.skill_count ?? 0}</span>
-          <span className="rounded border px-1.5 py-0.5">工具 {agent.tool_count ?? 0}</span>
+        <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/60 pt-2.5 text-xs text-muted-foreground tabular-nums">
+          <span>MCP <span className="font-medium text-foreground">{agent.mcp_count ?? 0}</span></span>
+          <span>Skill <span className="font-medium text-foreground">{agent.skill_count ?? 0}</span></span>
+          <span>工具 <span className="font-medium text-foreground">{agent.tool_count ?? 0}</span></span>
         </div>
       </button>
       {!agent.builtin && (
@@ -220,12 +224,15 @@ export default function AgentsPage() {
   const editing = agents.find((a) => a.key === editKey) ?? null;
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div className="flex items-start justify-between gap-3">
+    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Agent</h1>
-          <p className="text-muted-foreground text-sm">
-            内置 Agent 的提示词/配置，以及自定义会话 Agent 的创建与管理
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight">Agent</h1>
+            <span className="text-xs text-muted-foreground tabular-nums">共 {agents.length} 个</span>
+          </div>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            内置 Agent 提示词与配置，以及自定义会话 Agent 管理
           </p>
         </div>
         <CreateAgentDialog
@@ -236,28 +243,20 @@ export default function AgentsPage() {
         />
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Agent 清单</CardTitle>
-          <CardDescription>共 {agents.length} 个</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {agents.length === 0 ? (
-            <p className="text-muted-foreground py-6 text-center text-sm">（暂无 Agent）</p>
-          ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {agents.map((a) => (
-                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      {agents.length === 0 ? (
+        <Card className="py-12 text-center text-sm text-muted-foreground">暂无 Agent</Card>
+      ) : (
+        <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
+          {agents.map((a) => (
+            <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
+          ))}
+        </div>
+      )}
 
       <Sheet open={!!editing} onOpenChange={(o) => !o && setEditKey(null)}>
         <SheetContent
           side="right"
-          className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw]"
+          className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl data-[side=right]:lg:max-w-[45vw]"
         >
           {editing && (
             <>

@@ -27,13 +27,13 @@ function SidebarBrandHeader() {
   const { toggleSidebar } = useSidebar();
 
   return (
-    <SidebarHeader className="border-sidebar-border/80 border-b px-3 py-3 group-data-[collapsible=icon]:px-2">
+    <SidebarHeader className="flex h-12 justify-center border-sidebar-border/80 border-b px-3 py-0 group-data-[collapsible=icon]:px-2">
       <SidebarMenu>
         <SidebarMenuItem className="flex items-center justify-between gap-1">
           <SidebarMenuButton
             asChild
             size="lg"
-            className="h-9 flex-1 px-1.5 hover:bg-transparent active:bg-transparent group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
+            className="h-8 flex-1 px-1.5 hover:bg-transparent active:bg-transparent group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
           >
             <Link prefetch={false} href="/function/tasks" className="flex items-center gap-2.5">
               <ZhixuLogo size={26} className="size-[26px]! shrink-0" />
@@ -90,10 +90,10 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   return (
     <Sidebar {...props} variant={variant} collapsible={collapsible}>
       <SidebarBrandHeader />
-      <SidebarContent className="gap-1 px-1.5 py-2 group-data-[collapsible=icon]:px-0">
+      <SidebarContent className="gap-1 px-2 py-1.5 group-data-[collapsible=icon]:px-0">
         <NavMain items={sidebarItems} />
       </SidebarContent>
-      <SidebarFooter className="border-sidebar-border/80 border-t px-2.5 py-2.5 group-data-[collapsible=icon]:px-2">
+      <SidebarFooter className="border-sidebar-border/80 border-t px-3 py-2 group-data-[collapsible=icon]:px-2">
         <NavUser user={currentUser} />
       </SidebarFooter>
     </Sidebar>

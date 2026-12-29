@@ -74,9 +74,9 @@ function fmtTokens(n: number): string {
 // JudgeStat 是一块统计数字(标签 + 数值)。
 function JudgeStat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border bg-muted/20 px-3 py-2">
-      <div className="text-[10px] text-muted-foreground">{label}</div>
-      <div className="mt-0.5 text-lg font-semibold tabular-nums">{value}</div>
+    <div className="py-1">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="mt-0.5 text-xl font-semibold tabular-nums">{value}</div>
     </div>
   );
 }
@@ -85,7 +85,7 @@ function JudgeStat({ label, value }: { label: string; value: string }) {
 function JudgeSparkbars({ daily }: { daily: JudgeDayUsage[] }) {
   const max = Math.max(1, ...daily.map((d) => d.input_tokens + d.output_tokens));
   return (
-    <div className="flex h-16 items-end gap-0.5">
+    <div className="flex h-16 items-end gap-1">
       {daily.map((d) => {
         const total = d.input_tokens + d.output_tokens;
         const h = Math.max(2, Math.round((total / max) * 100));
@@ -93,7 +93,7 @@ function JudgeSparkbars({ daily }: { daily: JudgeDayUsage[] }) {
           <div
             key={d.date}
             title={`${d.date} · ${d.calls} 次 · ${fmtTokens(total)} tokens`}
-            className="min-w-[2px] flex-1 rounded-sm bg-violet-500/60 hover:bg-violet-500"
+            className="min-w-[2px] flex-1 rounded-sm bg-[#c84b31]/70 hover:bg-[#c84b31]"
             style={{ height: `${h}%` }}
           />
         );
@@ -362,17 +362,17 @@ function JudgeCard() {
     <div className="space-y-4">
       {/* 启用开关 —— 独立高亮条 */}
       <div
-        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
-          cfg.enabled ? "border-violet-400/50 bg-violet-50/40 dark:bg-violet-950/20" : "bg-muted/40"
+        className={`flex flex-col justify-between gap-3 rounded-xl border px-4 py-3 sm:flex-row sm:items-center ${
+          cfg.enabled ? "border-[#c84b31]/35 bg-[#c84b31]/[0.04] dark:bg-[#c84b31]/10" : "border-border/90 bg-card"
         }`}
       >
-        <div className="flex items-center gap-2.5">
-          <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
+        <div className="flex items-start gap-3">
+          <BotIcon className={`mt-0.5 size-5 shrink-0 ${cfg.enabled ? "text-[#c84b31]" : "text-muted-foreground"}`} />
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
+              <p className="text-sm font-medium leading-tight">模型兜底审批</p>
               {dualLayerActive && selectedSecondary && (
-                <Badge variant="outline" className="border-violet-400/60 bg-violet-100/60 text-[11px] text-violet-800 dark:bg-violet-950/60 dark:text-violet-200">
+                <Badge variant="outline" className="border-[#c84b31]/35 bg-[#c84b31]/10 text-xs text-[#a83b24] dark:text-[#e87860]">
                   双层审核：Jev 初筛 → {selectedSecondary.name}
                 </Badge>
               )}
@@ -803,14 +803,13 @@ export default function InterceptPage() {
   // ---- render ----
 
   return (
-    <div className="flex flex-1 flex-col gap-5 p-6">
-
+    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
       {/* ---- header ---- */}
-      <div className="flex items-center gap-2.5">
-        <ShieldAlertIcon className="h-5 w-5 shrink-0" />
+      <div className="flex items-start gap-2.5">
+        <ShieldAlertIcon className="mt-1 size-5 shrink-0 text-muted-foreground" />
         <div>
-          <h1 className="text-lg font-semibold leading-tight">命令拦截</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
+          <h1 className="text-xl font-semibold tracking-tight">命令拦截</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">
             工具执行前先按拦截规则匹配；未命中的命令可交由模型兜底判定
           </p>
         </div>
@@ -818,139 +817,195 @@ export default function InterceptPage() {
 
       {/* ---- 拦截范围信息条（规则匹配与模型兜底共用：不在范围内的工具两者都不介入）---- */}
       <div
-        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
+        className={`flex flex-col gap-3 rounded-xl border px-4 py-3 sm:flex-row sm:items-center sm:justify-between ${
           scopeTools.length === 0
-            ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20"
-            : "bg-muted/40"
+            ? "border-amber-500/40 bg-amber-500/[0.06]"
+            : "border-border/90 bg-card shadow-[0_1px_2px_rgba(24,24,27,0.03)]"
         }`}
       >
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <ListFilterIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <span className="shrink-0 font-medium">拦截范围</span>
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="flex shrink-0 items-center gap-2 text-sm">
+            <ListFilterIcon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="font-medium">拦截范围</span>
+            {scopeTools.length > 0 && (
+              <Badge variant="secondary" className="shrink-0 tabular-nums">
+                {scopeTools.length} 个工具
+              </Badge>
+            )}
+          </div>
           {scopeTools.length === 0 ? (
-            <span className="text-amber-700 dark:text-amber-500">
+            <span className="text-xs text-amber-700 dark:text-amber-400">
               未启用任何工具 — 拦截规则与模型兜底均不会生效
             </span>
           ) : (
-            <>
-              <Badge variant="secondary" className="shrink-0">{scopeTools.length} 个工具</Badge>
-              <span className="truncate text-muted-foreground" title={scopeTools.join("、")}>
-                {scopeTools.join("、")}
-              </span>
-            </>
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground" title={scopeTools.join("、")}>
+              {scopeTools.slice(0, 6).map((t) => (
+                <code key={t} className="rounded-sm bg-muted/80 px-1.5 py-0.5 font-mono text-xs text-foreground/80">
+                  {t}
+                </code>
+              ))}
+              {scopeTools.length > 6 && (
+                <span className="text-xs text-muted-foreground tabular-nums">+{scopeTools.length - 6} 项</span>
+              )}
+            </div>
           )}
         </div>
         <Button
           variant={scopeTools.length === 0 ? "default" : "outline"}
           size="sm"
-          className="shrink-0"
+          className="w-full shrink-0 sm:w-auto"
           onClick={openScope}
         >
-          <ListFilterIcon className="h-4 w-4" />
+          <ListFilterIcon className="size-3.5" />
           调整范围
         </Button>
       </div>
 
-      <Tabs defaultValue="rules" className="flex-1">
+      <Tabs defaultValue="rules" className="min-w-0 flex-1 gap-4">
         <TabsList>
           <TabsTrigger value="rules">拦截规则</TabsTrigger>
           <TabsTrigger value="judge">模型配置</TabsTrigger>
         </TabsList>
 
         {/* ---- tab: 拦截规则 ---- */}
-        <TabsContent value="rules" className="mt-4 flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-3">
+        <TabsContent value="rules" className="mt-0 flex min-w-0 flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">
               按优先级（数字越大越先）逐条匹配，首条命中的规则生效
             </p>
             <Button onClick={openNew} size="sm" className="shrink-0">
-              <PlusIcon className="h-4 w-4" />
+              <PlusIcon className="size-3.5" />
               新建规则
             </Button>
           </div>
 
-          <Card>
-            <CardContent className="p-0">
           {loading ? (
-            <p className="p-6 text-sm text-muted-foreground">加载中…</p>
+            <Card className="p-6 text-sm text-muted-foreground">加载中…</Card>
           ) : rules.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
-              <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
-              <p className="text-sm text-muted-foreground">暂无规则</p>
+            <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+              <ShieldAlertIcon className="size-8 text-muted-foreground/40" />
+              <p className="text-sm text-muted-foreground">暂无拦截规则</p>
               <Button size="sm" variant="outline" onClick={openNew}>
-                <PlusIcon className="h-4 w-4" />
+                <PlusIcon className="size-3.5" />
                 新建第一条规则
               </Button>
-            </div>
+            </Card>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-[72px]">优先级</TableHead>
-                  <TableHead>名称</TableHead>
-                  <TableHead className="w-[90px]">目标</TableHead>
-                  <TableHead className="w-[80px]">类型</TableHead>
-                  <TableHead>模式</TableHead>
-                  <TableHead className="w-[72px]">策略</TableHead>
-                  <TableHead className="w-[64px] text-center">启用</TableHead>
-                  <TableHead className="w-[80px]" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+            <>
+              {/* 手机单列 / 平板双列：结构化规则卡片，彻底杜绝 <1024px 表格溢出 */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:hidden">
                 {rules.map((rule) => (
-                  <TableRow key={rule.id} className={!rule.enabled ? "opacity-40" : ""}>
-                    <TableCell>
-                      <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
-                    </TableCell>
-                    <TableCell className="font-medium text-sm">{rule.name}</TableCell>
-                    <TableCell>
-                      <span className="text-xs text-muted-foreground">
-                        {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      <span className="text-xs text-muted-foreground">
-                        {rule.match_type === "regex" ? "正则" : "字符串"}
-                      </span>
-                    </TableCell>
-                    <TableCell className="max-w-[220px]">
-                      <code className="block truncate rounded bg-muted px-1.5 py-0.5 text-xs font-mono">
-                        {rule.pattern}
-                      </code>
-                    </TableCell>
-                    <TableCell>
+                  <Card key={rule.id} className={`gap-3 p-4 ${!rule.enabled ? "opacity-55" : ""}`}>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium" title={rule.name}>{rule.name}</div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <span className="font-mono tabular-nums">优先级 {rule.priority}</span>
+                          <span>·</span>
+                          <span>{rule.match_target === "tool_name" ? "工具名" : "输入内容"}</span>
+                          <span>·</span>
+                          <span>{rule.match_type === "regex" ? "正则" : "字符串"}</span>
+                        </div>
+                      </div>
+                      <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
+                    </div>
+                    <code className="block whitespace-pre-wrap break-all rounded-md bg-muted/70 px-2.5 py-1.5 font-mono text-xs leading-relaxed text-foreground">
+                      {rule.pattern}
+                    </code>
+                    <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
                       <ActionBadge action={rule.action} />
-                    </TableCell>
-                    <TableCell className="text-center">
-                      <Switch
-                        checked={rule.enabled}
-                        onCheckedChange={() => handleToggle(rule)}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center justify-end gap-0.5">
-                        <Button
-                          size="icon" variant="ghost" className="h-7 w-7"
-                          onClick={() => openEdit(rule)}
-                        >
-                          <PencilIcon className="h-3.5 w-3.5" />
+                      <div className="flex items-center gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => openEdit(rule)}>
+                          <PencilIcon className="size-3.5" /> 编辑
                         </Button>
                         <Button
-                          size="icon" variant="ghost"
-                          className="h-7 w-7 text-destructive hover:text-destructive"
+                          size="sm"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
                           onClick={() => handleDelete(rule.id)}
                         >
-                          <Trash2Icon className="h-3.5 w-3.5" />
+                          <Trash2Icon className="size-3.5" /> 删除
                         </Button>
                       </div>
-                    </TableCell>
-                  </TableRow>
+                    </div>
+                  </Card>
                 ))}
-              </TableBody>
-            </Table>
+              </div>
+
+              {/* 桌面端（>=1024px）：带横向滚动保护的表格 */}
+              <Card className="hidden gap-0 overflow-hidden py-0 lg:block">
+                <CardContent className="overflow-x-auto p-0">
+                  <Table className="min-w-[720px]">
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead className="w-[72px]">优先级</TableHead>
+                        <TableHead>名称</TableHead>
+                        <TableHead className="w-[90px]">目标</TableHead>
+                        <TableHead className="w-[80px]">类型</TableHead>
+                        <TableHead>模式</TableHead>
+                        <TableHead className="w-[76px]">策略</TableHead>
+                        <TableHead className="w-[68px] text-center">启用</TableHead>
+                        <TableHead className="w-[84px]" />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rules.map((rule) => (
+                        <TableRow key={rule.id} className={!rule.enabled ? "opacity-50" : ""}>
+                          <TableCell>
+                            <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
+                          </TableCell>
+                          <TableCell className="text-sm font-medium">{rule.name}</TableCell>
+                          <TableCell>
+                            <span className="text-xs text-muted-foreground">
+                              {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
+                            </span>
+                          </TableCell>
+                          <TableCell>
+                            <span className="text-xs text-muted-foreground">
+                              {rule.match_type === "regex" ? "正则" : "字符串"}
+                            </span>
+                          </TableCell>
+                          <TableCell className="max-w-[220px]">
+                            <code className="block truncate rounded-sm bg-muted px-2 py-0.5 font-mono text-xs">
+                              {rule.pattern}
+                            </code>
+                          </TableCell>
+                          <TableCell>
+                            <ActionBadge action={rule.action} />
+                          </TableCell>
+                          <TableCell className="text-center">
+                            <Switch
+                              checked={rule.enabled}
+                              onCheckedChange={() => handleToggle(rule)}
+                            />
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                size="icon-sm" variant="ghost"
+                                onClick={() => openEdit(rule)}
+                                aria-label={`编辑规则 ${rule.name}`}
+                              >
+                                <PencilIcon className="size-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm" variant="ghost"
+                                className="text-destructive hover:text-destructive"
+                                onClick={() => handleDelete(rule.id)}
+                                aria-label={`删除规则 ${rule.name}`}
+                              >
+                                <Trash2Icon className="size-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            </>
           )}
-            </CardContent>
-          </Card>
         </TabsContent>
 
         {/* ---- tab: 模型配置 ---- */}

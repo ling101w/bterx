@@ -739,32 +739,35 @@ export default function SystemSettingsPage() {
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">系统配置</h1>
-        <p className="text-muted-foreground text-sm">全局运行时开关</p>
-        <div className="relative mt-4 max-w-xl">
-          <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
+    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">系统配置</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">全局运行时参数与安全开关</p>
+        </div>
+        <div className="relative w-full sm:w-80 lg:w-96">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={settingQuery}
             onChange={(event) => setSettingQuery(event.target.value)}
-            placeholder="搜索设置，例如：截图、OPSEC、代理、流量"
+            placeholder="搜索设置项（如代理、流量、并发）"
             className="pl-9"
             aria-label="搜索系统设置"
           />
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row lg:items-start">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 lg:flex-row lg:items-start lg:gap-6">
         <aside className="shrink-0 lg:sticky lg:top-4 lg:w-64">
-          <div className="rounded-xl border bg-card/60 p-2 shadow-sm">
-            <div className="px-3 pb-2 pt-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+          <div className="rounded-xl border border-border/90 bg-card p-2 shadow-[0_1px_2px_rgba(24,24,27,0.03)]">
+            <div className="px-2.5 pt-1.5 pb-2 text-xs font-medium text-muted-foreground">
               配置目录
             </div>
-            <nav className="flex gap-1 overflow-x-auto lg:flex-col" aria-label="系统配置分类">
-              {settingCategories.map((category) => {
+            <nav className="grid grid-cols-2 gap-1 sm:grid-cols-5 lg:flex lg:flex-col" aria-label="系统配置分类">
+              {settingCategories.map((category, idx) => {
                 const Icon = category.icon;
                 const active = !settingQuery.trim() && activeCategory === category.id;
+                const isLastOdd = idx === settingCategories.length - 1 && settingCategories.length % 2 === 1;
                 return (
                   <button
                     key={category.id}
@@ -773,16 +776,18 @@ export default function SystemSettingsPage() {
                       setActiveCategory(category.id);
                       setSettingQuery("");
                     }}
-                    className={`group flex min-w-max items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors lg:min-w-0 ${
-                      active ? "bg-primary text-primary-foreground shadow-sm" : "hover:bg-muted"
+                    className={`group flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors sm:justify-center lg:justify-start lg:gap-2.5 lg:px-3 lg:py-2.5 ${
+                      isLastOdd ? "col-span-2 sm:col-span-1" : ""
+                    } ${
+                      active
+                        ? "bg-sidebar-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                     }`}
                   >
-                    <Icon className="size-4 shrink-0" />
-                    <span className="min-w-0">
-                      <span className="block text-sm font-medium">{category.label}</span>
-                      <span
-                        className={`hidden truncate text-xs lg:block ${active ? "text-primary-foreground/75" : "text-muted-foreground"}`}
-                      >
+                    <Icon className={`size-4 shrink-0 ${active ? "text-[#c84b31]" : "text-muted-foreground"}`} />
+                    <span className="min-w-0 lg:flex-1">
+                      <span className="block truncate text-xs font-medium lg:text-sm">{category.label}</span>
+                      <span className="hidden truncate text-xs text-muted-foreground lg:block">
                         {category.hint}
                       </span>
                     </span>
@@ -793,13 +798,13 @@ export default function SystemSettingsPage() {
           </div>
         </aside>
 
-        <main className="min-w-0 flex-1">
+        <section className="min-w-0 flex-1" aria-label="配置明细">
           <div className="mb-3 flex items-center justify-between gap-3 px-1">
             <div>
-              <h2 className="text-base font-semibold">
+              <h2 className="text-base font-medium tracking-tight">
                 {settingQuery.trim() ? "搜索结果" : settingCategories.find((item) => item.id === activeCategory)?.label}
               </h2>
-              <p className="text-muted-foreground text-xs">
+              <p className="text-xs text-muted-foreground">
                 {settingQuery.trim()
                   ? `匹配“${settingQuery.trim()}”的设置项`
                   : settingCategories.find((item) => item.id === activeCategory)?.hint}
@@ -812,7 +817,7 @@ export default function SystemSettingsPage() {
             ) : null}
           </div>
 
-          <div className="flex flex-col divide-y rounded-xl border bg-card/30 px-3 [&>[data-slot=card]]:mb-0 [&>[data-slot=card]]:rounded-none [&>[data-slot=card]]:bg-transparent [&>[data-slot=card]]:py-4 [&>[data-slot=card]]:ring-0">
+          <div className="flex flex-col divide-y rounded-xl border border-border/90 bg-card px-4 shadow-[0_1px_2px_rgba(24,24,27,0.03)] [&>[data-slot=card]]:mb-0 [&>[data-slot=card]]:rounded-none [&>[data-slot=card]]:border-0 [&>[data-slot=card]]:bg-transparent [&>[data-slot=card]]:py-4 [&>[data-slot=card]]:shadow-none">
             {/* (self-update card removed in v2.8.7) */}
             {isSettingVisible("system", "基础认证 登录 用户名 密码") ? <BasicAuthCard /> : null}
 
@@ -2164,7 +2169,7 @@ export default function SystemSettingsPage() {
               </CardContent>
             </Card>
           </div>
-        </main>
+        </section>
       </div>
     </div>
   );
