@@ -18,6 +18,7 @@ import (
 	"zhixu/agent"
 	"zhixu/db"
 	"zhixu/intercept"
+	"zhixu/llmrec"
 	"zhixu/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -552,7 +553,18 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
 func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
+	s.runConversationSyncWithTask(c, msg, busyKey, 0)
+}
+
+func (s *Server) runConversationSyncWithTask(c *db.Conversation, msg, busyKey string, taskID int64) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	if taskID > 0 {
+		tid := strconv.FormatInt(taskID, 10)
+		ctx = llmrec.WithTaskID(ctx, tid)
+		if t := s.m.ResolveTask(tid); t != nil && t.Store != nil {
+			ctx = llmrec.WithExplorationID(ctx, t.Store.ID())
+		}
+	}
 	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
@@ -991,7 +1003,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	s.runConversationSyncWithTask(c, msg, busyKey, item.taskID)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

@@ -18,6 +18,29 @@ import (
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+type expIDContextKey struct{}
+
+// WithExplorationID attaches an explicit exploration id when the transcript
+// session id does not follow the "exp<N>-<role>" pattern (e.g. "conv-<id>"
+// triggered conversations or standalone verifier calls).
+func WithExplorationID(ctx context.Context, expID int64) context.Context {
+	if expID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, expIDContextKey{}, expID)
+}
+
+// ExplorationIDFrom returns the explicit exploration id attached to ctx, or 0.
+func ExplorationIDFrom(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	expID, _ := ctx.Value(expIDContextKey{}).(int64)
+	if expID <= 0 {
+		return 0
+	}
+	return expID
+}
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -87,7 +110,15 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 
 // parseSession extracts task id and worker role from session strings like
 // "exp1-worker-i3" → ("1", "worker") or "exp2-planner" → ("2", "planner").
+// For non-exploration sessions ("conv-<id>", "conntest-<id>"), it returns a
+// fallback lane so usage rows never silently fall into worker="".
 func parseSession(s string) (taskID, worker string) {
+	if strings.HasPrefix(s, "conv-") {
+		return "", "chat"
+	}
+	if strings.HasPrefix(s, "conntest-") {
+		return "", "conntest"
+	}
 	// format: exp<N>-<role>[-suffix]
 	if !strings.HasPrefix(s, "exp") {
 		return "", ""
@@ -127,7 +158,10 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	if ov := workerFrom(ctx); ov != "" {
 		worker = ov
 	}
-	expID := db.ParseExpID(parsedID)
+	expID := ExplorationIDFrom(ctx)
+	if expID == 0 {
+		expID = db.ParseExpID(parsedID)
+	}
 	taskID := TaskIDFrom(ctx)
 	if taskID == "" {
 		// Backward compatibility for non-task callers. For task calls, the task
@@ -227,7 +261,10 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if ov := workerFrom(ctx); ov != "" {
 		worker = ov
 	}
-	expID := db.ParseExpID(parsedID)
+	expID := ExplorationIDFrom(ctx)
+	if expID == 0 {
+		expID = db.ParseExpID(parsedID)
+	}
 	taskID := TaskIDFrom(ctx)
 	if taskID == "" {
 		taskID = parsedID

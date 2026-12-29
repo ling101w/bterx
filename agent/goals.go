@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"zhixu/db"
+	"zhixu/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
@@ -172,6 +174,11 @@ func DecomposeGoalsDetailed(ctx context.Context, prov llm.Provider, dataDir, goa
 	// planner/worker 不冲突，能被 llmrec.parseSession 正确归因。
 	if ts != nil {
 		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-goals", ts.ID()))
+		ctx = llmrec.WithExplorationID(ctx, ts.ID())
+	}
+	ctx = llmrec.WithWorker(ctx, "goals")
+	if taskID > 0 {
+		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
 	}
 	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
 	// each goal under the task root. This is the catalog's real set_goals tool, so a

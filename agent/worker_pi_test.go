@@ -282,6 +282,7 @@ for line in sys.stdin:
 		usageCalls int
 		gotIn      int
 		gotOut     int
+		gotCache   int
 		gotModel   string
 	)
 	w.SetUsageRecorder(func(taskID, expID int64, worker, model, profileName string, latencyMs, inTok, outTok, cacheRead, cacheWrite int, status string) {
@@ -290,6 +291,7 @@ for line in sys.stdin:
 		usageCalls++
 		gotIn += inTok
 		gotOut += outTok
+		gotCache += cacheRead
 		gotModel = model
 	})
 
@@ -322,8 +324,10 @@ for line in sys.stdin:
 	if !bridgeHit {
 		t.Fatalf("expected Go bridge tool to be invoked by pi subprocess")
 	}
-	if usageCalls != 1 || gotIn != 1200 || gotOut != 150 || gotModel != "deepseek-v4.1-flash" {
-		t.Fatalf("unexpected usage recording: calls=%d in=%d out=%d model=%q", usageCalls, gotIn, gotOut, gotModel)
+	// pi-ai reports exclusive input (1200) + cacheRead (400); worker_pi normalizes
+	// InputTokens to canonical total input (1200 + 400 = 1600) so CacheRead ⊆ InputTokens.
+	if usageCalls != 1 || gotIn != 1600 || gotOut != 150 || gotCache != 400 || gotModel != "deepseek-v4.1-flash" {
+		t.Fatalf("unexpected usage recording: calls=%d in=%d out=%d cache=%d model=%q", usageCalls, gotIn, gotOut, gotCache, gotModel)
 	}
 	// Ephemeral models.json (containing API key) must be removed after exit.
 	if _, statErr := os.Stat(filepath.Join(runDir, ".pi-agent", "models.json")); !os.IsNotExist(statErr) {

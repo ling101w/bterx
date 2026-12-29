@@ -46,8 +46,33 @@ func TestParseSessionFallbackIsExplorationScoped(t *testing.T) {
 	if taskID != "12" || worker != "worker" {
 		t.Fatalf("parseSession()=(%q,%q)", taskID, worker)
 	}
+	if taskID, worker := parseSession("conv-1734"); taskID != "" || worker != "chat" {
+		t.Fatalf("conv fallback parseSession()=(%q,%q), want (\"\",\"chat\")", taskID, worker)
+	}
+	if taskID, worker := parseSession("conntest-abc"); taskID != "" || worker != "conntest" {
+		t.Fatalf("conntest fallback parseSession()=(%q,%q), want (\"\",\"conntest\")", taskID, worker)
+	}
 	if taskID, worker := parseSession("not-a-task"); taskID != "" || worker != "" {
 		t.Fatalf("unexpected non-session parse: (%q,%q)", taskID, worker)
+	}
+}
+
+func TestExplorationIDAndWorkerOverrideOnConvSession(t *testing.T) {
+	ctx := transcript.WithSessionID(context.Background(), "conv-1734")
+	ctx = WithWorker(ctx, "reporter")
+	ctx = WithTaskID(ctx, "169")
+	ctx = WithExplorationID(ctx, 169)
+	if got := ExplorationIDFrom(ctx); got != 169 {
+		t.Fatalf("ExplorationIDFrom()=%d want 169", got)
+	}
+	if got := TaskIDFrom(ctx); got != "169" {
+		t.Fatalf("TaskIDFrom()=%q want 169", got)
+	}
+	if got := workerFrom(ctx); got != "reporter" {
+		t.Fatalf("workerFrom()=%q want reporter", got)
+	}
+	if got := ExplorationIDFrom(WithExplorationID(ctx, 0)); got != 169 {
+		t.Fatalf("zero expID should preserve parent context, got %d", got)
 	}
 }
 
@@ -92,6 +117,9 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pg.Close()
+	if err := pg.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
 	for _, early := range []bool{false, true} {
 		profile := "btw-metering-" + uuid.NewString()
 		ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))

@@ -15,12 +15,14 @@ import (
 	"zhixu/agent"
 	"zhixu/db"
 	"zhixu/evidence"
+	"zhixu/llmrec"
 	"zhixu/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 const (
@@ -349,6 +351,15 @@ func (s *Server) runSemanticFindingVerifier(ctx context.Context, taskID int64, f
 	}
 	vctx, cancel := context.WithTimeout(ctx, findingVerifierTimeout)
 	defer cancel()
+	vctx = llmrec.WithWorker(vctx, "verifier")
+	if taskID > 0 {
+		tid := strconv.FormatInt(taskID, 10)
+		vctx = llmrec.WithTaskID(vctx, tid)
+		if t := s.m.ResolveTask(tid); t != nil && t.Store != nil {
+			vctx = llmrec.WithExplorationID(vctx, t.Store.ID())
+			vctx = transcript.WithSessionID(vctx, fmt.Sprintf("exp%d-verifier-f%d", t.Store.ID(), f.ID))
+		}
+	}
 
 	var tools []actool.CoreTool
 	if s.m.traffic != nil {

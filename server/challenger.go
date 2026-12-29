@@ -9,7 +9,9 @@ import (
 
 	"zhixu/agent"
 	"zhixu/db"
+	"zhixu/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 const (
@@ -110,7 +112,11 @@ func (e *Engine) runChallengerOnce(ctx context.Context, t *Task, provFn func() (
 		Model:    model,
 		WorkDir:  workDir,
 	}
-	res, runErr := ch.Run(ctx, taskIDInt, as, t.Store, report, func(a db.Activity) {
+	chCtx := llmrec.WithTaskID(llmrec.WithWorker(ctx, "challenger"), t.ID)
+	if t.Store != nil {
+		chCtx = llmrec.WithExplorationID(transcript.WithSessionID(chCtx, fmt.Sprintf("exp%d-challenger", t.Store.ID())), t.Store.ID())
+	}
+	res, runErr := ch.Run(chCtx, taskIDInt, as, t.Store, report, func(a db.Activity) {
 		if !e.IsDeleting(t.ID) {
 			e.emitActivity(t, a)
 		}

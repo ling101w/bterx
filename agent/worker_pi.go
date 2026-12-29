@@ -2708,10 +2708,14 @@ func (w *Worker) executeWithPiSummary(
 						}
 						var inT, outT, crT, cwT int
 						if ev.Message.Usage != nil {
-							inT = ev.Message.Usage.Input
-							outT = ev.Message.Usage.Output
+							// Normalize pi-ai's exclusive usage.input (uncached only)
+							// to the canonical total-input contract shared by norma/llm
+							// and the WebUI (InputTokens = uncached + cacheRead + cacheWrite,
+							// CacheReadTokens ⊆ InputTokens).
 							crT = ev.Message.Usage.CacheRead
 							cwT = ev.Message.Usage.CacheWrite
+							inT = ev.Message.Usage.Input + crT + cwT
+							outT = ev.Message.Usage.Output
 							totIn += inT
 							totOut += outT
 							totCacheRead += crT

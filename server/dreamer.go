@@ -13,7 +13,9 @@ import (
 
 	"zhixu/agent"
 	"zhixu/db"
+	"zhixu/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 const (
@@ -188,7 +190,11 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 	if len(snap.Sources) == 0 {
 		return
 	}
-	review, _, err := (agent.Dreamer{Enabled: true, Provider: prov}).Reflect(ctx, snap)
+	reflectCtx := llmrec.WithTaskID(llmrec.WithWorker(ctx, "dreamer"), t.ID)
+	if t.Store != nil {
+		reflectCtx = llmrec.WithExplorationID(transcript.WithSessionID(reflectCtx, fmt.Sprintf("exp%d-dreamer", t.Store.ID())), t.Store.ID())
+	}
+	review, _, err := (agent.Dreamer{Enabled: true, Provider: prov}).Reflect(reflectCtx, snap)
 	if e.IsDeleting(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 		return
 	}
