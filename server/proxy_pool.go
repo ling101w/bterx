@@ -538,10 +538,13 @@ func (s *Server) proxyPoolTickLocked(forceHealth bool) proxyPoolTickOutcome {
 	s.m.proxyPool.mu.Lock()
 	healthDue := s.m.proxyPool.lastHealth.IsZero() || now.Sub(s.m.proxyPool.lastHealth) >= healthInterval
 	if !healthDue {
-		// A cooling member becomes probe-eligible at its own cooldown deadline;
-		// do not make it wait for the next full health-check interval.
+		// A cooling member becomes probe-eligible at its own cooldown deadline,
+		// and newly imported/edited "unknown" members should be probed promptly.
 		for _, e := range s.m.proxyPool.entries {
-			if e.Enabled && strings.TrimSpace(e.RawURL) != "" && e.Health == "unhealthy-cooling" && (e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= cooldown) {
+			if !e.Enabled || strings.TrimSpace(e.RawURL) == "" {
+				continue
+			}
+			if e.Health == "unknown" || (e.Health == "unhealthy-cooling" && (e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= cooldown)) {
 				healthDue = true
 				break
 			}
@@ -712,9 +715,15 @@ func (s *Server) handleProxyPoolFailureWithProbe(cause error) (handled bool, pro
 	s.m.proxyPool.mu.Lock()
 	active := s.m.proxyPool.active
 	currentChanged := s.m.GlobalProxy() != cur
+	now := time.Now()
 	for _, e := range s.m.proxyPool.entries {
 		if e.RawURL == cur {
-			s.m.markProxyProbeLocked(e.ID, res)
+			// Coalesce burst failures from concurrent requests within 2s so one
+			// brief network blip doesn't blow past the failure threshold immediately,
+			// while still marking the original member if a concurrent switch occurred.
+			if e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= 2*time.Second || e.ConsecutiveFailures == 0 {
+				s.m.markProxyProbeLocked(e.ID, res)
+			}
 			break
 		}
 	}
@@ -775,6 +784,7 @@ func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parsed, errs := ParseProxyBatch(req.Text)
+	s.proxyPoolTickMu.Lock()
 	entries := s.m.proxyPoolEntries()
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -808,6 +818,7 @@ func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.m.setProxyPoolEntries(entries, active); err != nil {
+		s.proxyPoolTickMu.Unlock()
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -836,13 +847,15 @@ func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
 			healthInterval = time.Duration(*req.HealthInterval) * time.Second
 		}
 		if err := s.m.SetProxyPoolSettings(timed, int(interval/time.Second), onFailure, strategy, threshold, int(cooldown/time.Second), int(healthInterval/time.Second)); err != nil {
+			s.proxyPoolTickMu.Unlock()
 			writeErr(w, 400, err.Error())
 			return
 		}
 	}
 	// Probe imported/unchecked entries before any pool-wide pause decision. The
 	// task state is untouched until this round has completed.
-	s.proxyPoolTick()
+	s.proxyPoolTickLocked(true)
+	s.proxyPoolTickMu.Unlock()
 	entriesOut, activeOut, logs := s.m.ProxyPoolSnapshot()
 	writeJSON(w, 200, map[string]any{"entries": entriesOut, "active_id": activeOut, "switch_log": logs, "errors": errs})
 }
@@ -925,7 +938,17 @@ func (s *Server) updateProxyPool(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			e.RawURL, e.URL = raw, maskSecrets(raw)
-			if e.ID == s.m.proxyPool.active && e.Enabled && raw != "" {
+			if raw != oldRaw {
+				e.ConsecutiveFailures, e.LastError, e.EgressIP = 0, "", ""
+				e.LastCheckedAt = time.Time{}
+				if e.Enabled && raw != "" {
+					if e.ID == s.m.proxyPool.active {
+						e.Health = "healthy"
+					} else {
+						e.Health = "unknown"
+					}
+				}
+			} else if e.ID == s.m.proxyPool.active && e.Enabled && raw != "" {
 				// A validated edit replaces the endpoint and starts a fresh health round,
 				// including when the old endpoint was cooling down.
 				e.Health, e.ConsecutiveFailures, e.LastError = "healthy", 0, ""

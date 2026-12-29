@@ -316,6 +316,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		st := s.llmHealth.Get(profileID)
 		return st.Open(), st.OpenUntil, st.LastError
 	})
+	s.engine.SetTaskContainerReleaser(func(taskID string) {
+		if s.workerContainers != nil {
+			_ = s.workerContainers.ReleaseTask(context.Background(), taskID)
+		}
+	})
 	s.engine.SetDreamerProvider(s.fastModelProvider)
 	s.engine.SetChallengerProvider(s.fastModelProvider)
 	s.engine.SetAutoVerifyFindingsResolver(s.autoVerifyFindingsEnabled)
@@ -334,6 +339,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			fmt.Sprintf("连续规划失败 %d 次：%s", consecutiveErrs, reason))
 	})
 	s.engine.SetOnTaskTerminal(func(taskID, status, reason string) {
+		if s.workerContainers != nil {
+			go func(id string) { _ = s.workerContainers.ReleaseTask(context.Background(), id) }(taskID)
+		}
 		tid, _ := strconv.ParseInt(taskID, 10, 64)
 		if status == "timeout" {
 			s.EnqueueOperationalNotify(s.ctx, notify.EventTaskTimeout, tid, "medium",

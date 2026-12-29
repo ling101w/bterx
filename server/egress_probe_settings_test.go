@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -122,22 +123,22 @@ func TestEgressProbeSavedAndTemporaryURLs(t *testing.T) {
 		{"global proxy uses saved", `{"global_proxy":"http://10.0.0.9:8080"}`, []string{saved}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
+			var calls atomic.Int32
 			s.proxyProbe = func(_ context.Context, _, _ string, probes []string, _ time.Duration) egressProbeResult {
-				calls++
+				calls.Add(1)
 				if !reflect.DeepEqual(probes, tc.want) {
-					t.Fatalf("probes=%v want=%v", probes, tc.want)
+					t.Errorf("probes=%v want=%v", probes, tc.want)
 				}
 				return egressProbeResult{OK: true, ExitIP: "203.0.113.7", Probes: []egressAttempt{}}
 			}
 			w := httptest.NewRecorder()
 			s.testEgressProxy(w, httptest.NewRequest(http.MethodPost, "/api/settings/proxy/test", strings.NewReader(tc.body)))
-			wantCalls := 1
+			var wantCalls int32 = 1
 			if strings.Contains(tc.body, "global_proxy") {
 				wantCalls = 2
 			}
-			if w.Code != http.StatusOK || calls != wantCalls {
-				t.Fatalf("status=%d calls=%d body=%s", w.Code, calls, w.Body.String())
+			if w.Code != http.StatusOK || calls.Load() != wantCalls {
+				t.Fatalf("status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
 			}
 			if got := m.EgressProbeURL(); got != saved {
 				t.Fatalf("temporary probe changed saved setting: %q", got)

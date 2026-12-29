@@ -464,7 +464,10 @@ ON CONFLICT (task_id, object_type, object_id) DO UPDATE SET
   owner_worker = EXCLUDED.owner_worker,
   fencing_token = object_experiments.fencing_token + 1,
   lease_expires_at = EXCLUDED.lease_expires_at,
-  before_snapshot = EXCLUDED.before_snapshot,
+  before_snapshot = CASE
+    WHEN object_experiments.restoration_status = 'active' THEN object_experiments.before_snapshot
+    ELSE EXCLUDED.before_snapshot
+  END,
   restoration_status = 'active',
   updated_at = now()
 WHERE object_experiments.owner_worker = EXCLUDED.owner_worker

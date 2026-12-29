@@ -180,7 +180,11 @@ func probeSSE(ctx context.Context, u *url.URL, hdr http.Header, lastEventID stri
 		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
 	}
 
-	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		IdleConnTimeout: 30 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		if pu, perr := url.Parse(p); perr == nil && pu.Scheme != "" && pu.Host != "" {
 			tr.Proxy = http.ProxyURL(pu)

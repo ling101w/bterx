@@ -20,6 +20,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -413,25 +414,56 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		AgentProxy: maskSecrets(agentProxy),
 	}
 
-	rep.Checks = append(rep.Checks, egressCheck{
-		Key:    "direct",
-		Label:  "① 直连 IP（不经过代理）",
-		Result: s.runProxyProbe(ctx, "", "", probes, 10*time.Second),
-	})
+	// Run ① direct (capped at 12s so firewalled networks where direct packets
+	// drop cannot consume the entire 40s context) concurrently with ② global proxy.
+	var (
+		directRes egressProbeResult
+		globalRes egressProbeResult
+		probeAddr string
+		wg        sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dctx, dcancel := context.WithTimeout(ctx, 12*time.Second)
+		defer dcancel()
+		directRes = s.runProxyProbe(dctx, "", "", probes, 10*time.Second)
+	}()
 
+	var globalCheck *egressCheck
 	if configuredProxy != "" {
-		probeAddr, probeCA, viaMITM := egressTarget(configuredProxy, capture, pending, agentProxy, agentCA)
+		var probeCA string
+		var viaMITM bool
+		probeAddr, probeCA, viaMITM = egressTarget(configuredProxy, capture, pending, agentProxy, agentCA)
 		timeout := 10 * time.Second
 		if viaMITM {
 			timeout = 15 * time.Second // 多了一跳 TLS 解密 + 重签
 		}
-		rep.Checks = append(rep.Checks, egressCheck{
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			globalRes = s.runProxyProbe(ctx, probeAddr, probeCA, probes, timeout)
+		}()
+		wg.Wait()
+		globalCheck = &egressCheck{
 			Key:   "global",
 			Label: "② 经全局代理的出口 IP",
 			// Path 是实际探测地址（经 MITM 时是 8788），排查时看这个。
 			Path:   maskSecrets(probeAddr),
-			Result: s.runProxyProbe(ctx, probeAddr, probeCA, probes, timeout),
-		})
+			Result: globalRes,
+		}
+	} else {
+		wg.Wait()
+	}
+
+	rep.Checks = append(rep.Checks, egressCheck{
+		Key:    "direct",
+		Label:  "① 直连 IP（不经过代理）",
+		Result: directRes,
+	})
+
+	if globalCheck != nil {
+		rep.Checks = append(rep.Checks, *globalCheck)
 	} else {
 		skipReason := "输入框为空，未配置代理"
 		if savedProxy != "" {

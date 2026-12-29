@@ -903,10 +903,24 @@ func isSettlementAllowedTool(toolName string, input json.RawMessage) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	switch name {
 	case "record_fact", "record_dead_end", "report_finding", "insert_assets", "save_material",
-		"record_intelligence",
+		"record_intelligence", "object_lease_restore", "record_asset_note",
 		"list_findings", "finding_list", "list_assets", "node_detail",
 		"read":
 		return true
+	case ToolsCallToolName:
+		// Unwrap progressive disclosure gateway so object_lease_restore /
+		// record_asset_note remain callable during settlement wrap-up.
+		var call struct {
+			Tool      string          `json:"tool"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if len(input) > 0 && json.Unmarshal(input, &call) == nil && strings.TrimSpace(call.Tool) != "" {
+			if strings.EqualFold(strings.TrimSpace(call.Tool), ToolsCallToolName) {
+				return false
+			}
+			return isSettlementAllowedTool(call.Tool, call.Arguments)
+		}
+		return false
 	case "write":
 		// Allow persisting flags.txt during settlement so a solved challenge
 		// never loses its flag file on the final turn.
@@ -998,10 +1012,32 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			if blocked, reason := b.settlementBlockReason(toolName, input); blocked {
 				return true, reason, nil
 			}
-			if b.hooks != nil {
-				return b.hooks.PreToolUse(ctx, canonicalPiHookToolName(toolName), input)
+			if b.hooks == nil {
+				return false, "", nil
 			}
-			return false, "", nil
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if b.pathMap != nil {
+				callCtx = intercept.WithReviewPathResolver(callCtx, b.pathMap.ToHost)
+			}
+			if pending := b.pendingWritesSnapshot(); len(pending) > 0 {
+				callCtx = intercept.WithPendingScripts(callCtx, pending)
+			}
+			if obs := b.approvalWaitObserver(); obs.OnStart != nil || obs.OnEnd != nil {
+				callCtx = intercept.WithApprovalWaitObserver(callCtx, obs)
+			}
+			var settleCh <-chan struct{}
+			if !isSettlementAllowedTool(toolName, input) {
+				settleCh = b.settleCh
+			}
+			go func() {
+				select {
+				case <-settleCh:
+					cancel()
+				case <-callCtx.Done():
+				}
+			}()
+			return b.hooks.PreToolUse(callCtx, canonicalPiHookToolName(toolName), input)
 		}
 		disclosureGW.OnAfterCall = func(ctx context.Context, toolName string, input json.RawMessage, output string, isError bool) string {
 			if b.hooks != nil {
@@ -1058,6 +1094,13 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			if err := json.NewEncoder(w).Encode(map[string]any{"block": true, "reason": reason}); err != nil {
 				log.Printf("[pi-bridge] encode pre-tool settlement block: %v", err)
 			}
+			return
+		}
+		// Progressive disclosure gateway calls run PreToolUse inside
+		// disclosureGW.OnBeforeCall on the unwrapped inner tool; skip outer
+		// duplicate hook invocation here.
+		if canonicalPiHookToolName(req.ToolName) == ToolsCallToolName {
+			_ = json.NewEncoder(w).Encode(map[string]any{"block": false})
 			return
 		}
 		hostInput := inputBytes
@@ -1151,6 +1194,13 @@ func startPiBridgeServerWithSocket(runCtx context.Context, tools []actool.CoreTo
 			b.deletePendingWrite(p)
 		}
 		canonicalTool := canonicalPiHookToolName(req.ToolName)
+		// Avoid duplicate PostToolUse + ArtifactRegistry entries for bterx_tools_call
+		// because disclosureGW.OnAfterCall already registered the inner tool output.
+		if canonicalTool == ToolsCallToolName {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return
+		}
 		if b.hooks != nil {
 			b.hooks.PostToolUse(runCtx, canonicalTool, inputBytes, []byte(req.Result), req.IsError)
 		}
@@ -2039,13 +2089,16 @@ func (w *Worker) executeWithPiSummary(
 		sessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
 	var (
-		cmd        *exec.Cmd
-		procHandle intentProcHandle
+		cmd          *exec.Cmd
+		procHandle   intentProcHandle
+		containerTag string
 	)
 	if useContainer {
 		containerRunDir := pathMap.ToContainer(runDir)
 		containerAgentDir := pathMap.ToContainer(agentDir)
-		containerSessionFile := containerAgentDir + "/session.jsonl"
+		// Include sessionID (carrying relay segment -rN) so strong-model escalation
+		// starts a clean terminal-evidence-only session instead of reusing the weak model's transcript.
+		containerSessionFile := containerAgentDir + "/" + sanitizeTagComponent(sessionID, 96) + ".jsonl"
 		args := buildPiArgs(
 			containerSessionFile,
 			piCfg.Model,
@@ -2073,7 +2126,8 @@ func (w *Worker) executeWithPiSummary(
 			kbDirEnv,
 			kbIndexEnv,
 		)
-		containerEnv = appendIntentTagEnv(containerEnv, newIntentProcessTag(fmt.Sprintf("%d", taskID), intent.ID))
+		containerTag = newIntentProcessTag(fmt.Sprintf("%d", taskID), intent.ID)
+		containerEnv = appendIntentTagEnv(containerEnv, containerTag)
 		dockerBin, execArgs := w.containerMgr.BuildExecArgs(containerName, containerRunDir, containerEnv, args)
 		cmd = exec.Command(dockerBin, execArgs...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -2127,6 +2181,9 @@ func (w *Worker) executeWithPiSummary(
 		killMu.Lock()
 		defer killMu.Unlock()
 		procHandle.Cleanup(pidNum)
+		if useContainer && w.containerMgr != nil && containerName != "" && containerTag != "" {
+			w.containerMgr.ReapIntentInContainer(context.Background(), containerName, containerTag)
+		}
 	}
 	defer func() {
 		_ = stdinPipe.Close()

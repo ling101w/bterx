@@ -277,13 +277,31 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	// Supersede stale digests ONLY when they either overlap a block we are
 	// recreating in this bounded batch or no longer match any desired block
-	// (when we neither truncated toCreate nor skipped a cooling-down block).
-	// That way bounded incremental runs and poison-block cooldowns never wipe
-	// digests we aren't rebuilding yet.
-	rebuildMembers := map[int64]bool{}
+	// Fold candidate blocks FIRST, then supersede overlapping old digests ONLY
+	// for blocks whose new digest actually committed (preserving valid existing
+	// digests when a newly merged block hits a first-time 400 poison error or timeout).
+	succeededMembers := map[int64]bool{}
+	allSucceeded := true
 	for _, b := range toCreate {
-		for _, mid := range b.Members {
-			rebuildMembers[mid] = true
+		if ctx.Err() != nil {
+			allSucceeded = false
+			break
+		}
+		bctx := ctx
+		var cancel context.CancelFunc
+		if c.blockTimeout > 0 {
+			bctx, cancel = context.WithTimeout(ctx, c.blockTimeout)
+		}
+		ok := c.foldBlock(bctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		if cancel != nil {
+			cancel()
+		}
+		if ok {
+			for _, mid := range b.Members {
+				succeededMembers[mid] = true
+			}
+		} else {
+			allSucceeded = false
 		}
 	}
 	var stale []int64
@@ -292,32 +310,20 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		if desired[sig] {
 			continue
 		}
-		if !skippedCooling && !truncated && (len(rebuildMembers) == 0 || c.maxBlocksPerRun <= 0 || len(blocks) <= c.maxBlocksPerRun) {
+		if allSucceeded && !skippedCooling && !truncated && (len(toCreate) == 0 || c.maxBlocksPerRun <= 0 || len(blocks) <= c.maxBlocksPerRun) {
 			stale = append(stale, d.ID)
 			continue
 		}
 		for _, mid := range digestMemberIDs(d) {
-			if rebuildMembers[mid] {
+			if succeededMembers[mid] {
 				stale = append(stale, d.ID)
 				break
 			}
 		}
 	}
-	if err := ts.SupersedeDigests(stale); err != nil {
-		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
-	}
-	for _, b := range toCreate {
-		if ctx.Err() != nil {
-			return
-		}
-		bctx := ctx
-		var cancel context.CancelFunc
-		if c.blockTimeout > 0 {
-			bctx, cancel = context.WithTimeout(ctx, c.blockTimeout)
-		}
-		c.foldBlock(bctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
-		if cancel != nil {
-			cancel()
+	if len(stale) > 0 {
+		if err := ts.SupersedeDigests(stale); err != nil {
+			log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 		}
 	}
 }
@@ -325,11 +331,12 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // foldBlock compresses one block and writes its digest — with a commit-time
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
-// covers set. If the block dissolves below K it is skipped.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+// covers set. If the block dissolves below K it is skipped. Returns true iff a
+// new digest was committed.
+func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) bool {
 	sig := blockSignature(b, cvers)
 	if c.isBadBlockCooling(ts.ID(), sig) {
-		return
+		return false
 	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
@@ -339,12 +346,12 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		} else {
 			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
 		}
-		return
+		return false
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return false
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -354,13 +361,15 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+		return false // block revived out from under us — leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}
 	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
 	if _, err := ts.AddDigest(payload, members); err != nil {
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		return false
 	}
+	return true
 }
 
 func (c *Compactor) effectiveBadBlockCooldown() time.Duration {

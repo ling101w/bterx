@@ -128,7 +128,7 @@ import requests
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 DEFAULT_TARGET = ${pyStringLiteral(defaultOrigin)}
-STEPS = json.loads(r'''${stepsJson.replace(/'''/g, "\\'\\'\\'")}''')
+STEPS = json.loads(${JSON.stringify(stepsJson)})
 
 
 def main() -> int:

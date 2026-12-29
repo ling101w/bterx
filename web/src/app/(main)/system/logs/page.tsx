@@ -54,7 +54,7 @@ export default function LogsPage() {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-5000)));
       } catch {
         /* ignore malformed frame */
       }
@@ -72,7 +72,10 @@ export default function LogsPage() {
     setLoadingHistory(true);
     try {
       const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      const res = await fetch(`/api/logs/history${params}`);
+      const token = typeof window !== "undefined" ? localStorage.getItem("artex_token") : null;
+      const res = await fetch(`/api/logs/history${params}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       if (!res.ok) return;
       const data = await res.json() as { items: LogLine[]; has_more: boolean };
       if (data.items?.length) {

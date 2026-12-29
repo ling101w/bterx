@@ -267,9 +267,10 @@ type Engine struct {
 	deadlineExtender     func(taskID string, addSeconds int) (int64, int, int, error)
 	deadlineExtMu        sync.Mutex
 	deadlineExtCount     map[string]int // taskID -> per-task deadline extension call count (max 2)
-	dreamerProvider      func() (llm.Provider, string)
-	challengerProvider   func() (llm.Provider, string)
-	autoVerifyEnabled    func() bool
+	dreamerProvider       func() (llm.Provider, string)
+	challengerProvider    func() (llm.Provider, string)
+	autoVerifyEnabled     func() bool
+	taskContainerReleaser func(taskID string)
 }
 
 type hostCooldownEntry struct {
@@ -334,6 +335,9 @@ func (e *Engine) SetSameFamilyProfileResolver(fn func(pinnedID int64) (int64, st
 }
 func (e *Engine) SetProfileHealthChecker(fn func(profileID int64) (bool, time.Time, string)) {
 	e.profileHealth = fn
+}
+func (e *Engine) SetTaskContainerReleaser(fn func(taskID string)) {
+	e.taskContainerReleaser = fn
 }
 
 type slotAvailability struct {
@@ -524,6 +528,9 @@ func (e *Engine) StopTask(taskID string) {
 		}
 		return true
 	})
+	if e.taskContainerReleaser != nil {
+		e.taskContainerReleaser(taskID)
+	}
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -1663,12 +1670,23 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 		var worker *agent.Worker
 		var resolveErr error
 		if slot.ProfileID > 0 {
-			if e.workerResolve == nil {
-				resolveErr = errors.New("pinned worker resolver unavailable")
-			} else {
-				worker, resolveErr = e.workerResolve(t, slot)
-				if worker == nil && resolveErr == nil {
-					resolveErr = errors.New("pinned worker resolver returned no worker")
+			if e.profileHealth != nil && (e.m == nil || !e.m.LLMPoolBindFallback()) {
+				if open, until, _ := e.profileHealth(slot.ProfileID); open {
+					untilStr := ""
+					if !until.IsZero() {
+						untilStr = "（预计 " + until.Local().Format("2006-01-02 15:04") + " 恢复）"
+					}
+					resolveErr = fmt.Errorf("profile #%d 熔断冷却中%s，暂停抢占意图", slot.ProfileID, untilStr)
+				}
+			}
+			if resolveErr == nil {
+				if e.workerResolve == nil {
+					resolveErr = errors.New("pinned worker resolver unavailable")
+				} else {
+					worker, resolveErr = e.workerResolve(t, slot)
+					if worker == nil && resolveErr == nil {
+						resolveErr = errors.New("pinned worker resolver returned no worker")
+					}
 				}
 			}
 			e.reportSlotAvailability(t, slot, resolveErr)

@@ -299,6 +299,20 @@ func (g *ToolDisclosureGateway) callTool() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			outText := res.Flatten()
+			if len(res.Extra) > 0 {
+				var extraParts []string
+				for _, m := range res.Extra {
+					if txt := strings.TrimSpace(m.Text()); txt != "" {
+						extraParts = append(extraParts, txt)
+					}
+				}
+				if len(extraParts) > 0 {
+					if outText != "" {
+						outText += "\n\n"
+					}
+					outText += strings.Join(extraParts, "\n\n")
+				}
+			}
 			if g.OnAfterCall != nil {
 				if artID := g.OnAfterCall(ctx, name, callArgs, outText, res.IsError); artID != "" {
 					outText = outText + "\n[artifact_id=" + artID + "]"

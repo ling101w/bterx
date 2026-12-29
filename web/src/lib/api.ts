@@ -139,17 +139,20 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+export type HttpInit = RequestInit & { skipAuthRedirect?: boolean };
+
+export async function http<T>(path: string, init?: HttpInit): Promise<T> {
+  const { skipAuthRedirect, ...fetchInit } = init ?? {};
   const token = getToken();
   const r = await fetch(`/api${path}`, {
-    ...init,
+    ...fetchInit,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(fetchInit?.body ? { "Content-Type": "application/json" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers as Record<string, string> | undefined),
+      ...(fetchInit?.headers as Record<string, string> | undefined),
     },
   });
-  if (r.status === 401) {
+  if (r.status === 401 && !skipAuthRedirect) {
     if (typeof window !== "undefined") {
       localStorage.removeItem("artex_token");
       document.cookie = "artex_token=; path=/; max-age=0";
@@ -211,8 +214,8 @@ export function openSSE(path: string): EventSource {
 }
 
 const get = <T>(p: string) => http<T>(p);
-const post = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+const post = <T>(p: string, body?: unknown, init?: HttpInit) =>
+  http<T>(p, { ...init, method: "POST", body: body ? JSON.stringify(body) : undefined });
 const put = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "PUT", body: body ? JSON.stringify(body) : undefined });
 const patch = <T>(p: string, body?: unknown) =>
@@ -296,10 +299,11 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  login: (username: string, password: string) =>
+    post<{ token: string }>("/auth/login", { username, password }, { skipAuthRedirect: true }),
   initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+    post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }, { skipAuthRedirect: true }),
 
   // ---- tasks ----
   tasks: () =>

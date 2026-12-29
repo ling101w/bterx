@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -491,7 +492,7 @@ func newObjectLeaseAcquireTool(deps SRCToolDeps) actool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var args struct {
 				ObjectType     string          `json:"object_type"`
 				ObjectID       string          `json:"object_id"`
@@ -504,7 +505,14 @@ func newObjectLeaseAcquireTool(deps SRCToolDeps) actool.CoreTool {
 			}
 			owner := strings.TrimSpace(args.OwnerWorker)
 			if owner == "" {
-				owner = "worker"
+				if tc != nil && strings.TrimSpace(tc.WorkingDir) != "" {
+					if base := strings.TrimSpace(filepath.Base(tc.WorkingDir)); base != "" && base != "." && base != "/" {
+						owner = "worker-" + base
+					}
+				}
+				if owner == "" {
+					owner = "worker"
+				}
 			}
 			exp, err := deps.PG.AcquireObjectLease(ctx, deps.TaskID, args.ObjectType, args.ObjectID, owner, time.Duration(args.TTLSec)*time.Second, args.BeforeSnapshot)
 			if err != nil {

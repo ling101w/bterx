@@ -159,6 +159,15 @@ func workerPiSessionHasTranscript(workDir, sessionID string) bool {
 	return err == nil && info.Size() > 0
 }
 
+func workerPiContainerSessionHasTranscript(runDir, sessionID string) bool {
+	if strings.TrimSpace(runDir) == "" || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	p := filepath.Join(runDir, ".pi-agent", sanitizeTagComponent(sessionID, 96)+".jsonl")
+	info, err := os.Stat(p)
+	return err == nil && info.Size() > 0
+}
+
 // workerHasPriorSession checks whether a prior session transcript already exists
 // for sessionID under either the active pi runtime (pi-sessions/*.jsonl) or the
 // built-in norma transcript store, so WORKPAD-backed freshRelay works identically
@@ -1021,7 +1030,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	if usePi {
-		resumingPi := !terminalOnlyHandoff && workerPiSessionHasTranscript(w.workDir, sessionID)
+		resumingPi := !terminalOnlyHandoff && (workerPiSessionHasTranscript(w.workDir, sessionID) ||
+			workerPiContainerSessionHasTranscript(runDir, sessionID))
 		piInput := buildPiLaunchInput(input, intent, resumingPi, requestID, message)
 		reason, writes, finalText, err := w.executeWithPiSummary(ctx, name, taskID, ts, intent, tsx, tools, hooks, emitWrap, runDir, sessionID, egressAddr, recordAddr, recordCA, captureBinDir, sysBody, piInput, maxDur, settleWrapUpPrompt)
 		if message == "" {

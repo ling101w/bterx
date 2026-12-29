@@ -40,7 +40,7 @@ func (e *Engine) maybeTriggerChallenger(ctx context.Context, t *Task) {
 	if provFn == nil {
 		return
 	}
-	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 		return
 	}
 
@@ -66,14 +66,20 @@ func (e *Engine) maybeTriggerChallenger(ctx context.Context, t *Task) {
 	if _, loaded := e.challengerInFlight.LoadOrStore(t.ID, true); loaded {
 		return
 	}
+	if !e.beginTaskOperation(t.ID) {
+		e.challengerInFlight.Delete(t.ID)
+		return
+	}
+	runCtx := e.execContextFor(ctx, t.ID)
 	go func() {
+		defer e.decInflight(t.ID)
 		defer e.challengerInFlight.Delete(t.ID)
-		e.runChallengerOnce(ctx, t, provFn, report)
+		e.runChallengerOnce(runCtx, t, provFn, report)
 	}()
 }
 
 func (e *Engine) runChallengerOnce(ctx context.Context, t *Task, provFn func() (llm.Provider, string), report db.BarrenStreakReport) {
-	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+	if ctx.Err() != nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 		return
 	}
 	prov, model := provFn()
@@ -105,8 +111,13 @@ func (e *Engine) runChallengerOnce(ctx context.Context, t *Task, provFn func() (
 		WorkDir:  workDir,
 	}
 	res, runErr := ch.Run(ctx, taskIDInt, as, t.Store, report, func(a db.Activity) {
-		e.emitActivity(t, a)
+		if !e.IsDeleting(t.ID) {
+			e.emitActivity(t, a)
+		}
 	})
+	if e.IsDeleting(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
+		return
+	}
 	e.challengerStates.Store(t.ID, challengerTaskState{
 		lastRunAt:     time.Now(),
 		lastConcluded: report.TotalConcluded,

@@ -134,7 +134,9 @@ func ExecuteManagedHTTPSend(
 
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		IdleConnTimeout: 30 * time.Second,
 	}
+	defer tr.CloseIdleConnections()
 	if deps.ProxyURL != nil {
 		if rawProxy := strings.TrimSpace(deps.ProxyURL()); rawProxy != "" {
 			if pu, perr := url.Parse(rawProxy); perr == nil {

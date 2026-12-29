@@ -106,7 +106,9 @@ func NewVerifier(tr *traffic.Traffic, client *http.Client) *Verifier {
 		client = &http.Client{
 			Timeout: time.Duration(verifierDefaultTimeoutSec) * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // authorized black-box targets often use internal/staging certs
+				TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // authorized black-box targets often use internal/staging certs
+				IdleConnTimeout:   30 * time.Second,
+				DisableKeepAlives: true,
 			},
 		}
 	}

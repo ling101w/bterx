@@ -342,11 +342,16 @@ func (s *Server) proxyReconnectTick() {
 		if !claimed {
 			continue
 		}
-		res := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
+		res := s.runProxyProbe(serverContext(s), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
 		if res.OK {
-			s.proxyReconnectSuccessWithGuards(map[string]proxyReconnectGuard{
-				t.ID: {generation: round, attempt: attempt, checkAttempt: true},
-			}, nil)
+			// Reset active pool member health before resuming so the next
+			// proxyPoolTick does not see unhealthy-cooling and immediately re-pause.
+			if aid := s.m.proxyPoolActiveID(); aid != "" {
+				s.m.markProxyProbe(aid, res)
+			}
+			guards := s.snapshotProxyReconnectGuards(false)
+			guards[t.ID] = proxyReconnectGuard{generation: round, attempt: attempt, checkAttempt: true}
+			s.proxyReconnectSuccessWithGuards(guards, nil)
 			return
 		}
 		err := res.Error

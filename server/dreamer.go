@@ -122,7 +122,7 @@ func (e *Engine) maybeTriggerDreamer(ctx context.Context, t *Task) {
 	if dreamerShouldSkipForTask(t, verifierActive) || t == nil || t.Store == nil || e.dreamerProvider == nil {
 		return
 	}
-	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 		return
 	}
 	now := time.Now()
@@ -156,14 +156,20 @@ func (e *Engine) maybeTriggerDreamer(ctx context.Context, t *Task) {
 	if _, loaded := e.dreamerInFlight.LoadOrStore(t.ID, true); loaded {
 		return
 	}
+	if !e.beginTaskOperation(t.ID) {
+		e.dreamerInFlight.Delete(t.ID)
+		return
+	}
+	runCtx := e.execContextFor(ctx, t.ID)
 	go func() {
+		defer e.decInflight(t.ID)
 		defer e.dreamerInFlight.Delete(t.ID)
-		e.runDreamerOnce(ctx, t, facts, maxFactID)
+		e.runDreamerOnce(runCtx, t, facts, maxFactID)
 	}()
 }
 
 func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, maxFactID int64) {
-	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+	if ctx.Err() != nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 		return
 	}
 	prov, _ := e.dreamerProvider()
@@ -183,6 +189,9 @@ func (e *Engine) runDreamerOnce(ctx context.Context, t *Task, facts []*db.Node, 
 		return
 	}
 	review, _, err := (agent.Dreamer{Enabled: true, Provider: prov}).Reflect(ctx, snap)
+	if e.IsDeleting(t.ID) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
+		return
+	}
 	if err != nil {
 		log.Printf("[dreamer] task %s background reflection skipped/error: %v", t.ID, err)
 		// Stamp cooldown even on transient parse errors to avoid hot retry loops.

@@ -164,11 +164,8 @@ func BrowseKnowledgeBase(ctx context.Context, workDir, query, bucket string, off
 	if maxFetch > 300 {
 		maxFetch = 300
 	}
-	matches, totalMatched := searchKBFiles(ctx, dirs, filtered, q, tokens, kbSearchFilter{}, KBScopeAuth{}, maxFetch)
-	resp.Total = totalMatched
-	if resp.Total < len(matches) {
-		resp.Total = len(matches)
-	}
+	matches, _ := searchKBFiles(ctx, dirs, filtered, q, tokens, kbSearchFilter{}, KBScopeAuth{}, maxFetch)
+	resp.Total = len(matches)
 	if offset >= len(matches) {
 		return resp
 	}

@@ -255,12 +255,19 @@ func (m *TaskContainerManager) EnsureTaskContainer(ctx context.Context, taskKey,
 			if m.isRunning(ctx, name) {
 				return name, bdir, nil
 			}
-			// Stale/exited container: drop entry and recreate cleanly.
+			// Stale/exited container: remove dead container & temp bridge dir before recreating.
 			m.mu.Lock()
+			dockerBin := m.cfg.DockerBin
 			if cur := m.containers[taskKey]; cur != nil && cur.name == name {
 				delete(m.containers, taskKey)
 			}
 			m.mu.Unlock()
+			rmCtx, rmCancel := context.WithTimeout(ctx, workerContainerStopTimeout)
+			_, _ = m.runner.Run(rmCtx, dockerBin, "rm", "-f", name)
+			rmCancel()
+			if bdir != "" {
+				_ = os.RemoveAll(bdir)
+			}
 			continue
 		}
 		if waitCh := m.creating[taskKey]; waitCh != nil {
@@ -469,31 +476,76 @@ func (m *TaskContainerManager) BuildExecArgs(containerName, containerWorkDir str
 	return cfg.DockerBin, args
 }
 
-// ReleaseTask stops and removes the resident container for taskKey if present.
+// ReapIntentInContainer kills any lingering in-container processes carrying
+// ARTEX_INTENT_TAG=<intentTag> so cancelling/timing out a docker exec client
+// never leaves orphan pi/tool process trees inside the resident task container.
+func (m *TaskContainerManager) ReapIntentInContainer(ctx context.Context, containerName, intentTag string) {
+	if m == nil || strings.TrimSpace(containerName) == "" || strings.TrimSpace(intentTag) == "" {
+		return
+	}
+	tag := sanitizeTagComponent(intentTag, 96)
+	if tag == "" {
+		return
+	}
+	m.mu.Lock()
+	dockerBin := m.cfg.DockerBin
+	m.mu.Unlock()
+	if strings.TrimSpace(dockerBin) == "" {
+		dockerBin = "docker"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	script := `for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "1" ] && continue; [ "$pid" = "$$" ] && continue; grep -qa "ARTEX_INTENT_TAG=` + tag + `" "$p/environ" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true; done`
+	_, _ = m.runner.Run(rctx, dockerBin, "exec", containerName, "sh", "-c", script)
+}
+
+// ReleaseTask stops and removes the resident container for taskKey if present,
+// waiting for any concurrent in-flight creation to finish first.
 func (m *TaskContainerManager) ReleaseTask(ctx context.Context, taskKey string) error {
 	if m == nil {
 		return nil
 	}
-	m.mu.Lock()
-	entry := m.containers[taskKey]
-	dockerBin := m.cfg.DockerBin
-	delete(m.containers, taskKey)
-	m.mu.Unlock()
-	if entry == nil {
+	taskKey = strings.TrimSpace(taskKey)
+	if taskKey == "" {
 		return nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, workerContainerStopTimeout)
-	defer cancel()
-	out, err := m.runner.Run(cctx, dockerBin, "rm", "-f", entry.name)
-	if entry.hostBridgeDir != "" {
-		if rmErr := os.RemoveAll(entry.hostBridgeDir); rmErr != nil {
-			log.Printf("[worker-container] remove bridge dir %s: %v", entry.hostBridgeDir, rmErr)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		m.mu.Lock()
+		if waitCh := m.creating[taskKey]; waitCh != nil {
+			m.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		entry := m.containers[taskKey]
+		dockerBin := m.cfg.DockerBin
+		delete(m.containers, taskKey)
+		m.mu.Unlock()
+		if entry == nil {
+			return nil
+		}
+		cctx, cancel := context.WithTimeout(ctx, workerContainerStopTimeout)
+		defer cancel()
+		out, err := m.runner.Run(cctx, dockerBin, "rm", "-f", entry.name)
+		if entry.hostBridgeDir != "" {
+			if rmErr := os.RemoveAll(entry.hostBridgeDir); rmErr != nil {
+				log.Printf("[worker-container] remove bridge dir %s: %v", entry.hostBridgeDir, rmErr)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("worker container rm %s: %w (%s)", entry.name, err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("worker container rm %s: %w (%s)", entry.name, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 // CloseAll stops and removes all managed task containers (called on shutdown).

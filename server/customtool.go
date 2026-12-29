@@ -444,6 +444,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
 	if tr := s.httpProxyTransport(spec); tr != nil {
 		client.Transport = tr
+		defer tr.CloseIdleConnections()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -487,7 +488,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	// Go 1.26+ supports http/https/socks5/socks5h in ProxyURL directly,
 	// including proxy userinfo. Keep one code path so existing HTTP tool
 	// behavior and proxy authentication remain unchanged.
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr := &http.Transport{Proxy: http.ProxyURL(pu), IdleConnTimeout: 30 * time.Second}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
