@@ -347,7 +347,7 @@ function AssetsContent() {
   );
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       {assetTargetError ? (
         <p role="alert" className="text-sm text-destructive">
           {assetTargetError}
@@ -374,14 +374,14 @@ function AssetsContent() {
           ) : null}
         </DialogContent>
       </Dialog>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">资产</h1>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            共 <span className="font-medium text-foreground tabular-nums">{totalAssets}</span> 项跨任务共享资产
-          </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-muted-foreground">
+            共 <span className="tabular-nums">{totalAssets}</span> 项资产
+          </span>
           {tab !== "company" ? (
             <Button
               variant="outline"
@@ -399,95 +399,92 @@ function AssetsContent() {
             </Button>
           )}
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
-            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} /> 刷新
+            <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
           </Button>
           <CompanyDialog onSaved={refresh} />
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab} className="flex min-w-0 flex-1 flex-col gap-4">
-        <TabsList variant="default" className="h-auto w-full flex-wrap justify-start gap-1 p-1 sm:w-fit">
-          {TABS.map((t) => (
-            <TabsTrigger key={t.key} value={t.key} className="flex-none px-2.5 py-1.5 text-xs sm:text-sm">
-              <t.icon className="size-3.5 shrink-0" />
-              <span>{t.label}</span>
-              <span className="ml-1 text-xs text-muted-foreground tabular-nums">{tabCounts[t.key]}</span>
-            </TabsTrigger>
-          ))}
-        </TabsList>
+      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
+        <div className="overflow-x-auto overflow-y-hidden">
+          <TabsList variant="default">
+            {TABS.map((t) => (
+              <TabsTrigger key={t.key} value={t.key}>
+                <t.icon className="size-3.5" />
+                {t.label}
+                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </div>
 
         {/* 企业 */}
-        <TabsContent value="company" className="mt-0 flex min-w-0 flex-1 flex-col">
-          {companies.length === 0 ? (
-            <Card className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-              <BuildingIcon className="size-8 text-muted-foreground/45" />
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-foreground">暂无企业资产归属</p>
-                <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                  点击上方「新增企业」并填写资产范围，系统会自动认领命中的域名、IP 与应用资产。
-                </p>
-              </div>
-            </Card>
-          ) : (
-            <Card className="gap-0 overflow-hidden py-0">
-              <div className="overflow-x-auto">
-                <Table className="min-w-[640px]">
-                  <TableHeader className="bg-card">
-                    <TableRow>
-                      <TableHead>企业</TableHead>
-                      <TableHead className="w-24 text-right">资产数</TableHead>
-                      <TableHead>资产范围</TableHead>
-                      <TableHead className="w-36 text-right">操作</TableHead>
+        <TabsContent value="company" className="mt-0 flex min-h-0 flex-1 flex-col">
+          <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
+            <div className="min-h-0 flex-1 overflow-auto">
+              <Table>
+                <TableHeader className="sticky top-0 z-10 bg-card">
+                  <TableRow>
+                    <TableHead>企业</TableHead>
+                    <TableHead className="w-24 text-right">资产数</TableHead>
+                    <TableHead>资产范围</TableHead>
+                    <TableHead className="w-36 text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {companies.map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <CompanyAvatar name={c.name} logo={c.logo} />
+                          <span className="font-medium">{c.name}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
+                      <TableCell>
+                        {c.scope?.length ? (
+                          <div className="flex flex-wrap gap-1">
+                            {c.scope.map((s, i) => (
+                              <Badge key={i} variant="secondary" className="font-mono text-[11px]">
+                                {s.raw}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">未设置范围</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <EditScopeDialog company={c} onSaved={refresh} />
+                          <AppendScopeDialog company={c} onSaved={refresh} />
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 text-muted-foreground hover:text-destructive"
+                            onClick={() => {
+                              setCompanyDeleteTarget(c);
+                              setCompanyDeleteAssets(false);
+                            }}
+                            aria-label={`删除企业 ${c.name}`}
+                          >
+                            <Trash2Icon className="size-3.5" />
+                          </Button>
+                        </div>
+                      </TableCell>
                     </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {companies.map((c) => (
-                      <TableRow key={c.id}>
-                        <TableCell>
-                          <div className="flex items-center gap-2">
-                            <CompanyAvatar name={c.name} logo={c.logo} />
-                            <span className="font-medium">{c.name}</span>
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-right text-sm tabular-nums">{c.asset_count}</TableCell>
-                        <TableCell>
-                          {c.scope?.length ? (
-                            <div className="flex flex-wrap gap-1">
-                              {c.scope.map((s, i) => (
-                                <Badge key={i} variant="secondary" className="font-mono text-xs">
-                                  {s.raw}
-                                </Badge>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-muted-foreground">未设置范围</span>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <EditScopeDialog company={c} onSaved={refresh} />
-                            <AppendScopeDialog company={c} onSaved={refresh} />
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              className="text-muted-foreground hover:text-destructive"
-                              onClick={() => {
-                                setCompanyDeleteTarget(c);
-                                setCompanyDeleteAssets(false);
-                              }}
-                              aria-label={`删除企业 ${c.name}`}
-                            >
-                              <Trash2Icon className="size-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            </Card>
-          )}
+                  ))}
+                  {companies.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
+                        还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          </Card>
         </TabsContent>
 
         {/* 根域名 */}
@@ -918,19 +915,11 @@ function AssetCard({
   const allSelected = pageIds.length > 0 && selected != null && pageIds.every((id) => selected.has(id));
   const someSelected = selected != null && pageIds.some((id) => selected.has(id));
 
-  if (childRows.length === 0) {
-    return (
-      <Card className="flex items-center justify-center px-6 py-14 text-center text-sm text-muted-foreground">
-        {loaded ? "当前维度暂无资产记录" : "正在加载资产数据…"}
-      </Card>
-    );
-  }
-
   return (
-    <Card className="flex min-h-0 flex-col gap-0 overflow-hidden py-0">
-      <div className="overflow-x-auto scrollbar-thin scrollbar-track-transparent">
-        <Table className="min-w-[600px]">
-          <TableHeader className="bg-card">
+    <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
+      <div className="min-h-0 flex-1 overflow-auto scrollbar-thin scrollbar-track-transparent">
+        <Table>
+          <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
               {cols.map((c, i) =>
                 c === "" && i === 0 && onToggleAll ? (
@@ -946,7 +935,17 @@ function AssetCard({
               )}
             </TableRow>
           </TableHeader>
-          <TableBody>{childRows}</TableBody>
+          <TableBody>
+            {childRows.length > 0 ? (
+              childRows
+            ) : (
+              <TableRow>
+                <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
+                  {loaded ? "暂无数据。" : "加载中…"}
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
         </Table>
       </div>
       {total > 0 && (

@@ -64,12 +64,12 @@ function MainContentInner({ children }: { children: ReactNode }) {
           "[html[data-navbar-style=sticky]_&]:sticky [html[data-navbar-style=sticky]_&]:top-0 [html[data-navbar-style=sticky]_&]:z-50 [html[data-navbar-style=sticky]_&]:overflow-hidden [html[data-navbar-style=sticky]_&]:rounded-t-[inherit] [html[data-navbar-style=sticky]_&]:bg-background/85 [html[data-navbar-style=sticky]_&]:backdrop-blur-md",
         )}
       >
-        <div className="flex min-w-0 w-full items-center gap-2 px-4 lg:gap-4 lg:px-6">
-          <div className="flex shrink-0 items-center gap-2">
+        <div className="flex min-w-0 w-full items-center gap-3 px-4 lg:gap-4 lg:px-6">
+          <div className="flex shrink-0 items-center gap-1 lg:gap-2">
             <SidebarTrigger className="-ml-1" />
             <Separator
               orientation="vertical"
-              className="mx-1 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
+              className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
             />
             <SearchDialog />
           </div>
@@ -79,9 +79,7 @@ function MainContentInner({ children }: { children: ReactNode }) {
           <div className="flex shrink-0 items-center gap-2">
             <LiveClock />
             {version && (
-              <span className="hidden font-medium text-muted-foreground text-xs tabular-nums sm:inline">
-                版本 · {version}
-              </span>
+              <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
             )}
             <LayoutControls />
             <ThemeSwitcher />
@@ -89,7 +87,7 @@ function MainContentInner({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 lg:p-6 lg:has-data-[content-padding=false]:p-0">
+      <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         {children}
       </div>
     </>

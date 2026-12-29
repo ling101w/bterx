@@ -216,7 +216,7 @@ const components: Components = {
         {children}
       </code>
     ) : (
-      <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]" {...rest}>
+      <code className="break-words rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]" {...rest}>
         {children}
       </code>
     );

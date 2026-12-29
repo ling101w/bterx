@@ -94,21 +94,21 @@ export default function LoginPage() {
       <AuthBrandPanel />
 
       {/* Right panel */}
-      <div className="flex w-full flex-1 flex-col items-center justify-center bg-background px-6 py-12 sm:px-10 lg:bg-card">
-        <div className="w-full max-w-[420px] space-y-6 sm:rounded-2xl sm:border sm:border-border/80 sm:bg-card sm:p-8 sm:shadow-[0_2px_12px_rgba(24,24,27,0.04)] lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none">
+      <div className="flex w-full flex-1 flex-col items-center justify-center bg-card px-6 py-12 sm:px-10">
+        <div className="w-full max-w-[400px] space-y-8">
           {/* Compact mobile brand lockup */}
-          <div className="flex items-center justify-start gap-2.5 lg:hidden">
+          <div className="flex items-center justify-center gap-2.5 lg:hidden">
             <ZhixuLogo size={30} />
             <div className="flex items-baseline gap-1.5">
               <span className="font-bold text-xl tracking-[0.08em]">{APP_CONFIG.name}</span>
-              <span className="font-semibold text-xs tracking-[0.16em] text-muted-foreground">{APP_CONFIG.enName}</span>
+              <span className="font-semibold text-muted-foreground text-xs tracking-[0.16em]">{APP_CONFIG.enName}</span>
             </div>
           </div>
 
           <div className="space-y-2 text-left">
             <h2 className="font-semibold text-2xl tracking-tight">登录控制台</h2>
-            <p className="text-pretty text-sm leading-relaxed text-muted-foreground">
-              请输入管理员密码，进入 {APP_CONFIG.displayName} 自主安全研究控制台
+            <p className="text-muted-foreground text-sm">
+              请输入管理员密码以进入 {APP_CONFIG.displayName} 自主安全研究控制台
             </p>
           </div>
 

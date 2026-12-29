@@ -315,41 +315,49 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="group flex w-full min-w-0 flex-col gap-2.5 overflow-hidden rounded-xl border border-border/90 bg-card p-4 text-left shadow-[0_1px_2px_rgba(24,24,27,0.03)] transition-colors hover:border-foreground/30 hover:bg-card focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:outline-none"
+      className="hover:border-primary/50 hover:bg-muted/40 focus-visible:ring-ring flex flex-col gap-2 rounded-lg border p-4 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
     >
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-sm font-medium text-foreground" title={tool.key}>
-          {tool.key}
-        </span>
-        <span
-          className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums"
-          title={`累计调用 ${tool.calls ?? 0} 次`}
-        >
-          调用 {tool.calls ?? 0}
-        </span>
-      </div>
-
-      <p className="line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-muted-foreground">
-        {tool.description || "（无描述）"}
-      </p>
-
-      <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
-        <Badge variant="secondary" className="px-1.5 py-0 text-[11px]">
-          {tool.system ? "系统" : `自定义·${tool.kind}`}
-        </Badge>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-mono text-sm font-medium">{tool.key}</span>
+        {tool.system ? (
+          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+            系统
+          </Badge>
+        ) : (
+          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+            自定义·{tool.kind}
+          </Badge>
+        )}
         {tool.deferred && (
-          <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
-            按需披露
+          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+            deferred
           </Badge>
         )}
         {!tool.enabled && (
-          <Badge variant="outline" className="border-destructive/30 px-1.5 py-0 text-[11px] text-destructive">
+          <Badge variant="outline" className="text-destructive px-1.5 py-0 text-[10px]">
             已停用
           </Badge>
         )}
-        <span className="ml-auto truncate text-xs text-muted-foreground">
-          {tool.agents.length === 0 ? "未绑定" : tool.agents.join(" · ")}
-        </span>
+        <Badge
+          variant="secondary"
+          className="ml-auto px-1.5 py-0 text-[10px] tabular-nums"
+          title={`累计调用 ${tool.calls ?? 0} 次`}
+        >
+          调用 {tool.calls ?? 0}
+        </Badge>
+      </div>
+      <p className="text-muted-foreground line-clamp-1 h-4 text-xs">
+        {tool.description || "（无描述）"}
+      </p>
+      <div className="mt-auto flex flex-wrap gap-1 pt-1">
+        {tool.agents.length === 0 && (
+          <span className="text-muted-foreground text-[10px]">（未绑定 Agent）</span>
+        )}
+        {tool.agents.map((a) => (
+          <Badge key={a} variant="outline" className="px-1.5 py-0 text-[10px]">
+            {a}
+          </Badge>
+        ))}
       </div>
     </button>
   );
@@ -391,14 +399,14 @@ export default function ToolsPage() {
   const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col gap-4 lg:gap-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">工具</h1>
-          <p className="mt-0.5 text-sm text-muted-foreground">系统工具描述与绑定，以及自定义工具（command / script / http）</p>
+          <p className="text-muted-foreground text-sm">系统工具的描述/绑定，以及自定义工具(command/script/http)</p>
         </div>
-        <div className="relative w-full sm:w-72">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <div className="relative w-64">
+          <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
           <Input
             className="h-8 pl-8 text-sm"
             placeholder="搜索工具名、描述、Agent…"
@@ -408,62 +416,76 @@ export default function ToolsPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="system" className="min-w-0 gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList>
-            <TabsTrigger value="system">
-              系统工具 <span className="ml-1 text-xs text-muted-foreground tabular-nums">{allSystemCount}</span>
-            </TabsTrigger>
-            <TabsTrigger value="custom">
-              自定义工具 <span className="ml-1 text-xs text-muted-foreground tabular-nums">{allCustomCount}</span>
-            </TabsTrigger>
-          </TabsList>
-          <span className="text-xs text-muted-foreground">
-            点击任意工具卡片编辑描述、参数默认值与 Agent 绑定
-          </span>
-        </div>
+      <Tabs defaultValue="system">
+        <TabsList>
+          <TabsTrigger value="system">系统工具</TabsTrigger>
+          <TabsTrigger value="custom">自定义工具</TabsTrigger>
+        </TabsList>
 
-        <TabsContent value="system" className="mt-0 min-w-0">
-          {systemTools.length === 0 ? (
-            <div className="rounded-xl border border-dashed py-12 text-center text-sm text-muted-foreground">
-              {query.trim() ? "没有匹配的系统工具" : "暂无系统工具，等待后端初始化"}
-            </div>
-          ) : (
-            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {systemTools.map((t) => (
-                <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
-              ))}
-            </div>
-          )}
+        <TabsContent value="system">
+          <Card>
+            <CardHeader>
+              <CardTitle>系统工具</CardTitle>
+              <CardDescription>
+                {query.trim()
+                  ? `${systemTools.length} / ${allSystemCount} 个匹配，点击卡片编辑描述、参数默认值与 Agent 绑定`
+                  : `共 ${allSystemCount} 个，点击卡片编辑描述、参数默认值与 Agent 绑定`}
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {systemTools.length === 0 ? (
+                <p className="text-muted-foreground py-6 text-center text-sm">
+                  {query.trim() ? "没有匹配的系统工具" : "（暂无系统工具，等待后端 seed）"}
+                </p>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {systemTools.map((t) => (
+                    <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </TabsContent>
 
-        <TabsContent value="custom" className="mt-0 flex min-w-0 flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-muted-foreground">
-              支持 shell（bash 声明）/ command（命令）/ script（Python）/ http（API）
-            </p>
-            <Button size="sm" onClick={() => setCustomEdit("new")}>
-              <PlusIcon /> 新建自定义工具
-            </Button>
-          </div>
-          {customTools.length === 0 ? (
-            <div className="rounded-xl border border-dashed py-12 text-center text-sm text-muted-foreground">
-              {query.trim() ? "没有匹配的自定义工具" : "暂无自定义工具，点击上方「新建自定义工具」创建"}
-            </div>
-          ) : (
-            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {customTools.map((t) => (
-                <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
-              ))}
-            </div>
-          )}
+        <TabsContent value="custom">
+          <Card>
+            <CardHeader>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <CardTitle>自定义工具</CardTitle>
+                  <CardDescription>
+                    {query.trim()
+                      ? `shell/command/script/http，${customTools.length} / ${allCustomCount} 个匹配，点击卡片编辑`
+                      : `shell(bash 声明) / command(命令) / script(Python) / http(API)，共 ${allCustomCount} 个，点击卡片编辑`}
+                  </CardDescription>
+                </div>
+                <Button size="sm" onClick={() => setCustomEdit("new")}>
+                  <PlusIcon /> 新建自定义工具
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {customTools.length === 0 ? (
+                <p className="text-muted-foreground py-6 text-center text-sm">
+                  {query.trim() ? "没有匹配的自定义工具" : "（暂无自定义工具，点击右上角「新建自定义工具」）"}
+                </p>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {customTools.map((t) => (
+                    <ToolGridCard key={t.key} tool={t} onClick={() => openTool(t)} />
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </TabsContent>
       </Tabs>
 
       <Sheet open={!!selected} onOpenChange={(o) => !o && setSelectedKey(null)}>
         <SheetContent
           side="right"
-          className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-lg data-[side=right]:lg:max-w-xl"
+          className="gap-0 p-0 data-[side=right]:w-[30vw] data-[side=right]:sm:max-w-[30vw]"
         >
           {selected && (
             <>

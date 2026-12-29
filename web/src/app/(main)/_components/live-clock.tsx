@@ -23,7 +23,7 @@ export function LiveClock({ className }: { className?: string }) {
     <time
       role="timer"
       className={cn(
-        "hidden rounded-md border border-border/80 bg-card/70 px-2 py-1 font-mono text-xs text-muted-foreground tabular-nums lg:inline-flex",
+        "hidden rounded-md border bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground tabular-nums sm:inline-flex",
         className,
       )}
       dateTime={now?.toISOString()}

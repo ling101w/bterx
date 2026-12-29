@@ -123,17 +123,17 @@ export function NavMain({ items }: NavMainProps) {
     <>
       {items.map((group) => (
         <Collapsible key={group.id} defaultOpen className="group/nav-group">
-          <SidebarGroup className="px-1 py-0.5 group-data-[collapsible=icon]:px-2">
+          <SidebarGroup className="px-1.5 py-1.5 group-data-[collapsible=icon]:px-2">
             {group.label && (
               <CollapsibleTrigger asChild>
-                <SidebarGroupLabel className="mb-0.5 h-5 cursor-pointer select-none gap-1 px-2 font-medium text-muted-foreground text-xs hover:text-sidebar-foreground group-data-[collapsible=icon]:pointer-events-none">
+                <SidebarGroupLabel className="mb-1 h-7 cursor-pointer select-none gap-1 px-1.5 font-medium text-muted-foreground text-xs hover:text-sidebar-foreground group-data-[collapsible=icon]:pointer-events-none">
                   <span>{group.label}</span>
                   <ChevronDown className="size-3.5 transition-transform duration-200 group-data-[state=closed]/nav-group:-rotate-90" />
                 </SidebarGroupLabel>
               </CollapsibleTrigger>
             )}
             <CollapsibleContent>
-              <SidebarGroupContent className="rounded-xl border border-border/75 bg-white p-1 shadow-[0_1px_2px_rgba(24,24,27,0.03)] dark:bg-card group-data-[collapsible=icon]:rounded-none group-data-[collapsible=icon]:border-0 group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:shadow-none">
+              <SidebarGroupContent className="rounded-xl bg-white p-1.5 shadow-[0_1px_2px_rgba(28,25,23,0.04)] ring-1 ring-black/[0.04] dark:bg-card dark:ring-white/[0.06] group-data-[collapsible=icon]:rounded-none group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:shadow-none group-data-[collapsible=icon]:ring-0">
                 <SidebarMenu className="gap-0.5">
                   {group.items.map((item) => (
                     <NavItem
@@ -201,7 +201,7 @@ function InterceptPendingBadge() {
   }, []);
   if (count === 0) return null;
   return (
-    <SidebarMenuBadge className="flex h-5 min-w-5 items-center justify-center rounded-md bg-[#c84b31] px-1.5 text-[11px] font-semibold leading-none text-white tabular-nums">
+    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
       {count > 99 ? "99+" : count}
     </SidebarMenuBadge>
   );
@@ -215,7 +215,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
         aria-disabled={item.disabled}
         tooltip={item.title}
         isActive={isActive}
-        className="h-7 gap-2 rounded-lg px-2.5 text-[13px] text-sidebar-foreground/90 hover:bg-secondary/80 hover:text-sidebar-foreground data-[active=true]:bg-sidebar-accent data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground [&_svg]:size-4 [&_svg]:text-sidebar-foreground/80 data-[active=true]:[&_svg]:text-sidebar-accent-foreground"
+        className="h-9 gap-2.5 rounded-lg px-2.5 text-[13.5px] text-sidebar-foreground/90 hover:bg-secondary/80 hover:text-sidebar-foreground data-[active=true]:bg-sidebar-accent data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground [&_svg]:size-[18px] [&_svg]:text-sidebar-foreground/80 data-[active=true]:[&_svg]:text-sidebar-accent-foreground"
       >
         <Link
           prefetch={false}

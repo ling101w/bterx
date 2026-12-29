@@ -197,7 +197,7 @@ export function FindingsTable({
           <col />
           <col className="w-44" />
           <col className="w-28" />
-          <col className="w-32" />
+          <col className="w-44" />
           <col className="w-24" />
           <col className="w-48" />
         </colgroup>
@@ -217,7 +217,7 @@ export function FindingsTable({
             <TableHead>漏洞名称</TableHead>
             <TableHead className="w-44">资产</TableHead>
             <TableHead className="w-28">状态</TableHead>
-            <TableHead className="w-32">所属任务</TableHead>
+            <TableHead className="w-44">所属任务</TableHead>
             <TableHead className="w-24">时间</TableHead>
             <TableHead className="w-48">操作</TableHead>
           </TableRow>

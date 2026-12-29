@@ -212,9 +212,36 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
+        {onPickFiles && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                // FileList 与 input 元素活绑定:必须先快照成数组,再清空 value,
+                // 否则异步的 onPickFiles(比如草稿态要先建会话)恢复执行时会拿到空列表。
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = ""; // allow re-picking the same file
+                if (picked.length > 0) onPickFiles(picked);
+              }}
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={disabled || uploading}
+              title="上传文件"
+            >
+              {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
+            </Button>
+          </>
+        )}
         <MentionTextarea
-          className="max-h-40 min-h-10 w-full min-w-0 resize-none"
+          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
           rows={1}
           placeholder={placeholder}
           value={value}
@@ -222,62 +249,28 @@ function Composer({
           onValueChange={onChange}
           onKeyDown={onKeyDown}
         />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {leftSlot ? <div className="min-w-0 shrink-0">{leftSlot}</div> : null}
-            {onPickFiles && (
-              <>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    // FileList 与 input 元素活绑定:必须先快照成数组,再清空 value,
-                    // 否则异步的 onPickFiles(比如草稿态要先建会话)恢复执行时会拿到空列表。
-                    const picked = Array.from(e.target.files ?? []);
-                    e.target.value = ""; // allow re-picking the same file
-                    if (picked.length > 0) onPickFiles(picked);
-                  }}
-                />
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={disabled || uploading}
-                  title="上传文件"
-                  aria-label="上传文件"
-                >
-                  {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
-                </Button>
-              </>
-            )}
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {running && allowBtw && isBtwCommand(value) && (
-              <Button size="icon-sm" onClick={onSend} aria-label="发送旁路问题" title="发送旁路问题">
-                <ArrowUpIcon />
-              </Button>
-            )}
-            {running ? (
-              // while a run is in flight the send button becomes a stop button —
-              // aborts just this session (the trigger queue keeps going).
-              <Button size="icon-sm" variant="destructive" onClick={onStop} disabled={stopDisabled} title="停止本次运行">
-                <Square className="size-3.5 fill-current" />
-              </Button>
-            ) : (
-              <Button
-                size="icon-sm"
-                onClick={onSend}
-                disabled={disabled || (!value.trim() && atts.length === 0)}
-                title="发送消息"
-                aria-label="发送消息"
-              >
-                <ArrowUpIcon />
-              </Button>
-            )}
-          </div>
-        </div>
+        {running && allowBtw && isBtwCommand(value) && (
+          <Button size="icon" onClick={onSend} aria-label="发送旁路问题" title="发送旁路问题">
+            <ArrowUpIcon />
+          </Button>
+        )}
+        {running ? (
+          // while a run is in flight the send button becomes a stop button —
+          // aborts just this session (the trigger queue keeps going).
+          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title="停止本次运行">
+            <Square className="size-3.5 fill-current" />
+          </Button>
+        ) : (
+          <Button
+            size="icon"
+            onClick={onSend}
+            disabled={disabled || (!value.trim() && atts.length === 0)}
+            title="发送消息"
+            aria-label="发送消息"
+          >
+            <ArrowUpIcon />
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -304,20 +297,20 @@ function LLMProfileRow({
   const label = current ? current.name : `默认${activeDefault ? `（${activeDefault.name}）` : ""}`;
 
   return (
-    <div className="flex min-w-0 shrink-0 items-center gap-1.5 border-t border-border/60 bg-muted/20 px-3 py-2">
-      <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="truncate text-xs text-muted-foreground" title={label}>
-        模型：{label}
+    <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
+      <ZapIcon className="text-muted-foreground/50 size-3 shrink-0" />
+      <span className="truncate text-muted-foreground/70 text-xs" title={label}>
+        {label}
       </span>
       <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
         <PopoverTrigger asChild>
           <button
             type="button"
             disabled={disabled}
-            className="flex shrink-0 items-center gap-0.5 text-xs font-medium text-foreground hover:underline disabled:pointer-events-none disabled:opacity-40"
+            className="flex shrink-0 items-center gap-0.5 text-primary text-xs hover:underline disabled:pointer-events-none disabled:opacity-40"
           >
             更换
-            <ChevronDownIcon className="size-3.5" />
+            <ChevronDownIcon className="size-3" />
           </button>
         </PopoverTrigger>
         <PopoverContent align="start" className="w-64 p-1">
@@ -427,7 +420,7 @@ function DraftChat({
 
   const agentPicker = (
     <Select value={agentKey} onValueChange={setAgentKey}>
-      <SelectTrigger size="sm" className="w-36 sm:w-40">
+      <SelectTrigger className="w-full sm:w-40">
         <SelectValue placeholder="选择 Agent…" />
       </SelectTrigger>
       <SelectContent>
@@ -453,14 +446,12 @@ function DraftChat({
   return (
     <>
       {/* empty / landing state fills the panel */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-        <div className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/50 text-foreground">
-          <Bot className="size-6" />
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
+        <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
+          <Bot className="text-primary size-6" />
         </div>
-        <div className="text-base font-medium tracking-tight">与「{agent?.name ?? "Agent"}」开始对话</div>
-        {agent?.description && (
-          <p className="max-w-md text-xs leading-relaxed text-muted-foreground">{agent.description}</p>
-        )}
+        <div className="text-sm font-medium">开始和「{agent?.name ?? "Agent"}」对话</div>
+        {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
       </div>
 
       <Composer
@@ -1363,11 +1354,11 @@ export default function ChatPage() {
   return (
     <div
       data-content-padding="false"
-      className="flex h-[calc(100svh-3rem)] min-w-0 flex-col overflow-hidden p-4 lg:p-6"
+      className="flex h-[calc(100svh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100svh-4rem)] md:p-6"
     >
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,13rem)_minmax(0,1fr)] gap-4 lg:grid-cols-[18rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
         {/* left: conversation list */}
-        <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/90 bg-card shadow-[0_1px_2px_rgba(24,24,27,0.03)]">
+        <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
               <PlusIcon /> 新建对话
@@ -1519,7 +1510,7 @@ export default function ChatPage() {
         </div>
 
         {/* right: chat view */}
-        <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/90 bg-card shadow-[0_1px_2px_rgba(24,24,27,0.03)]">
+        <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
           {selected ? (
             <ChatView
               key={selected.id}
