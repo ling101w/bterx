@@ -544,7 +544,7 @@ func (s *Server) proxyPoolTickLocked(forceHealth bool) proxyPoolTickOutcome {
 			if !e.Enabled || strings.TrimSpace(e.RawURL) == "" {
 				continue
 			}
-			if e.Health == "unknown" || (e.Health == "unhealthy-cooling" && (e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= cooldown)) {
+			if e.Health == "" || e.Health == "unknown" || (e.Health == "unhealthy-cooling" && (e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= cooldown)) {
 				healthDue = true
 				break
 			}

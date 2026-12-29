@@ -790,6 +790,8 @@ func buildContainerPiEnv(containerProxy, bridgeURL, bridgeToken, agentDir, wordl
 			"HTTPS_PROXY="+p,
 			"http_proxy="+p,
 			"https_proxy="+p,
+			"ALL_PROXY="+p,
+			"all_proxy="+p,
 		)
 	}
 	return env
