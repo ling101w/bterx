@@ -141,3 +141,56 @@ func TestMatchStatusChangeRequiresOptIn(t *testing.T) {
 		t.Fatal("创建事件不应依赖 on_status_change")
 	}
 }
+
+func TestMatchOperationalEventsExcludesApprovalPendingByDefault(t *testing.T) {
+	defaultOps := []string{
+		EventLLMRateLimited,
+		EventProxyDegraded,
+		EventProxyExhausted,
+		EventCoordinatorPaused,
+		EventTaskCompleted,
+		EventTaskTimeout,
+		EventMonitorChange,
+	}
+
+	// 未开启 on_operational_events：所有运维事件均不命中。
+	off := Filter{MinSeverity: "low"}
+	for _, kind := range append([]string{EventApprovalPending}, defaultOps...) {
+		if Match(off, Snapshot{Kind: kind, Severity: "high"}) {
+			t.Errorf("未开启运维告警时 %s 不应命中", kind)
+		}
+	}
+
+	// 开启 on_operational_events（默认配置）：
+	// 排除 approval_pending，放行限流/代理/协调者/任务完成等运维事件。
+	on := Filter{MinSeverity: "critical", OnOperationalEvents: true}
+	if Match(on, Snapshot{Kind: EventApprovalPending, Severity: "high", TaskID: 3}) {
+		t.Fatal("开启 on_operational_events 后默认不应推送 approval_pending（转人工审批）")
+	}
+	for _, kind := range defaultOps {
+		if !Match(on, Snapshot{Kind: kind, Severity: "medium"}) {
+			t.Errorf("开启 on_operational_events 后 %s 应命中", kind)
+		}
+	}
+
+	// 显式指定 event_kinds 仍可按需接收 approval_pending。
+	explicit := Filter{EventKinds: []string{EventApprovalPending}}
+	if !Match(explicit, Snapshot{Kind: EventApprovalPending, Severity: "high"}) {
+		t.Fatal("显式列入 event_kinds 时应允许接收 approval_pending")
+	}
+	if Match(explicit, Snapshot{Kind: EventLLMRateLimited, Severity: "high"}) {
+		t.Fatal("显式 event_kinds 白名单之外的事件不应命中")
+	}
+
+	// 限定 task_ids 时：带 task_id 的运维事件按任务过滤，全局系统事件（TaskID=0）仍放行。
+	scoped := Filter{OnOperationalEvents: true, TaskIDs: []int64{5}}
+	if !Match(scoped, Snapshot{Kind: EventLLMRateLimited, Severity: "high", TaskID: 0}) {
+		t.Fatal("全局限流告警（TaskID=0）应命中已开启运维告警的渠道")
+	}
+	if !Match(scoped, Snapshot{Kind: EventProxyDegraded, Severity: "high", TaskID: 5}) {
+		t.Fatal("匹配 task_id 的代理超时告警应命中")
+	}
+	if Match(scoped, Snapshot{Kind: EventProxyDegraded, Severity: "high", TaskID: 9}) {
+		t.Fatal("不匹配 task_id 的代理超时告警不应命中")
+	}
+}

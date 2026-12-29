@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"zhixu/db"
+	"zhixu/llmpool"
 	"zhixu/notify"
 )
 
@@ -947,5 +948,114 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			"（notifyMaxSendsPerChannelPerTick=%d × notifySendTimeout=%v）——"+
 			"改这三个常量中的任意一个都要同步检查另外两个",
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
+	}
+}
+
+func TestOperationalNotifyPolicyCooldownAndPausedTask(t *testing.T) {
+	f := newNotifyFixture(t)
+	// 飞书机器人返回 code=0。
+	var mu sync.Mutex
+	var payloads []string
+	feishuHook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		payloads = append(payloads, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"msg":"success"}`)
+	}))
+	t.Cleanup(feishuHook.Close)
+
+	opsChID := f.createChannel(t, map[string]any{
+		"name":   "运维飞书群",
+		"kind":   notify.KindFeishu,
+		"mode":   db.NotifyModeRealtime,
+		"config": map[string]any{"webhook": feishuHook.URL},
+		"filter": map[string]any{
+			"min_severity":          "critical",
+			"on_operational_events": true,
+		},
+	})
+
+	// 1) 转人工审批默认不推送到运维群。
+	f.s.EnqueueOperationalNotify(context.Background(), notify.EventApprovalPending, f.taskID, "high",
+		"高危工具 Bash 等待人工审批", "模型审批超时")
+
+	// 2) 代理耗尽等重大告警正常入队，且同 key 在冷却窗口内去重。
+	if !f.s.EnqueueOperationalNotifyWithCooldown(context.Background(), notify.EventProxyExhausted, f.taskID,
+		"proxy_exhausted", time.Hour, "high", "出口代理全部失效，重连耗尽", "连续 5/5 次重连失败") {
+		t.Fatal("首次代理耗尽告警应入队")
+	}
+	if f.s.EnqueueOperationalNotifyWithCooldown(context.Background(), notify.EventProxyExhausted, f.taskID,
+		"proxy_exhausted", time.Hour, "high", "出口代理全部失效（重复）", "冷却期内应被抑制") {
+		t.Fatal("冷却期内同 key 告警不应重复入队")
+	}
+
+	// 3) LLM 熔断状态回调：
+	//    - 未熔断的单次 429/网络波动不告警；
+	//    - 首次短冷却（<5m）瞬时 429 熔断可自愈，不告警；
+	//    - 持续熔断（Trips>=2）或硬额度耗尽（1310/402）应告警，且同 profile 冷却期内去重。
+	if f.s.notifyLLMHealthState(context.Background(), 999, llmpool.State{Fails: 1, LastError: "status 429: too many requests"}) {
+		t.Fatal("未触发熔断的瞬时限流不应告警")
+	}
+	if f.s.notifyLLMHealthState(context.Background(), 999, llmpool.State{
+		Fails:     0,
+		Trips:     1,
+		OpenUntil: time.Now().Add(time.Minute),
+		LastError: `status 429: {"code":4055,"error":"Too many requests"}`,
+	}) {
+		t.Fatal("首次 1 分钟短冷却瞬时限流可自愈，不应推送打扰")
+	}
+	if !f.s.notifyLLMHealthState(context.Background(), 999, llmpool.State{
+		Fails:     0,
+		Trips:     2,
+		OpenUntil: time.Now().Add(5 * time.Minute),
+		LastError: `status 429: {"code":4055,"error":"Too many requests"}`,
+	}) {
+		t.Fatal("无健康备用且连续第 2 次熔断（5m 冷却）应产生 llm_rate_limited 告警")
+	}
+	// 同 profile 在冷却期内不重复触发。
+	if f.s.notifyLLMHealthState(context.Background(), 999, llmpool.State{
+		Fails:     0,
+		Trips:     3,
+		OpenUntil: time.Now().Add(30 * time.Minute),
+		LastError: `status 429: {"code":4055,"error":"Too many requests"}`,
+	}) {
+		t.Fatal("冷却期内同 profile 不应重复发送限流告警")
+	}
+	// 硬额度耗尽（1310）即使首次熔断也应立即告警（独立 profile 1000）。
+	if !f.s.notifyLLMHealthState(context.Background(), 1000, llmpool.State{
+		Fails:     0,
+		Trips:     1,
+		OpenUntil: time.Now().Add(12 * time.Hour),
+		LastError: `status 429: {"error":{"code":"1310","message":"您的限额已用完"}}`,
+	}) {
+		t.Fatal("1310 硬额度耗尽应立即触发高优告警")
+	}
+
+	// 4) 暂停任务后，该任务的新增严重漏洞不得推送。
+	if _, _, err := f.pg.SetPausedRuntime(f.taskID, true); err != nil {
+		t.Fatal(err)
+	}
+	f.record(t, "远程代码执行", "critical")
+
+	f.deliver(t, opsChID, "https://zhixu.local")
+
+	mu.Lock()
+	got := append([]string(nil), payloads...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("期望仅收到 3 条重大运维告警（代理耗尽 + 持续限流 + 额度耗尽，不含审批/短自愈/暂停漏洞），实际收到 %d 条:\n%v", len(got), got)
+	}
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{`"schema":"2.0"`, "代理池全部失效", "模型限流 / 额度熔断", "模型额度耗尽已熔断", "/system/llm"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("运维卡片缺少 %q:\n%s", want, joined)
+		}
+	}
+	for _, forbid := range []string{"等待人工审批", "远程代码执行", "冷却期内应被抑制"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("不应推送 %q:\n%s", forbid, joined)
+		}
 	}
 }

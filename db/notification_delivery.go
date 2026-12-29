@@ -110,6 +110,34 @@ type claimQuery struct {
 	args []any
 }
 
+// pausedFindingTaskCond 匹配来源任务已暂停或已软删的漏洞类投递事件。
+// 运维类事件（如协调者暂停、代理超时/耗尽、模型限流等）刻意豁免，避免吞掉告警。
+const pausedFindingTaskCond = `e.kind IN ('finding_created','finding_status_changed')
+  AND (e.snapshot->>'task_id') ~ '^[1-9][0-9]*$'
+  AND EXISTS (
+    SELECT 1 FROM tasks t
+    WHERE t.id = (e.snapshot->>'task_id')::bigint
+      AND (t.paused OR t.status = 'paused' OR t.deleted_at IS NOT NULL)
+  )`
+
+// SkipPausedTaskDeliveries 将已暂停（或已软删）任务的待发漏洞投递标记为 skipped，
+// 确保暂停后的任务不再推送积压漏洞，且不会把通知页「待发送 / 最久积压」指标拉红。
+// channelID > 0 时仅处理该渠道；channelID == 0 时扫描全部渠道。
+func (d *DB) SkipPausedTaskDeliveries(ctx context.Context, channelID int64) (int64, error) {
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries d
+SET state = $1, last_error = $2
+FROM notification_events e
+WHERE d.event_id = e.id
+  AND (d.state = $3 OR (d.state = $4 AND d.next_attempt_at <= now()))
+  AND ($5::bigint = 0 OR d.channel_id = $5::bigint)
+  AND `+pausedFindingTaskCond,
+		NotifyStateSkipped, "任务已暂停，跳过推送", NotifyStatePending, NotifyStateSending, channelID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ClaimRealtimeDeliveries 领取某渠道一批到期的实时投递，最多 limit 条。
 //
 // 刻意按**单个渠道**领取而不是「全局领一批再挑着发」：限流闸在投递引擎里按渠道
@@ -119,8 +147,7 @@ type claimQuery struct {
 //
 // 条件含「租约已过期的 sending」——那是崩溃自愈的落点。lease 必须显著大于单次
 // 投递的最坏耗时（渠道 HTTP 客户端超时 15 秒），否则同一行会被两个 dispatcher
-// 同时投递。同时挡掉已停用渠道：停用操作已把存量投递标记为 skipped，
-// 这里再拦一道，避免停用与领取并发时的漏网。
+// 同时投递。同时挡掉已停用渠道与已暂停任务的漏洞投递，避免并发窗口漏网。
 func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -128,8 +155,10 @@ func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit
 	return d.claimDeliveries(ctx, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
   AND c.enabled AND c.mode = $4
+  AND NOT (` + pausedFindingTaskCond + `)
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $5`,
@@ -151,7 +180,9 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
 	err := d.QueryRowContext(ctx, `SELECT EXISTS (
   SELECT 1 FROM notification_deliveries d
   JOIN notification_channels c ON c.id = d.channel_id
+  JOIN notification_events e ON e.id = d.event_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
+    AND NOT (`+pausedFindingTaskCond+`)
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -186,7 +217,9 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 	out, err := d.claimDeliveries(ctx, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
+  AND NOT (` + pausedFindingTaskCond + `)
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,

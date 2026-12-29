@@ -25,6 +25,9 @@ type Snapshot struct {
 // Item 是一条待推送的漏洞，供渠道渲染。
 type Item struct {
 	FindingID int64
+	TaskID    int64
+	TaskName  string
+	EventKind string
 	Name      string
 	VulnClass string
 	Severity  string

@@ -1,12 +1,17 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"zhixu/agent"
 	"zhixu/db"
 	"zhixu/llmpool"
+	"zhixu/notify"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -19,9 +24,13 @@ import (
 // newLLMHealthRegistry builds the process-wide circuit-breaker registry, mirroring
 // state into PG so a cooling-off window survives a restart. Writes are async and
 // best-effort — the in-memory copy is authoritative.
-func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
+func newLLMHealthRegistry(pg *db.DB, onPersist ...func(id int64, st llmpool.State)) *llmpool.Registry {
 	if pg == nil {
 		return llmpool.NewRegistry(nil, nil)
+	}
+	var notifyFn func(id int64, st llmpool.State)
+	if len(onPersist) > 0 {
+		notifyFn = onPersist[0]
 	}
 	persist := func(id int64, st llmpool.State) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
@@ -32,6 +41,9 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 		go func() {
 			if err := pg.SaveLLMHealth(h); err != nil {
 				log.Printf("[llmpool] 熔断状态落库失败: %v", err)
+			}
+			if notifyFn != nil {
+				notifyFn(id, st)
 			}
 		}()
 	}
@@ -236,4 +248,147 @@ func poolLess(a, b LLMPoolMemberStatus) bool {
 		return a.Active
 	}
 	return a.Priority > b.Priority
+}
+
+// isRateLimitHint supplements isLLMRateLimitError with common Chinese/gateway
+// rate-limit phrases surfaced by LLM upstreams.
+func isRateLimitHint(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	for _, needle := range []string{
+		"http 429",
+		"rpm",
+		"tpm",
+		"concurrency limit",
+		"限流",
+		"请求过于频繁",
+		"并发超限",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateNotifySummary(s string, maxRunes int) string {
+	s = strings.TrimSpace(sanitizePGUTF8(maskSecrets(s)))
+	if maxRunes <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+// hasHealthyLLMFallback reports whether the failover pool is enabled and still
+// has at least one healthy (non-open) profile other than excludeProfileID.
+func (s *Server) hasHealthyLLMFallback(excludeProfileID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
+		return false
+	}
+	profs, err := s.m.pg.PoolProfiles()
+	if err != nil {
+		return false
+	}
+	for _, p := range profs {
+		if p.ID == excludeProfileID {
+			continue
+		}
+		if s.llmHealth == nil || !s.llmHealth.IsOpen(p.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyLLMHealthState turns only severe, actionable LLM outages into
+// rate-limited operational alerts:
+//   - Hard quota/billing exhaustion (e.g. 1310 / 402) or auth revocation (401/403)
+//     that tripped the circuit breaker;
+//   - Sustained circuit-breaker trips (Trips >= 2 or cooldown >= 5m) when NO
+//     healthy fallback profile remains to keep tasks running.
+//
+// Pre-trip warnings, short 1-minute transient hiccups, and transient 429/5xx
+// trips that transparently fail over to another healthy pool profile stay silent.
+func (s *Server) notifyLLMHealthState(ctx context.Context, profileID int64, st llmpool.State) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || profileID <= 0 {
+		return false
+	}
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	errText := strings.TrimSpace(st.LastError)
+	if errText == "" {
+		return false
+	}
+	// Only alert when the circuit breaker has actually opened.
+	isTripped := st.Open() && st.Fails == 0 && st.Trips > 0
+	if !isTripped {
+		return false
+	}
+	errObj := errors.New(errText)
+	isQuota := agent.IsQuotaExhaustedMessage(errText)
+	isAuth := isUpstreamAuthOrRestrictedError(errObj)
+	isRateLimit := isLLMRateLimitError(errObj) || isRateLimitHint(errText)
+
+	if !isQuota && !isAuth {
+		// Transient 429/5xx: if a healthy backup model can seamlessly take over,
+		// or if this is only the first short (<5m) self-healing cool-off, stay quiet.
+		if s.hasHealthyLLMFallback(profileID) {
+			return false
+		}
+		if st.Trips < 2 && time.Until(st.OpenUntil) < 5*time.Minute {
+			return false
+		}
+	}
+
+	profileLabel := fmt.Sprintf("配置 #%d", profileID)
+	if p, err := s.m.pg.ProfileByID(profileID); err == nil && p != nil {
+		switch {
+		case p.Name != "" && p.Model != "":
+			profileLabel = fmt.Sprintf("%s (%s)", p.Name, p.Model)
+		case p.Name != "":
+			profileLabel = p.Name
+		case p.Model != "":
+			profileLabel = p.Model
+		}
+	}
+	maskedErr := truncateNotifySummary(errText, 240)
+	var (
+		title   string
+		summary string
+	)
+	switch {
+	case isQuota:
+		title = fmt.Sprintf("模型额度耗尽已熔断：%s", profileLabel)
+		summary = fmt.Sprintf("配置 %s 触发额度/余额上限并熔断（累计第 %d 次，冷却至 %s）：%s",
+			profileLabel, st.Trips, st.OpenUntil.Local().Format("2006-01-02 15:04:05"), maskedErr)
+	case isAuth:
+		title = fmt.Sprintf("模型鉴权失效已熔断：%s", profileLabel)
+		summary = fmt.Sprintf("配置 %s 鉴权被拒或账号受限已熔断（累计第 %d 次，冷却至 %s）：%s",
+			profileLabel, st.Trips, st.OpenUntil.Local().Format("2006-01-02 15:04:05"), maskedErr)
+	case isRateLimit:
+		title = fmt.Sprintf("模型持续限流已熔断（无健康备用）：%s", profileLabel)
+		summary = fmt.Sprintf("配置 %s 连续限流熔断且当前无健康备用模型可接管（累计第 %d 次，冷却至 %s）：%s",
+			profileLabel, st.Trips, st.OpenUntil.Local().Format("2006-01-02 15:04:05"), maskedErr)
+	default:
+		title = fmt.Sprintf("模型持续异常已熔断（无健康备用）：%s", profileLabel)
+		summary = fmt.Sprintf("配置 %s 连续调用失败熔断且当前无健康备用模型可接管（累计第 %d 次，冷却至 %s）：%s",
+			profileLabel, st.Trips, st.OpenUntil.Local().Format("2006-01-02 15:04:05"), maskedErr)
+	}
+	return s.EnqueueOperationalNotifyWithCooldown(
+		ctx,
+		notify.EventLLMRateLimited,
+		0,
+		fmt.Sprintf("llm_trip:%d", profileID),
+		defaultOperationalNotifyCooldown,
+		"high",
+		title,
+		summary,
+	)
 }

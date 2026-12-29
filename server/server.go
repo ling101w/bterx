@@ -234,6 +234,8 @@ type Server struct {
 	connectorGuard    *connectors.DispatchGuard
 	monitorWG         sync.WaitGroup
 	workbenchFocus    sync.Map // taskID (int64) -> string (latest human UI "正在看" focus)
+	opNotifyMu        sync.Mutex
+	opNotifyLast      map[string]time.Time // dedupKey -> last operational alert enqueue time
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -274,12 +276,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg), piLLMGate: newLLMConcurrencyGate(0),
+		provByProfile:  map[int64]*provEntry{}, piLLMGate: newLLMConcurrencyGate(0),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		workerContainers: agent.NewTaskContainerManager(m.LoadEffectiveWorkerContainerConfig()),
 		verifierSem:      make(chan struct{}, findingVerifierMaxConcurrency),
 		reauthTracker:    vault.NewReauthTracker(),
-		connectorGuard:   connectors.NewDispatchGuard()}
+		connectorGuard:   connectors.NewDispatchGuard(),
+		opNotifyLast:     map[string]time.Time{}}
+	s.llmHealth = newLLMHealthRegistry(m.pg, func(id int64, st llmpool.State) {
+		s.notifyLLMHealthState(s.ctx, id, st)
+	})
 	if kr, kerr := vault.LoadOrCreateKeyring(dataDir); kerr == nil {
 		s.vaultKeyring = kr
 	} else {

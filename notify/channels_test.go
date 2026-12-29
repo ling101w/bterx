@@ -157,6 +157,9 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 			t.Fatalf("应发交互式卡片，得到 %v", body["msg_type"])
 		}
 		card, _ := body["card"].(map[string]any)
+		if card["schema"] != "2.0" {
+			t.Fatalf("应使用飞书 Card JSON 2.0，得到 schema=%v", card["schema"])
+		}
 		header, _ := card["header"].(map[string]any)
 		if header["template"] != "orange" {
 			t.Errorf("high 级别应为 orange 配色，得到 %v", header["template"])
@@ -165,29 +168,133 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 		if body["sign"] == nil || body["timestamp"] == nil {
 			t.Fatalf("缺少加签参数: %v", body)
 		}
-		// 卡片元素里应包含一个按钮，其 url 指向漏洞详情。
-		elements, _ := card["elements"].([]any)
+		// Card 2.0 按钮直接位于 body.elements，使用 behaviors[0].default_url 跳转。
+		cardBody, _ := card["body"].(map[string]any)
+		elements, _ := cardBody["elements"].([]any)
 		foundButton := false
 		for _, e := range elements {
 			em, _ := e.(map[string]any)
-			if em["tag"] != "action" {
+			if em["tag"] != "button" {
 				continue
 			}
-			actions, _ := em["actions"].([]any)
-			for _, a := range actions {
-				am, _ := a.(map[string]any)
-				if am["url"] == "https://artex.local/function/findings/detail?id=42" {
+			behaviors, _ := em["behaviors"].([]any)
+			for _, b := range behaviors {
+				bm, _ := b.(map[string]any)
+				if bm["type"] == "open_url" && bm["default_url"] == "https://artex.local/function/findings/detail?id=42" {
 					foundButton = true
 				}
 			}
 		}
 		if !foundButton {
-			t.Fatal("卡片里没有指向详情页的按钮")
+			t.Fatal("卡片 body.elements 里没有指向详情页的 Card 2.0 按钮")
 		}
 	})
 	cfg := map[string]any{"webhook": srv.URL, "secret": secret}
 	if _, err := (feishuChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
 		t.Fatalf("投递失败: %v", err)
+	}
+}
+
+func TestFeishuBatchCardV2HighestSeverityAndFolding(t *testing.T) {
+	// 故意把 medium 放在第 0 条、critical 放在后面，验证顶栏按最高危级取 red。
+	m := Message{
+		Batch:         true,
+		WindowMinutes: 1440,
+		HomeURL:       "https://zhixu.local/function/findings",
+		Items: []Item{
+			{FindingID: 1, TaskID: 6, TaskName: "idx", Name: "中危信息泄露", Severity: "medium", Assets: []string{"api.idx.example"}},
+			{FindingID: 2, TaskID: 5, TaskName: "pos", Name: "未授权后台接管 <at id=all></at>", Severity: "critical", Assets: []string{"admin.pos.example"}},
+			{FindingID: 3, TaskID: 5, TaskName: "pos", Name: "SQL 注入", Severity: "high", Assets: []string{"db.pos.example"}},
+		},
+	}
+	card, kept := BuildFeishuCard(m)
+	if kept != 3 {
+		t.Fatalf("应全部装下 3 条，得到 kept=%d", kept)
+	}
+	if card["schema"] != "2.0" {
+		t.Fatalf("应为 schema 2.0，得到 %v", card["schema"])
+	}
+	header, _ := card["header"].(map[string]any)
+	if header["template"] != "red" {
+		t.Fatalf("含 critical 时顶栏应为 red（不应取首条 medium 的 yellow），得到 %v", header["template"])
+	}
+	sub, _ := header["subtitle"].(map[string]any)
+	if !strings.Contains(sub["content"].(string), "近 24 小时") {
+		t.Fatalf("1440 分钟应渲染为「近 24 小时」，得到 %v", sub["content"])
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("序列化卡片失败: %v", err)
+	}
+	rawStr := string(raw)
+	// 中危条目应收入折叠面板。
+	if !strings.Contains(rawStr, `"tag":"collapsible_panel"`) {
+		t.Fatalf("混合危级汇总应包含中低危折叠面板:\n%s", rawStr)
+	}
+	// 不可信内容中的 <at id=all> 必须被转义，不得原样注入。
+	if strings.Contains(rawStr, "<at id=all>") {
+		t.Fatalf("未转义不可信 <at> 标签，存在卡片标签注入:\n%s", rawStr)
+	}
+}
+
+func TestFeishuOperationalCard(t *testing.T) {
+	m := Message{
+		Items: []Item{{
+			TaskID:    3,
+			TaskName:  "tolead",
+			EventKind: "approval_pending",
+			Severity:  "high",
+			Name:      "Bash 命令等待审批",
+			Summary:   "模型审批超时，等待人工确认",
+			DetailURL: "https://zhixu.local/function/tasks/detail?id=3",
+		}},
+	}
+	card, kept := BuildFeishuCard(m)
+	if kept != 1 {
+		t.Fatalf("期望 kept=1，得到 %d", kept)
+	}
+	raw, _ := json.Marshal(card)
+	if !strings.Contains(string(raw), "前往处理人工审批") {
+		t.Fatalf("审批通知应含专属按钮文案:\n%s", raw)
+	}
+
+	// 新增限流与代理超时运维卡片：验证中文标签、配色模板与全局配置按钮文案。
+	llmCard, llmKept := BuildFeishuCard(Message{
+		Items: []Item{{
+			EventKind: EventLLMRateLimited,
+			Severity:  "high",
+			Name:      "模型触发限流已熔断：DeepSeek-V4.1-Flash",
+			Summary:   "上游返回 HTTP 429，冷却至 12:30:00",
+			DetailURL: "https://zhixu.local/system/llm",
+		}},
+	})
+	if llmKept != 1 {
+		t.Fatalf("期望 llmKept=1，得到 %d", llmKept)
+	}
+	llmRaw, _ := json.Marshal(llmCard)
+	for _, want := range []string{"模型限流 / 额度熔断", "查看模型配置", "全局系统"} {
+		if !strings.Contains(string(llmRaw), want) {
+			t.Fatalf("限流告警卡片缺少 %q:\n%s", want, llmRaw)
+		}
+	}
+
+	proxyCard, proxyKept := BuildFeishuCard(Message{
+		Items: []Item{{
+			EventKind: EventProxyDegraded,
+			Severity:  "medium",
+			Name:      "出口代理超时/异常已自动切换",
+			Summary:   "原代理探测超时，已切换至备用节点",
+			DetailURL: "https://zhixu.local/system/settings",
+		}},
+	})
+	if proxyKept != 1 {
+		t.Fatalf("期望 proxyKept=1，得到 %d", proxyKept)
+	}
+	proxyRaw, _ := json.Marshal(proxyCard)
+	for _, want := range []string{"出口代理不可用", "查看代理配置"} {
+		if !strings.Contains(string(proxyRaw), want) {
+			t.Fatalf("代理超时告警卡片缺少 %q:\n%s", want, proxyRaw)
+		}
 	}
 }
 

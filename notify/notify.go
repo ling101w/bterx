@@ -30,20 +30,32 @@ const (
 	EventTaskCompleted        = "task_completed"
 	EventTaskTimeout          = "task_timeout"
 	EventProxyExhausted       = "proxy_exhausted"
+	EventProxyDegraded        = "proxy_degraded"
+	EventLLMRateLimited       = "llm_rate_limited"
 	EventMonitorChange        = "monitor_change"
 )
 
 // IsOperationalEvent reports whether kind is a non-finding operational alert
-// (human approval wait, coordinator failure pause, task terminal, proxy failure,
-// or continuous monitor change).
+// (human approval wait, coordinator failure pause, task terminal, proxy failure/
+// timeout, LLM rate limit/quota trip, or continuous monitor change).
 func IsOperationalEvent(kind string) bool {
 	switch kind {
 	case EventApprovalPending, EventCoordinatorPaused, EventTaskCompleted,
-		EventTaskTimeout, EventProxyExhausted, EventMonitorChange:
+		EventTaskTimeout, EventProxyExhausted, EventProxyDegraded,
+		EventLLMRateLimited, EventMonitorChange:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsDefaultOperationalEvent reports whether kind is matched by default when a
+// channel enables OnOperationalEvents without specifying an explicit EventKinds
+// allowlist. EventApprovalPending is excluded by default to avoid spamming ops
+// channels with high-frequency human-approval prompts; operators who still need
+// approval alerts can opt in explicitly via Filter.EventKinds.
+func IsDefaultOperationalEvent(kind string) bool {
+	return IsOperationalEvent(kind) && kind != EventApprovalPending
 }
 
 // OperationalEventLabel returns a concise Chinese label for operational events.
@@ -59,6 +71,10 @@ func OperationalEventLabel(kind string) string {
 		return "⌛ 任务已超时"
 	case EventProxyExhausted:
 		return "⚠️ 代理池全部失效"
+	case EventProxyDegraded:
+		return "🌐 出口代理不可用"
+	case EventLLMRateLimited:
+		return "🚦 模型限流 / 额度熔断"
 	case EventMonitorChange:
 		return "🔔 持续监控发现变更"
 	default:

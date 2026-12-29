@@ -872,3 +872,181 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 		t.Fatalf("快照缺少渲染字段: %+v", snap)
 	}
 }
+
+func TestFanOutSkipsPausedTaskAndDedupsAlreadySentFinding(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+
+	tk, err := d.CreateTask("暂停静音分派测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+
+	ch := newTestChannel(t, d, notify.KindFeishu, NotifyModeRealtime, `{"on_operational_events":true,"on_status_change":true}`)
+
+	// 先暂停任务。
+	if _, _, err := d.SetPausedRuntime(tk.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	evFinding := addTestEvent(t, d, notify.EventFindingCreated, 9501, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", VulnClass: "SQL注入", Name: "暂停期间漏报",
+	})
+	evStatus := addTestEvent(t, d, notify.EventFindingStatusChanged, 9501, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", FromStatus: "pending", ToStatus: "fixed",
+	})
+	// 运维告警（代理超时、协调者暂停）即使任务处于暂停态也应照常分派。
+	evProxy := addTestEvent(t, d, notify.EventProxyDegraded, 0, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", Name: "出口代理超时自动暂停",
+	})
+	// 转人工审批默认排除，即使任务活跃/暂停都不分派。
+	evApproval := addTestEvent(t, d, notify.EventApprovalPending, 0, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", Name: "等待人工审批",
+	})
+
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatalf("分派失败: %v", err)
+	}
+
+	hasDelivery := func(evID int64) bool {
+		var exists bool
+		if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2)`, evID, ch.ID).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		return exists
+	}
+	if hasDelivery(evFinding) {
+		t.Fatal("已暂停任务的新增漏洞不应创建投递")
+	}
+	if hasDelivery(evStatus) {
+		t.Fatal("已暂停任务的漏洞状态变更不应创建投递")
+	}
+	if hasDelivery(evApproval) {
+		t.Fatal("默认运维告警不应推送 approval_pending")
+	}
+	if !hasDelivery(evProxy) {
+		t.Fatal("代理超时运维告警应照常分派")
+	}
+
+	// 恢复任务后验证「已推送过的 finding 绝不重复推送」：
+	if _, _, err := d.SetPausedRuntime(tk.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	evFirst := addTestEvent(t, d, notify.EventFindingCreated, 9502, notify.Snapshot{
+		TaskID: tk.ID, Severity: "critical", VulnClass: "RCE", Name: "首次发现",
+	})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sentIDs []int64
+	for _, dl := range claimed {
+		sentIDs = append(sentIDs, dl.ID)
+	}
+	if err := d.MarkDeliveriesSent(ctx, sentIDs); err != nil {
+		t.Fatal(err)
+	}
+	if !hasDelivery(evFirst) {
+		t.Fatal("恢复后首次漏洞应已分派并送达")
+	}
+
+	// 再次写入同一 finding_id 的 finding_created 事件（含同批次重复两条），均不得再产生投递。
+	evDup1 := addTestEvent(t, d, notify.EventFindingCreated, 9502, notify.Snapshot{
+		TaskID: tk.ID, Severity: "critical", VulnClass: "RCE", Name: "重复事件1",
+	})
+	evDup2 := addTestEvent(t, d, notify.EventFindingCreated, 9502, notify.Snapshot{
+		TaskID: tk.ID, Severity: "critical", VulnClass: "RCE", Name: "重复事件2",
+	})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if hasDelivery(evDup1) || hasDelivery(evDup2) {
+		t.Fatal("已推送过的 finding 不应再产生重复投递")
+	}
+}
+
+func TestSkipPausedTaskDeliveriesAndClaimGuard(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+
+	tk, err := d.CreateTask("暂停清理积压测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+
+	chDigest := newTestChannel(t, d, notify.KindFeishu, NotifyModeDigest, `{}`)
+	chRT := newTestChannel(t, d, notify.KindFeishu, NotifyModeRealtime, `{}`)
+
+	// 任务运行期间产生漏洞并已分派入 pending 队列。
+	addTestEvent(t, d, notify.EventFindingCreated, 9601, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", VulnClass: "SSRF", Name: "暂停前发现",
+	})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	// 催老 digest 队列，使其本应到期。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET created_at = now() - interval '2 hours' WHERE channel_id=$1`, chDigest.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 此时用户暂停任务：即使尚未跑 SkipPausedTaskDeliveries，领取与到期判定也必须立刻挡住。
+	if _, _, err := d.SetPausedRuntime(tk.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	due, err := d.DigestBatchDue(ctx, chDigest.ID, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if due {
+		t.Fatal("已暂停任务的待发汇总不应触发到期")
+	}
+	if got, err := d.ClaimDigestBatch(ctx, chDigest.ID, MaxDigestBatchSize, time.Minute); err != nil || len(got) != 0 {
+		t.Fatalf("已暂停任务的汇总不应被领取，得到 %d err=%v", len(got), err)
+	}
+	if got, err := d.ClaimRealtimeDeliveries(ctx, chRT.ID, 10, time.Minute); err != nil || len(got) != 0 {
+		t.Fatalf("已暂停任务的实时投递不应被领取，得到 %d err=%v", len(got), err)
+	}
+
+	// 执行 SkipPausedTaskDeliveries：存量 pending 应全部转为 skipped，且记录清晰原因。
+	n, err := d.SkipPausedTaskDeliveries(ctx, 0)
+	if err != nil {
+		t.Fatalf("SkipPausedTaskDeliveries 失败: %v", err)
+	}
+	if n < 2 {
+		t.Fatalf("期望至少跳过 2 条待发投递，实际 %d", n)
+	}
+	var pendingCnt int
+	if err := d.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id IN ($1,$2) AND state=$3`,
+		chDigest.ID, chRT.ID, NotifyStatePending).Scan(&pendingCnt); err != nil {
+		t.Fatal(err)
+	}
+	if pendingCnt != 0 {
+		t.Fatalf("跳过后不应残留 pending 投递，得到 %d", pendingCnt)
+	}
+
+	// 恢复任务后，先前被跳过的旧漏洞不重推；新发现的漏洞正常推送。
+	if _, _, err := d.SetPausedRuntime(tk.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.ClaimRealtimeDeliveries(ctx, chRT.ID, 10, time.Minute); err != nil || len(got) != 0 {
+		t.Fatalf("恢复后已跳过的旧投递不应自动重发，得到 %d err=%v", len(got), err)
+	}
+	addTestEvent(t, d, notify.EventFindingCreated, 9602, notify.Snapshot{
+		TaskID: tk.ID, Severity: "high", VulnClass: "XSS", Name: "恢复后新发现",
+	})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.ClaimRealtimeDeliveries(ctx, chRT.ID, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].FindingID != 9602 {
+		t.Fatalf("恢复后新漏洞应正常领取，得到 %+v", got)
+	}
+}

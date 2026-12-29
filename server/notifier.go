@@ -126,6 +126,9 @@ func (n *Notifier) step(ctx context.Context) {
 		log.Printf("[notify] 分派事件失败: %v", err)
 		return
 	}
+	if _, err := n.pg.SkipPausedTaskDeliveries(ctx, 0); err != nil {
+		log.Printf("[notify] 清理暂停任务待发投递失败: %v", err)
+	}
 	channels, err := n.pg.ListNotificationChannels(ctx)
 	if err != nil {
 		log.Printf("[notify] 读取渠道失败: %v", err)
@@ -182,6 +185,9 @@ func digestTickPlan() (tokens, claimLimit int) {
 
 // stepRealtime 领取并投递某渠道的实时任务，一条漏洞一条消息。
 func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+	if _, err := n.pg.SkipPausedTaskDeliveries(ctx, ch.ID); err != nil {
+		log.Printf("[notify] 清理暂停任务待发投递失败 channel=%d: %v", ch.ID, err)
+	}
 	deliveries, err := n.pg.ClaimRealtimeDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取实时投递失败 channel=%d: %v", ch.ID, err)
@@ -208,6 +214,9 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 
 // stepDigest 在批次到期时把某渠道的待发投递聚合成一条消息发出。
 func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+	if _, err := n.pg.SkipPausedTaskDeliveries(ctx, ch.ID); err != nil {
+		log.Printf("[notify] 清理暂停任务待发投递失败 channel=%d: %v", ch.ID, err)
+	}
 	window := n.digestInterval()
 	due, err := n.pg.DigestBatchDue(ctx, ch.ID, window)
 	if err != nil {
@@ -378,7 +387,13 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 	if err != nil {
 		return notify.Message{}, err
 	}
-	item, err := n.itemFor(ctx, snap, baseURL)
+	var taskNames map[int64]string
+	if snap.TaskID > 0 {
+		if names, err := n.pg.NotificationTaskNames(ctx, []int64{snap.TaskID}); err == nil {
+			taskNames = names
+		}
+	}
+	item, err := n.itemFor(ctx, snap, baseURL, taskNames)
 	if err != nil {
 		return notify.Message{}, err
 	}
@@ -394,8 +409,9 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 // 下标就会错位——本该失败的坏条目会被标成已送达，而好条目被误判为未送达。
 // 坏掉的那些由调用方显式标记失败，见 stepDigest。
 func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int) (notify.Message, []*db.NotificationDelivery, error) {
-	items := make([]notify.Item, 0, len(deliveries))
+	snaps := make([]notify.Snapshot, 0, len(deliveries))
 	included := make([]*db.NotificationDelivery, 0, len(deliveries))
+	taskIDs := make([]int64, 0, len(deliveries))
 	for _, dl := range deliveries {
 		snap, err := parseSnapshot(dl)
 		if err != nil {
@@ -404,15 +420,26 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 			log.Printf("[notify] 汇总批次中跳过无法解析的快照 delivery=%d: %v", dl.ID, err)
 			continue
 		}
-		item, err := n.itemFor(ctx, snap, baseURL)
+		snaps = append(snaps, snap)
+		included = append(included, dl)
+		if snap.TaskID > 0 {
+			taskIDs = append(taskIDs, snap.TaskID)
+		}
+	}
+	if len(snaps) == 0 {
+		return notify.Message{}, nil, fmt.Errorf("汇总批次 %d 条投递全部无法解析", len(deliveries))
+	}
+	taskNames, err := n.pg.NotificationTaskNames(ctx, taskIDs)
+	if err != nil {
+		log.Printf("[notify] 批量解析任务名失败: %v", err)
+	}
+	items := make([]notify.Item, 0, len(snaps))
+	for _, snap := range snaps {
+		item, err := n.itemFor(ctx, snap, baseURL, taskNames)
 		if err != nil {
 			return notify.Message{}, nil, err
 		}
 		items = append(items, item)
-		included = append(included, dl)
-	}
-	if len(items) == 0 {
-		return notify.Message{}, nil, fmt.Errorf("汇总批次 %d 条投递全部无法解析", len(deliveries))
 	}
 	return notify.Message{
 		Items:         items,
@@ -422,8 +449,8 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 	}, included, nil
 }
 
-// itemFor 把事件快照渲染成待推送条目，顺带解析资产名与详情回链。
-func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+// itemFor 把事件快照渲染成待推送条目，顺带解析资产名、任务名与详情回链。
+func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string, taskNames map[int64]string) (notify.Item, error) {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// 资产名解析失败不该阻止推送：读不到名字比收不到通知轻得多，
@@ -432,6 +459,9 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 	}
 	item := notify.Item{
 		FindingID:  snap.FindingID,
+		TaskID:     snap.TaskID,
+		TaskName:   taskNames[snap.TaskID],
+		EventKind:  snap.Kind,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
 		Severity:   snap.Severity,
@@ -441,8 +471,15 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		ToStatus:   snap.ToStatus,
 	}
 	if baseURL != "" {
-		if notify.IsOperationalEvent(snap.Kind) && snap.TaskID > 0 {
-			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
+		if notify.IsOperationalEvent(snap.Kind) {
+			switch {
+			case snap.TaskID > 0:
+				item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
+			case snap.Kind == notify.EventLLMRateLimited:
+				item.DetailURL = fmt.Sprintf("%s/system/llm", baseURL)
+			case snap.Kind == notify.EventProxyDegraded || snap.Kind == notify.EventProxyExhausted:
+				item.DetailURL = fmt.Sprintf("%s/system/settings", baseURL)
+			}
 		} else if snap.FindingID > 0 {
 			// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
 			// 它从 query 参数 id 读取漏洞 id。
@@ -452,9 +489,12 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 	return item, nil
 }
 
-// EnqueueOperationalNotify enqueues a non-finding operational alert (human
-// approval wait, coordinator pause, task terminal, proxy pool exhaustion, or
-// continuous monitor change) into notification_events for asynchronous fan-out.
+const defaultOperationalNotifyCooldown = 30 * time.Minute
+
+// EnqueueOperationalNotify enqueues a non-finding operational alert (coordinator
+// pause, task terminal, LLM rate limit/quota trip, proxy timeout/degradation/
+// exhaustion, continuous monitor change, or explicit approval wait) into
+// notification_events for asynchronous fan-out.
 func (s *Server) EnqueueOperationalNotify(ctx context.Context, kind string, taskID int64, severity, title, summary string) {
 	if s == nil || s.m == nil || s.m.pg == nil || !notify.IsOperationalEvent(kind) {
 		return
@@ -479,6 +519,47 @@ func (s *Server) EnqueueOperationalNotify(ctx context.Context, kind string, task
 	if _, err := s.m.pg.AddNotificationEvent(ctx, kind, 0, snap); err != nil {
 		log.Printf("[notify] 写入运维告警事件 %s 失败 task=%d: %v", kind, taskID, err)
 	}
+}
+
+// EnqueueOperationalNotifyWithCooldown enqueues an operational alert at most once
+// per cooldown window for the same dedupKey, preventing alert storms during
+// sustained upstream LLM 429 bursts or flapping egress proxies.
+func (s *Server) EnqueueOperationalNotifyWithCooldown(
+	ctx context.Context,
+	kind string,
+	taskID int64,
+	dedupKey string,
+	cooldown time.Duration,
+	severity, title, summary string,
+) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || !notify.IsOperationalEvent(kind) {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if dedupKey != "" && cooldown > 0 {
+		now := time.Now()
+		s.opNotifyMu.Lock()
+		if s.opNotifyLast == nil {
+			s.opNotifyLast = map[string]time.Time{}
+		}
+		if last, ok := s.opNotifyLast[dedupKey]; ok && now.Sub(last) < cooldown {
+			s.opNotifyMu.Unlock()
+			return false
+		}
+		s.opNotifyLast[dedupKey] = now
+		if len(s.opNotifyLast) > 512 {
+			for k, ts := range s.opNotifyLast {
+				if now.Sub(ts) >= cooldown {
+					delete(s.opNotifyLast, k)
+				}
+			}
+		}
+		s.opNotifyMu.Unlock()
+	}
+	s.EnqueueOperationalNotify(ctx, kind, taskID, severity, title, summary)
+	return true
 }
 
 // takeTokens 从渠道令牌桶里取走**最多 want 个**令牌，返回实际取到的数量。

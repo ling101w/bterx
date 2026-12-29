@@ -368,9 +368,16 @@ func (s *Server) proxyReconnectTick() {
 		log.Printf("[proxy] reconnect attempt %d/%d failed: %s", attempt, max, err)
 		if exhausted {
 			tid, _ := strconv.ParseInt(t.ID, 10, 64)
-			s.EnqueueOperationalNotify(s.ctx, notify.EventProxyExhausted, tid, "high",
-				fmt.Sprintf("任务 #%s 出口代理重连已耗尽", t.ID),
-				fmt.Sprintf("连续重连 %d/%d 次失败，任务保持暂停等待人工排查代理：%s", attempt, max, err))
+			s.EnqueueOperationalNotifyWithCooldown(
+				s.ctx,
+				notify.EventProxyExhausted,
+				tid,
+				"proxy_exhausted",
+				defaultOperationalNotifyCooldown,
+				"high",
+				fmt.Sprintf("出口代理全部失效，任务 #%s 重连耗尽已卡停", t.ID),
+				fmt.Sprintf("连续重连 %d/%d 次失败且无健康备用节点，任务保持暂停等待人工排查代理：%s", attempt, max, err),
+			)
 		}
 	}
 }

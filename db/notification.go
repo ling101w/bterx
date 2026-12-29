@@ -319,15 +319,96 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		return 0, 0, tx.Commit()
 	}
 
+	// 1) 查出本批漏洞事件关联的已暂停或已软删任务：暂停中的任务不再推送新漏洞/状态变更，
+	//    但运维告警（如协调者暂停、代理超时/耗尽）仍照常放行以便通知运维介入。
+	pausedTasks := map[int64]bool{}
+	var findingTaskIDs []int64
+	seenTaskIDs := map[int64]bool{}
+	for _, snap := range parsedSnaps {
+		if !notify.IsOperationalEvent(snap.Kind) && snap.TaskID > 0 && !seenTaskIDs[snap.TaskID] {
+			seenTaskIDs[snap.TaskID] = true
+			findingTaskIDs = append(findingTaskIDs, snap.TaskID)
+		}
+	}
+	if len(findingTaskIDs) > 0 {
+		ph, tArgs := placeholders(1, findingTaskIDs)
+		tRows, err := tx.QueryContext(ctx, `SELECT id FROM tasks
+WHERE id IN (`+ph+`) AND (paused OR status = 'paused' OR deleted_at IS NOT NULL)`, tArgs...)
+		if err != nil {
+			return 0, 0, err
+		}
+		for tRows.Next() {
+			var tid int64
+			if err := tRows.Scan(&tid); err != nil {
+				tRows.Close()
+				return 0, 0, err
+			}
+			pausedTasks[tid] = true
+		}
+		tRows.Close()
+		if err := tRows.Err(); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	// 2) 已推送过或待推队列中已存在的 finding_created 不再对同一渠道重复建投递，
+	//    防止重复事件或重入造成同一漏洞二次推送。
+	type findingChannelKey struct {
+		channelID int64
+		findingID int64
+	}
+	existingFindingDeliveries := map[findingChannelKey]bool{}
+	var createdFindingIDs []int64
+	seenFindingIDs := map[int64]bool{}
+	for i, ev := range events {
+		if ev.Kind == notify.EventFindingCreated && ev.FindingID > 0 && !pausedTasks[parsedSnaps[i].TaskID] && !seenFindingIDs[ev.FindingID] {
+			seenFindingIDs[ev.FindingID] = true
+			createdFindingIDs = append(createdFindingIDs, ev.FindingID)
+		}
+	}
+	if len(createdFindingIDs) > 0 {
+		ph, fArgs := placeholders(5, createdFindingIDs)
+		qArgs := append([]any{notify.EventFindingCreated, NotifyStatePending, NotifyStateSending, NotifyStateSent}, fArgs...)
+		fRows, err := tx.QueryContext(ctx, `SELECT DISTINCT d.channel_id, e.finding_id
+FROM notification_deliveries d
+JOIN notification_events e ON e.id = d.event_id
+WHERE e.kind = $1 AND d.state IN ($2,$3,$4) AND e.finding_id IN (`+ph+`)`, qArgs...)
+		if err != nil {
+			return 0, 0, err
+		}
+		for fRows.Next() {
+			var k findingChannelKey
+			if err := fRows.Scan(&k.channelID, &k.findingID); err != nil {
+				fRows.Close()
+				return 0, 0, err
+			}
+			existingFindingDeliveries[k] = true
+		}
+		fRows.Close()
+		if err := fRows.Err(); err != nil {
+			return 0, 0, err
+		}
+	}
+
 	type pending struct {
 		eventID   int64
 		channelID int64
 	}
 	var toInsert []pending
 	for i, snap := range parsedSnaps {
+		if !notify.IsOperationalEvent(snap.Kind) && snap.TaskID > 0 && pausedTasks[snap.TaskID] {
+			continue
+		}
 		for _, ch := range channels {
 			if !notify.Match(notify.ParseFilter(ch.Filter), snap) {
 				continue
+			}
+			if events[i].Kind == notify.EventFindingCreated && events[i].FindingID > 0 {
+				key := findingChannelKey{channelID: ch.ID, findingID: events[i].FindingID}
+				if existingFindingDeliveries[key] {
+					continue
+				}
+				existingFindingDeliveries[key] = true
 			}
 			toInsert = append(toInsert, pending{eventID: events[i].ID, channelID: ch.ID})
 		}

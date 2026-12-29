@@ -22,8 +22,9 @@ type Filter struct {
 	VulnClassExclude []string `json:"vulnclass_exclude"`
 	// OnStatusChange 决定该渠道是否接收漏洞状态变更事件（仅 realtime 模式有意义）。
 	OnStatusChange bool `json:"on_status_change"`
-	// OnOperationalEvents 决定该渠道是否接收运维/协同事件（审批等待、协调者暂停、
-	// 任务完成/超时、代理池耗尽、持续监控变更）。
+	// OnOperationalEvents 决定该渠道是否接收运维/协同事件（模型限流/熔断、代理超时/
+	// 异常切换/耗尽、协调者暂停、任务完成/超时、持续监控变更等；默认不含审批等待，
+	// 如需接收审批等待请在 EventKinds 中显式指定）。
 	OnOperationalEvents bool `json:"on_operational_events,omitempty"`
 	// EventKinds 可选显式事件白名单；非空时精准匹配 snapshot.Kind。
 	EventKinds []string `json:"event_kinds,omitempty"`
@@ -86,8 +87,10 @@ func Match(f Filter, s Snapshot) bool {
 		if s.Kind == EventFindingStatusChanged && !f.OnStatusChange {
 			return false
 		}
-		// 运维协同事件仅在显式开启 OnOperationalEvents 时投递，避免打扰只看漏洞的群。
-		if IsOperationalEvent(s.Kind) && !f.OnOperationalEvents {
+		// 运维协同事件仅在显式开启 OnOperationalEvents 时投递，且默认排除高频的
+		// approval_pending（转人工审批），避免打扰运维群；如需接收审批事件请在
+		// EventKinds 中显式列入。
+		if IsOperationalEvent(s.Kind) && (!f.OnOperationalEvents || !IsDefaultOperationalEvent(s.Kind)) {
 			return false
 		}
 	}

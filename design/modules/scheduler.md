@@ -21,7 +21,7 @@
 3. **零成本内存探针、审批冻结墙钟、复查闹钟与分级续租/续时硬顶（`server/supervisor_probe.go` + `server/watchdog.go` + `server/engine_timeout.go`）**：
    - **审批冻结墙钟（`design-v2.8.0-6a2f16b`）**：`PreToolUse` 等待人工审批期间自动通过 `ObserveApprovalWait` 冻结 Worker 墙钟预算扣除（累计冻结上限 30m），不再因人工响应慢而误杀运行中意图；
    - **盲点破局官调度（`server/challenger.go`）**：意图结案后检查 `barren_streak >= 3` 自动异步触发单飞 `Challenger`；
-   - **6 类运维告警与持续 ASM 监控（`notify/` + `server/monitors.go`）**：将审批等待、协调者异常暂停、任务完成/超时、代理重连耗尽、监控去噪变更统一接入 `notification_events` 令牌桶出站；
+   - **高信噪比运维告警与持续 ASM 监控（`notify/` + `server/notifier.go` + `server/monitors.go`）**：将模型额度/鉴权硬故障与无健康备用时的持续限流熔断（`llm_rate_limited`）、出口代理重连耗尽致任务卡停（`proxy_exhausted`）、协调者异常暂停、任务完成/超时、监控去噪变更统一接入 `notification_events` 令牌桶出站（同 key 30m 冷却去重；默认排除 `approval_pending` 及可自愈的代理切换/单节点冷却/首次短冷却限流）；同时已暂停任务的漏洞推送在分派、清理与领取三层静音，且已送达 `finding_created` 不再重复建投递；
    - 实时跟踪每个在跑 Worker 的 `toolCalls` / `toolBudget` / `lastTool` / `lastProgressNote` / `sinceLastProgress` / `consecutiveErrors` / `repeatedToolCalls`；
    - 仅在确定性异常（完全相同调用重复 ≥5 次，或预热 90s 后连续非瞬态错误 ≥5 次）或无进展闹钟到点（快模型 15m / 强模型 25m / 或自定义 `check_in_minutes`）时唤醒 Planner，并在空闲槽位可用时支持 Planner 补派机理正交线；
    - **分级租约续期**：种子意图 `0` 次、无 Finding 普通意图最多 `1` 次、已产出 Finding 意图最多 `2` 次；
