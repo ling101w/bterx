@@ -35,5 +35,5 @@ Task `#169` 目标 `#20532` 为「在已登记的 2954 个目标（openai.com/op
   - `go vet ./... && GOOS=linux GOARCH=amd64 go vet ./...`：`已通过测试`
   - 临时 PG `go test -race -count=1 ./agent ./db`：`已通过测试`
   - `-tags embedui` 本地临时 PG 启动验证 `/` 与 `/api/health` HTTP `200`：`已通过测试`
-  - 蓝旭 `18919` 热更 `design-v2.8.24-chg035` 并撤销 Task `#169` Goal `#20532` 误验收恢复续跑：`待热更核验`
+  - 蓝旭 `18919` 热更 `design-v2.8.24-chg035` 并撤销 Task `#169` Goal `#20532` 误验收恢复续跑：`已通过测试`（服务重启后 Planner 立即在首轮 `activity #950435` 读取 `findings_by_severity` 识别 `0 critical, 4 high, 77 medium, 19 low`，未触发误验收并进入正常规划）
 - **回退方式**：`git revert <commit>`；蓝旭回切 `artex.bak-pre-chg035`。
