@@ -23,6 +23,6 @@
 
 ## 二、验证状态与回退方案
 
-- **验证状态**：`已通过测试`（`cd web && npx tsc --noEmit` 0 错误；6 组前端单测 59/59 全通过；桌面 `1440×900` 浏览器实拍复核原版视觉与 6 处小修生效；待关闭本地 dev 预览后同步执行 `npm run build:static` 与 `-tags embedui` 编译）。
+- **验证状态**：`已通过测试`（`cd web && npx tsc --noEmit` 0 错误；6 组前端单测 59/59 全通过；桌面 `1440×900` 浏览器实拍复核原版视觉与 6 处小修生效；`cd web && npm run build:static` 生成 34/34 静态页并同步至 `server/webui/dist/index.html`；`go build -tags embedui ./cmd/artex` 编译通过；`server/webui/dist` 为 `.gitignore` 构建产物未入库，单二进制运行态 HTTP `/` 冒烟 `尚未验证`）。
 - **不变量**：零后端 Go、Schema 或 API 变更，严格满足 `INV-001` ~ `INV-014`。
 - **回退方式**：`git revert <commit>` 或 `git checkout 546b26f -- web/` 即可回到修改前状态。
