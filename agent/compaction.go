@@ -78,13 +78,13 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	if c == nil || c.prov == nil || ts == nil {
 		return
 	}
-	round, uncompressed, activeDigests, err := c.maintain(ts)
+	round, uncompressed, recompactable, err := c.maintain(ts)
 	if err != nil {
 		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
 		return
 	}
 	needMinor := uncompressed >= c.n
-	needMajor := activeDigests >= c.m
+	needMajor := recompactable >= c.m
 	if !needMinor && !needMajor {
 		return
 	}
@@ -113,13 +113,13 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 // maintain bumps round_no, recomputes hot/cold over the whole graph, and applies
 // the cold_since_round stamp/clear ops (§2.3). Returns the new round plus the
 // counts that drive the trigger: how many eligible-cold nodes are not yet covered
-// (minor) and how many active digests exist (major).
-func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
+// (minor) and how many active digests are unsealed fragments/dirty (major).
+func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, recompactableDigests int, err error) {
 	round, err = ts.BumpRound()
 	if err != nil {
 		return
 	}
-	g, _, err := loadColdGraph(ts)
+	g, nodeByID, err := loadColdGraph(ts)
 	if err != nil {
 		return
 	}
@@ -148,7 +148,15 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 	if err != nil {
 		return
 	}
-	activeDigests = len(ad)
+	cvers, err := ts.ContentVersions()
+	if err != nil {
+		return
+	}
+	sealedIDs, _, dirty := c.partitionSealedDigests(g, elig, ad, nodeByID, cvers)
+	recompactableDigests = len(ad) - len(sealedIDs)
+	if dirty >= 4 && recompactableDigests < c.m {
+		recompactableDigests = c.m
+	}
 	return
 }
 
@@ -213,17 +221,93 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 			cancel()
 		}
 	}
-	// A minor may have pushed the segment count over M → merge in the same run.
-	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
-		c.major(ctx, ts)
+	// A minor may have pushed unsealed fragment count over M → merge in the same run.
+	if ad, e := ts.ActiveDigests(); e == nil {
+		sealedIDs, _, dirty := c.partitionSealedDigests(g, elig, ad, nodeByID, cvers)
+		if len(ad)-len(sealedIDs) >= c.m || dirty >= 4 {
+			c.major(ctx, ts)
+		}
 	}
 }
 
-// major re-derives the whole grouping from source over ALL eligible-cold nodes
-// (§5.1 回源重压), then reconciles against the active digests by signature:
-// unchanged blocks keep their digest (no LLM), stale digests are superseded, and
-// new/changed blocks are compressed afresh. This is where tiered fragments of one
-// direction merge and where "later became connected" blocks unify (§5.2).
+// partitionSealedDigests identifies active digests that are saturated (full
+// member count or >= 75% byte budget) AND still valid (all members remain cold
+// in elig and content_version signature matches). Keeping sealed historical
+// digests frozen prevents a single newly-cooled node from ripple-shifting
+// topoBFSOrder chunk boundaries across hundreds of old digests.
+func (c *Compactor) partitionSealedDigests(
+	g *coldGraph,
+	elig map[int64]bool,
+	active []*db.Node,
+	nodeByID map[int64]*db.Node,
+	cvers map[int64]int,
+) (sealedIDs map[int64]bool, sealedMembers map[int64]bool, dirtyCount int) {
+	sealedIDs = map[int64]bool{}
+	sealedMembers = map[int64]bool{}
+	if len(active) == 0 {
+		return sealedIDs, sealedMembers, 0
+	}
+	// Process newest-first so if legacy overlapping digests exist, the latest
+	// saturated digest wins and older overlapping duplicates remain unsealed for cleanup.
+	ordered := append([]*db.Node(nil), active...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID > ordered[j].ID })
+	byteFloor := (c.params.MaxBytes * 3) / 4
+	for _, d := range ordered {
+		if d == nil {
+			continue
+		}
+		members := digestMemberIDs(d)
+		if len(members) < c.params.K {
+			dirtyCount++
+			continue
+		}
+		valid := true
+		totalBytes := 0
+		for _, m := range members {
+			if !elig[m] {
+				valid = false
+				break
+			}
+			totalBytes += effectiveNodeSize(nodeCompressionBytes(nodeByID[m]))
+		}
+		if !valid {
+			dirtyCount++
+			continue
+		}
+		sig, _ := digestSigGen(d)
+		if sig == "" || sig != blockSignature(g.buildBlock(members), cvers) {
+			dirtyCount++
+			continue
+		}
+		saturated := (c.params.MaxMembers > 0 && len(members) >= c.params.MaxMembers) ||
+			(byteFloor > 0 && totalBytes >= byteFloor)
+		if !saturated {
+			continue
+		}
+		overlap := false
+		for _, m := range members {
+			if sealedMembers[m] {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			dirtyCount++
+			continue
+		}
+		sealedIDs[d.ID] = true
+		for _, m := range members {
+			sealedMembers[m] = true
+		}
+	}
+	return sealedIDs, sealedMembers, dirtyCount
+}
+
+// major re-derives the grouping over UNSEALED eligible-cold nodes (§5.1 回源重压)
+// while keeping saturated, unmodified historical digests frozen so newly cooled
+// nodes never ripple-invalidate ancient blocks. Unsealed fragments and dirty
+// digests reconcile by signature: unchanged blocks reuse their digest, stale
+// unsealed digests are superseded, and new/merged blocks are compressed afresh.
 func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	round, err := ts.RoundNo()
 	if err != nil {
@@ -247,12 +331,22 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	hot := g.hotSet()
 	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, c.params)
-	blocks := g.groupWithSizes(elig, c.params, func(id int64) int {
+	sealedIDs, sealedMembers, _ := c.partitionSealedDigests(g, elig, active, nodeByID, cvers)
+	unsealedElig := make(map[int64]bool, len(elig))
+	for id := range elig {
+		if !sealedMembers[id] {
+			unsealedElig[id] = true
+		}
+	}
+	blocks := g.groupWithSizes(unsealedElig, c.params, func(id int64) int {
 		return nodeCompressionBytes(nodeByID[id])
 	})
 
 	bySig := map[string]*db.Node{}
 	for _, d := range active {
+		if sealedIDs[d.ID] {
+			continue
+		}
 		sig, _ := digestSigGen(d)
 		bySig[sig] = d
 	}
@@ -275,10 +369,8 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	if truncated {
 		toCreate = toCreate[:c.maxBlocksPerRun]
 	}
-	// Supersede stale digests ONLY when they either overlap a block we are
-	// recreating in this bounded batch or no longer match any desired block
-	// Fold candidate blocks FIRST, then supersede overlapping old digests ONLY
-	// for blocks whose new digest actually committed (preserving valid existing
+	// Fold candidate blocks FIRST, then supersede overlapping old unsealed digests
+	// ONLY for blocks whose new digest actually committed (preserving valid existing
 	// digests when a newly merged block hits a first-time 400 poison error or timeout).
 	succeededMembers := map[int64]bool{}
 	allSucceeded := true
@@ -306,6 +398,9 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	var stale []int64
 	for _, d := range active {
+		if sealedIDs[d.ID] {
+			continue // frozen full historical digest — never ripple-invalidate
+		}
 		sig, _ := digestSigGen(d)
 		if desired[sig] {
 			continue

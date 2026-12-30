@@ -246,6 +246,9 @@ func (t *ToolSet) challengeFactTool() actool.CoreTool {
 			if fid <= 0 || reason == "" || goal == "" {
 				return actool.Errorf("fact_id、reason、verification_goal 均为必填"), nil
 			}
+			if escReason, escaped := isChallengerScopeEscape(reason, goal); escaped {
+				return actool.Errorf("【范围红线拦截】" + escReason + "；严禁发起越界复核意图"), nil
+			}
 			actor := t.worker
 			if strings.TrimSpace(actor) == "" {
 				actor = "planner"
@@ -275,7 +278,7 @@ func (t *ToolSet) challengeFactTool() actool.CoreTool {
 			if origin, _ := t.ts.OriginFactID(); origin > 0 {
 				parents = []int64{origin}
 			}
-			intentID, err := t.ts.AddIntentWithParentsContext(ctx, payload, 9, anchors, parents, actor)
+			intentID, err := t.ts.AddIntentWithParentsContext(ctx, payload, 7, anchors, parents, actor)
 			if err != nil {
 				return actool.Errorf("已标记 disputed 但创建复核意图失败: " + err.Error()), nil
 			}

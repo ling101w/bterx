@@ -342,6 +342,11 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := fmt.Sprintf("\n\n【本次由工具调用触发】\n工具: %s\n入参: %s\n返回: %s%s",
 			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
+		if strings.EqualFold(e.Tool, "report_finding") {
+			if hint := sc.buildReporterFastTrackContext(e.TaskID, e.ToolOutput); hint != "" {
+				msgCtx += hint
+			}
+		}
 		for _, tr := range want {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
@@ -350,6 +355,54 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+}
+
+// buildReporterFastTrackContext extracts exact intent_id / run_dir and duplicate
+// root-cause hints from report_finding's JSON payload so Reporter skips blind
+// filesystem searches (find /) and uses a concise delta path on duplicate findings.
+func (sc *Scheduler) buildReporterFastTrackContext(taskID int64, toolOutput string) string {
+	idx := strings.IndexByte(toolOutput, '{')
+	if idx < 0 {
+		return ""
+	}
+	var payload struct {
+		FindingID              int64  `json:"finding_id"`
+		NodeID                 int64  `json:"finding_node_id"`
+		IntentID               int64  `json:"intent_id"`
+		RunDir                 string `json:"run_dir"`
+		PossibleSameOriginHint string `json:"possible_same_origin_hint"`
+	}
+	if err := json.Unmarshal([]byte(toolOutput[idx:]), &payload); err != nil {
+		return ""
+	}
+	var sb strings.Builder
+	if payload.IntentID > 0 || strings.TrimSpace(payload.RunDir) != "" {
+		sb.WriteString("\n【精准定位指引（免全局盘搜）】")
+		if payload.IntentID > 0 {
+			fmt.Fprintf(&sb, " producing_intent_id=%d", payload.IntentID)
+		}
+		if rd := strings.TrimSpace(payload.RunDir); rd != "" {
+			fmt.Fprintf(&sb, " run_dir=%s", rd)
+		}
+		sb.WriteString("（严禁执行 find / 或全盘翻找；如需读产物直接读 run_dir 下文件或调 get_task_worker_trace(intent_id)）。")
+	}
+	var caseID int64
+	if sc != nil && sc.pg != nil && payload.FindingID > 0 {
+		if cid, err := sc.pg.FindingCaseID(payload.FindingID); err == nil {
+			caseID = cid
+		}
+	}
+	if caseID > 0 || strings.TrimSpace(payload.PossibleSameOriginHint) != "" {
+		sb.WriteString("\n【同源/重复快速通道】")
+		if caseID > 0 {
+			fmt.Fprintf(&sb, " 该漏洞已归入活跃漏洞组 case#%d。", caseID)
+		}
+		if h := strings.TrimSpace(payload.PossibleSameOriginHint); h != "" {
+			fmt.Fprintf(&sb, " %s", h)
+		}
+		sb.WriteString(" 请严格控制在 ≤6 次工具调用内完成：读本节点详情与已有主报告/分组差异，仅写精炼增量证据与差异化复现命令并立即 update_finding_report，严禁重跑数十步全盘取证或重复撰稿。")
+	}
+	return sb.String()
 }
 
 // containsFold reports whether name is in set (case-insensitive).

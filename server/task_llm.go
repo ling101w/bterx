@@ -710,6 +710,18 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 					targetProfileID, st.OpenUntil.Local().Format("2006-01-02 15:04"))
 			}
 		}
+		if t.Store != nil {
+			if node, err := t.Store.GetNode(intentID); err == nil && node != nil && intentPinnedProfileID(node) == 0 {
+				if _, targetCfg, ok := s.providerForProfile(targetProfileID); ok {
+					if curCfg, _, okCur := workerRuntime.activeProfileConfig(); okCur && curCfg.Model != "" &&
+						strings.EqualFold(curCfg.Model, targetCfg.Model) &&
+						strings.EqualFold(strings.TrimSpace(curCfg.ReasoningEffort), strings.TrimSpace(targetCfg.ReasoningEffort)) {
+						return fmt.Errorf("意图 #%d 当前默认运行模型已是 %s (effort=%s)，与目标配置 #%d 相同，禁止无效原地升档；若卡离线读档/跑偏请用 steer_work 或 kill_work",
+							intentID, curCfg.Model, curCfg.ReasoningEffort, targetProfileID)
+					}
+				}
+			}
+		}
 		return s.engine.EscalateWork(t, intentID, targetProfileID, reason)
 	})
 	pl.SetProfileLister(s.plannerLLMProfiles)
@@ -739,6 +751,18 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetDreamerProposals(func() []agent.DreamerProposal {
 		return s.engine.DreamerProposalsForTask(taskID)
 	})
+	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
+		pl.SetFindingCaseSummary(func() *db.TaskFindingCaseSummary {
+			if s.m == nil || s.m.pg == nil {
+				return nil
+			}
+			fcs, err := s.m.pg.TaskFindingCaseSummary(tid)
+			if err != nil {
+				return nil
+			}
+			return fcs
+		})
+	}
 	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
 		pl.SetSRCSummaryProvider(func(ctx context.Context) string {
 			return agent.BuildPlannerSRCWorkbenchSummary(ctx, s.m.pg, tid)

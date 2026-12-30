@@ -35,6 +35,8 @@ var (
 		"编排 Agent 调用了 pause_task 工具暂停本任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复后重新执行")
 	AbortPausedByCoordinatorFailure = cause("paused_by_coordinator_failure", "协调者连续失败，已明确暂停任务",
 		"协调者（Planner）在自动退避重试耗尽后仍连续失败，系统已明确暂停任务（而非无声卡住）；运行中的意图安全退回 frontier(open)，排查模型/配置后可恢复继续")
+	AbortPausedByTargetUnreachable = cause("paused_by_target_unreachable", "目标持续不可达，自动暂停任务",
+		"连续多个意图持续检测到目标基础设施宕机/502/边缘 404/TCP 全超时且无新发现，系统已自动暂停任务以止损（避免死目标僵尸轮询与盲点破局越界），确认靶标恢复后可手动继续")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
 		"任务正在删除（DELETE /api/tasks/{id}），删除屏障已取消该任务正在运行的 Planner、Worker 和主 Agent；本次运行结果不会再被使用")
 	AbortPausedOnReload = cause("paused_on_reload", "后端恢复了任务的暂停状态",

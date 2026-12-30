@@ -2156,6 +2156,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.leaseRenewals.Delete(intent.ID)
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
+	if e.maybePauseOnDeadTarget(ctx, t) {
+		return true
+	}
 	e.maybeTriggerChallenger(ctx, t)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
@@ -2260,7 +2263,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_by_coordinator_failure", "paused_on_reload", "paused_race_guard",
+	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_by_coordinator_failure", "paused_by_target_unreachable", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
 		return true
 	default:

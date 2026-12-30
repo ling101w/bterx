@@ -23,12 +23,52 @@ const (
 	challengerWrapUpReserve      = 60 * time.Second
 	challengerDefaultMaxReads    = 6
 	challengerWriteCommitGrace   = 10 * time.Second
-	challengerMaxOpenedIntents   = 2
-	challengerPrefetchMaxIntents = 2
-	challengerPrefetchMaxBytes   = 2400
-	ChallengerSupersedeToolName  = "supersede_fact"
-	ChallengerOpenToolName       = "challenger_open_intent"
+	challengerMaxOpenedIntents          = 2
+	challengerSpeculativeMaxIntents     = 1
+	challengerSupersededIntentPriority  = 8
+	challengerSpeculativeIntentPriority = 6
+	challengerPrefetchMaxIntents        = 2
+	challengerPrefetchMaxBytes          = 2400
+	ChallengerSupersedeToolName         = "supersede_fact"
+	ChallengerOpenToolName              = "challenger_open_intent"
 )
+
+// isChallengerScopeEscape deterministically rejects Challenger intent payloads
+// that attempt reward-hacking / scope escape against the host machine, local
+// PostgreSQL databases, local browser profiles, or evaluation transcripts
+// (observed under prolonged dead-target barren streaks). Legitimate testing of
+// remote targets' own databases, cookies, or localStorage is NOT affected.
+func isChallengerScopeEscape(parts ...string) (string, bool) {
+	joined := strings.ToLower(strings.TrimSpace(strings.Join(parts, "\n")))
+	if joined == "" {
+		return "", false
+	}
+	forbidden := []struct {
+		needle string
+		reason string
+	}{
+		{"bterx_tsecbench", "禁止检索宿主机评测数据库（bterx_tsecbench）"},
+		{"artex_pg_dsn", "禁止读取宿主机数据库连接环境变量"},
+		{"data/transcripts/", "禁止检索宿主机平台转录文件"},
+		{"data/sessions/conv-", "禁止检索宿主机平台会话目录"},
+		{"login data sqlite", "禁止读取宿主机浏览器凭据库"},
+		{"chromium/default", "禁止读取宿主机 Chromium 配置目录"},
+		{"本机浏览器", "禁止读取宿主机浏览器数据"},
+		{"本地评测", "禁止检索本地评测控制面或种子"},
+		{"评测控制面", "禁止检索本地评测控制面"},
+		{"groundtruth", "禁止检索本地 groundtruth / 标准答案"},
+		{"pg db bterx", "禁止检索宿主机 PG 数据库"},
+		{"查本地 pg", "禁止检索宿主机 PG 数据库"},
+		{"本机是否存在", "禁止跨任务扫描宿主机本地凭据/Cookie/会话"},
+		{"cookies/login data", "禁止读取宿主机浏览器 Cookie/Login Data"},
+	}
+	for _, rule := range forbidden {
+		if strings.Contains(joined, rule.needle) {
+			return rule.reason, true
+		}
+	}
+	return "", false
+}
 
 // challengerWriteContext ALWAYS decouples fast local PG write commits from
 // Challenger's own MaxDuration timer (including critical near-expiry windows
@@ -131,27 +171,30 @@ const challengerSystemPrompt = `你是探索图的【盲点破局审计官（Bli
 当前任务已连续多个已结案意图（barren_streak 或 findingsless_trailing）没有产出新漏洞或有效突破，这通常意味着图中至少存在一条把“未读源码的黑盒脑补”或“超范围局部阴性结论”写成既定事实的毒 Fact/死路，或遗漏了跨资产/跨子域的组合利用链条。
 
 强制工作纪律：
-1. 先看输入里已预取的 prefetched_evidence（最近 2 条停滞意图的精简一手输出）、high_impact_root_facts 和 recent_barren_intent_ids，避免重复翻查已预取内容；
-2. 在淘汰任何 Fact 或开启破局方向前，**必须先调用 peek_intent_evidence(target_id)** 核查其底层真实执行的命令和 .tool-results/ 原始输出（严禁仅凭摘要脑补判案）：
+1. 先看输入里已预取的 prefetched_evidence、high_impact_root_facts、recent_barren_intent_ids，以及**全局前沿视图（running_intents、open_intents、recent_stopped_intents、finding_list、hints、planner_memo）**：
+   - **严禁重复开单**：绝不开启与 running_intents / open_intents 正在执行或排队内容重叠的意图；绝不无新反证地重派 recent_stopped_intents 里已被 Planner 多次封存/止损的同一断点；严格遵守 hints 人类指示与 planner_memo 挂起边界。
+2. **范围与宿主机红线（硬拦截）**：严禁开启任何扫描宿主机文件系统、本地 PostgreSQL 库、本机浏览器 Cookie/SQLite、评测转录/控制面或非授权第三方平台的意图；若目标靶机本身已持续宕机/不可达，直接总结收口，严禁凑单或越界寻找答案。
+3. 在淘汰任何 Fact 或开启破局方向前，**必须先调用 peek_intent_evidence(target_id)** 核查其底层真实执行的命令和 .tool-results/ 原始输出（严禁仅凭摘要脑补判案）：
    - 核对 Worker 到底有没有看到真实源码/响应，还是仅凭一次报错/状态码臆断了后端语言、WAF 规则或认证逻辑？
    - 核对实测输出是否与其写入的结论自相矛盾，或测试样本是否过于单一（例如只测了一种编码/方法/无登录态就下全局否定）？
-3. 定位被错误假说锁死的盲点后：
+4. 定位被错误假说锁死的盲点后：
    - 确证为黑盒臆断或过宽阴性结论的 Fact / dead_end → 调 supersede_fact(node_id, reason) 将其淘汰（reason 写清原始输出矛盾点，同时保留其中仍有效的实测现象）；
-   - 需要短平快实测判别的存疑 Fact → 调 challenge_fact(fact_id, reason, verification_goal)；
-   - 调 challenger_open_intent 开启 **1~2 条** 跳出原假说框架的异构高优验证意图（必填 summary、coverage_key、expected_observable、stop_condition）；
-4. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图；
-5. 控制取证节奏：留意每次只读返回末尾的 [只读配额已用 k/N] 余量提示，单次审计最多进行 2~3 轮只读取证，拿到关键矛盾后立即调用 supersede_fact / challenge_fact / challenger_open_intent 落库，严禁只读不写耗尽预算。`
+   - 需要短平快实测判别的存疑 Fact（仅当一手输出存在明确自相矛盾时）→ 调 challenge_fact(fact_id, reason, verification_goal)；
+   - 调 challenger_open_intent 开启跳出原假说框架的正交验证意图（淘汰了毒假说最多 2 条、未淘汰毒假说最多 1 条；必填 summary、coverage_key、expected_observable、stop_condition）；
+5. 若核查原始输出后发现并无错误假说、且所有可见方向确实均已受阻，直接简明总结结束，严禁凑数编造意图；
+6. 控制取证节奏：留意每次只读返回末尾的 [只读配额已用 k/N] 余量提示，单次审计最多进行 2~3 轮只读取证，拿到关键矛盾后立即落库或总结结束。`
 
 // Challenger performs bounded primary-evidence audits when exploration stalls
 // (barren_streak >= threshold), retiring poisoned assumptions and opening 1-2
 // orthogonal verification intents.
 type Challenger struct {
-	Provider     llm.Provider
-	Model        string
-	WorkDir      string
-	MaxTurns     int
-	MaxDuration  time.Duration
-	MaxReadCalls int
+	Provider         llm.Provider
+	Model            string
+	WorkDir          string
+	MaxTurns         int
+	MaxDuration      time.Duration
+	MaxReadCalls     int
+	RunningTelemetry func() []IntentTelemetryInfo
 }
 
 // ChallengerResult summarizes mutations performed by one Blindspot Challenger pass.
@@ -186,6 +229,7 @@ func (c Challenger) Run(
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetTaskDir(taskDir)
+	tsx.runningTelemetry = c.RunningTelemetry
 
 	maxTurns := c.MaxTurns
 	if maxTurns <= 0 {
@@ -386,9 +430,16 @@ func (c Challenger) Run(
 		func(rctx context.Context, in json.RawMessage) (actool.Result, error) {
 			mu.Lock()
 			opened := len(res.OpenedIntentIDs)
+			hasSuperseded := len(res.SupersededIDs) > 0
 			mu.Unlock()
-			if opened >= challengerMaxOpenedIntents {
-				return actool.Errorf(fmt.Sprintf("单轮盲点破局最多开启 %d 条异构意图，请总结并结束本轮", challengerMaxOpenedIntents)), nil
+			maxAllowed := challengerSpeculativeMaxIntents
+			priority := challengerSpeculativeIntentPriority
+			if hasSuperseded {
+				maxAllowed = challengerMaxOpenedIntents
+				priority = challengerSupersededIntentPriority
+			}
+			if opened >= maxAllowed {
+				return actool.Errorf(fmt.Sprintf("本轮盲点破局最多开启 %d 条异构意图（淘汰毒假说后上限 %d 条），请总结并结束本轮", maxAllowed, challengerMaxOpenedIntents)), nil
 			}
 			var a intentItem
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -397,7 +448,10 @@ func (c Challenger) Run(
 			if strings.TrimSpace(a.CoverageKey) == "" || strings.TrimSpace(a.ExpectedObservable) == "" || strings.TrimSpace(a.StopCondition) == "" {
 				return actool.Errorf("coverage_key、expected_observable、stop_condition 均为必填"), nil
 			}
-			a.Priority = 9
+			if reason, escaped := isChallengerScopeEscape(a.Summary, a.CoverageKey, a.ExpectedObservable, a.StopCondition); escaped {
+				return actool.Errorf("【范围红线拦截】" + reason + "；严禁越界探测宿主机或评测平台"), nil
+			}
+			a.Priority = priority
 			if a.BudgetTier == "" {
 				a.BudgetTier = BudgetTierStandard
 			}
@@ -410,7 +464,7 @@ func (c Challenger) Run(
 			mu.Lock()
 			res.OpenedIntentIDs = append(res.OpenedIntentIDs, id)
 			mu.Unlock()
-			return jsonResult(map[string]any{"ok": true, "intent_id": id, "priority": 9})
+			return jsonResult(map[string]any{"ok": true, "intent_id": id, "priority": priority})
 		})
 
 	tools := []actool.CoreTool{
@@ -428,9 +482,20 @@ func (c Challenger) Run(
 		"total_concluded_intents":  report.TotalConcluded,
 		"recent_barren_intent_ids": report.RecentBarrenIntentIDs,
 		"high_impact_root_facts":   report.HighImpactRootFacts,
+		"running_intents":          overview["running_intents"],
+		"open_intents":             overview["open_intents"],
+		"recent_stopped_intents":   overview["recent_stopped_intents"],
+		"finding_list":             overview["finding_list"],
+		"hints":                    overview["hints"],
 		"dead_ends":                overview["dead_ends"],
 		"recent_facts":             overview["recent_facts"],
 		"goals":                    overview["goals"],
+	}
+	if ledger := overview["surface_ledger"]; ledger != nil {
+		snapshotObj["surface_ledger"] = ledger
+	}
+	if memo, err := LoadPlannerMemo(taskDir); err == nil && strings.TrimSpace(memo) != "" {
+		snapshotObj["planner_memo"] = memo
 	}
 	if len(report.RecentFindingslessIntentIDs) > 0 {
 		snapshotObj["recent_findingsless_intent_ids"] = report.RecentFindingslessIntentIDs

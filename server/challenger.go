@@ -156,6 +156,9 @@ func (e *Engine) runChallengerOnce(ctx context.Context, t *Task, provFn func() (
 		Provider: prov,
 		Model:    model,
 		WorkDir:  workDir,
+		RunningTelemetry: func() []agent.IntentTelemetryInfo {
+			return e.RunningIntentTelemetryForPlanner(t.ID)
+		},
 	}
 	chCtx := llmrec.WithTaskID(llmrec.WithWorker(ctx, "challenger"), t.ID)
 	if t.Store != nil {

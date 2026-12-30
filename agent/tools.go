@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,9 +113,10 @@ type ToolSet struct {
 	validateProfile  func(profileID int64) (model string, ok bool)
 	runningTelemetry func() []IntentTelemetryInfo
 	workerCapacity   func() int
-	extendDeadline   func(addSeconds int, reason string) (DeadlineExtensionResult, error)
-	dreamerProposals func() []DreamerProposal
-	verifier         *evidence.Verifier
+	extendDeadline     func(addSeconds int, reason string) (DeadlineExtensionResult, error)
+	dreamerProposals   func() []DreamerProposal
+	findingCaseSummary func() *db.TaskFindingCaseSummary
+	verifier           *evidence.Verifier
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
 	enrich EnrichTrigger
@@ -698,7 +700,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	// Bounded dead-ends isolated from positive facts so negative exclusions never
 	// pollute positive primitives or get referenced as positive parent_ids.
-	if deadEnds, derr := t.ts.ListByKind(db.KindDeadEnd, 100); derr == nil && len(deadEnds) > 0 {
+	deadEnds, derr := t.ts.ListByKind(db.KindDeadEnd, 200)
+	if derr == nil && len(deadEnds) > 0 {
 		activeDeadEnds := make([]map[string]any, 0, 12)
 		for _, n := range deadEnds {
 			if n == nil || n.State != db.StateDeadEndActive {
@@ -849,6 +852,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	chain, _ := buildLayeredChainView(all, factNodes, vulnNodes, edges, nodeAnchors, tmByIntent, assetMeta, untestedMeta, nil)
 	if len(chain) > 0 {
 		out["chain_view"] = chain
+	}
+	if ledger := buildSurfaceLedger(all, factNodes, vulnNodes, deadEnds, factFrom, nodeAnchors, assetMeta, 32); len(ledger) > 0 {
+		out["surface_ledger"] = ledger
+	}
+	if t.findingCaseSummary != nil {
+		if fcs := t.findingCaseSummary(); fcs != nil && (fcs.RawFindings > 0 || fcs.ActiveCases > 0) {
+			out["finding_case_summary"] = fcs
+		}
 	}
 	if clues := extractCrossAssetClues(factNodes, nodeAnchors, 8); len(clues) > 0 {
 		out["cross_asset_clues"] = clues
@@ -1782,7 +1793,165 @@ func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64
 			parents = []int64{origin}
 		}
 	}
-	return t.ts.AddIntentWithParentsContext(ctx, payload, priority, anchors, parents, "planner")
+	origin := "planner"
+	if t.worker == "challenger" {
+		origin = "challenger"
+	}
+	return t.ts.AddIntentWithParentsContext(ctx, payload, priority, anchors, parents, origin)
+}
+
+// buildSurfaceLedger deterministically summarizes per-asset exploration progress
+// (intents done/running, facts, dead_ends, findings, compact status) directly
+// inside graph_overview so Planner never has to repeatedly call list_facts on
+// already-closed hosts across wakeup rounds.
+func buildSurfaceLedger(
+	intents, facts, findings, deadEnds []*db.Node,
+	factFrom map[int64]int64,
+	nodeAnchors map[int64][]int64,
+	assetMeta map[int64]chainAssetMeta,
+	limit int,
+) []map[string]any {
+	type acc struct {
+		assetID        int64
+		label          string
+		intentsDone    int
+		intentsRunning int
+		facts          int
+		deadEnds       int
+		findings       int
+		lastNodeID     int64
+	}
+	byAsset := map[int64]*acc{}
+	get := func(aid int64) *acc {
+		if aid <= 0 {
+			return nil
+		}
+		a := byAsset[aid]
+		if a == nil {
+			lbl := fmt.Sprintf("asset#%d", aid)
+			if m, ok := assetMeta[aid]; ok && strings.TrimSpace(m.Label) != "" {
+				lbl = m.Label
+			}
+			a = &acc{assetID: aid, label: truncateRunes(lbl, 80)}
+			byAsset[aid] = a
+		}
+		return a
+	}
+	intentPrimaryAsset := map[int64]int64{}
+	for _, n := range intents {
+		if n == nil {
+			continue
+		}
+		aid := primaryAssetForNode(n.ID, n.Payload, nodeAnchors)
+		if aid <= 0 {
+			continue
+		}
+		intentPrimaryAsset[n.ID] = aid
+		a := get(aid)
+		if n.ID > a.lastNodeID {
+			a.lastNodeID = n.ID
+		}
+		switch n.State {
+		case "running":
+			a.intentsRunning++
+		case "done", "exhausted", "stopped", "blocked":
+			a.intentsDone++
+		}
+	}
+	resolveAsset := func(n *db.Node) int64 {
+		if n == nil {
+			return 0
+		}
+		if aid := primaryAssetForNode(n.ID, n.Payload, nodeAnchors); aid > 0 {
+			return aid
+		}
+		if from := factFrom[n.ID]; from > 0 {
+			return intentPrimaryAsset[from]
+		}
+		return 0
+	}
+	for _, n := range facts {
+		if n == nil || n.State == db.StateFactRetracted || n.State == db.StateFactSuperseded || isAssetTriagePayload(n.Payload) {
+			continue
+		}
+		if a := get(resolveAsset(n)); a != nil {
+			a.facts++
+			if n.ID > a.lastNodeID {
+				a.lastNodeID = n.ID
+			}
+		}
+	}
+	for _, n := range findings {
+		if n == nil || n.State == "dismissed" {
+			continue
+		}
+		if a := get(resolveAsset(n)); a != nil {
+			a.findings++
+			if n.ID > a.lastNodeID {
+				a.lastNodeID = n.ID
+			}
+		}
+	}
+	for _, n := range deadEnds {
+		if n == nil || n.State != db.StateDeadEndActive {
+			continue
+		}
+		if a := get(resolveAsset(n)); a != nil {
+			a.deadEnds++
+			if n.ID > a.lastNodeID {
+				a.lastNodeID = n.ID
+			}
+		}
+	}
+	if len(byAsset) == 0 {
+		return nil
+	}
+	rows := make([]*acc, 0, len(byAsset))
+	for _, a := range byAsset {
+		rows = append(rows, a)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		// Prioritize actively running, then closed/high-activity surfaces, then recent.
+		ai, aj := rows[i], rows[j]
+		if (ai.intentsRunning > 0) != (aj.intentsRunning > 0) {
+			return ai.intentsRunning > 0
+		}
+		ti := ai.intentsDone + ai.deadEnds + ai.findings*2
+		tj := aj.intentsDone + aj.deadEnds + aj.findings*2
+		if ti != tj {
+			return ti > tj
+		}
+		return ai.lastNodeID > aj.lastNodeID
+	})
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, a := range rows {
+		status := "probed"
+		switch {
+		case a.intentsRunning > 0:
+			status = "active"
+		case a.findings > 0:
+			status = "finding_hit"
+		case a.intentsDone >= 2 && a.deadEnds >= 1 && a.findings == 0:
+			status = "closed_negative"
+		}
+		entry := map[string]any{
+			"asset_id": a.assetID,
+			"label":    a.label,
+			"done":     a.intentsDone,
+			"facts":    a.facts,
+			"deads":    a.deadEnds,
+			"findings": a.findings,
+			"status":   status,
+		}
+		if a.intentsRunning > 0 {
+			entry["running"] = a.intentsRunning
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
@@ -2074,13 +2243,30 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
 		}
 		sameOriginHint := t.detectSameOriginFindingHint(recorded.NodeID, a.VulnClass, a.Summary, evidenceText)
+		resolvedIntentID := input.IntentID
+		if resolvedIntentID <= 0 {
+			resolvedIntentID = t.ownerNode
+		}
+		intentRunDir := ""
+		if strings.TrimSpace(t.taskDir) != "" && resolvedIntentID > 0 {
+			intentRunDir = filepath.Join(t.taskDir, fmt.Sprintf("i%d", resolvedIntentID))
+		}
 		result := struct {
 			*db.RecordedFinding
+			IntentID               int64            `json:"intent_id,omitempty"`
+			RunDir                 string           `json:"run_dir,omitempty"`
 			EvidenceStatus         string           `json:"evidence_status"`
 			EvidenceNote           string           `json:"evidence_note,omitempty"`
 			VerifiedArtifacts      []ArtifactRecord `json:"verified_artifacts,omitempty"`
 			PossibleSameOriginHint string           `json:"possible_same_origin_hint,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", VerifiedArtifacts: verifiedArtifacts, PossibleSameOriginHint: sameOriginHint}
+		}{
+			RecordedFinding:        recorded,
+			IntentID:               resolvedIntentID,
+			RunDir:                 intentRunDir,
+			EvidenceStatus:         "bound",
+			VerifiedArtifacts:      verifiedArtifacts,
+			PossibleSameOriginHint: sameOriginHint,
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"

@@ -662,6 +662,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	pg := s.m.pg
 	maxTurns := s.agentMaxTurns(c.AgentKey)
+	if c.AgentKey == "reporter" && maxTurns <= 0 {
+		// Prevent runaway 100+ tool-call disk-archaeology loops when reporter's
+		// DB max_turns is left at the legacy 0 (unlimited) default, while still
+		// honoring any explicit positive override configured in UI/settings.
+		maxTurns = 24
+	}
 	maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
 	webSearch := false
 	if a, err := pg.GetAgentByKey(c.AgentKey); err == nil && a != nil {

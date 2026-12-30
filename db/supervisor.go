@@ -602,12 +602,39 @@ func (s *ExplorationStore) EscalateIntentModel(intentID, targetProfileID int64, 
 			prevProfileID = n
 		}
 	}
+	if prevProfileID > 0 && prevProfileID == targetProfileID {
+		return prevProfileID, state, fmt.Errorf("意图 #%d 当前已锁定配置 #%d，禁止同配置原地重复升档；若需纠偏请调 steer_work，或改选更强模型配置", intentID, targetProfileID)
+	}
+	prevEscCount := 0
+	var prevToProfile int64
+	if hm, ok := payload["_handoff"].(map[string]any); ok && hm != nil {
+		switch n := hm["escalation_count"].(type) {
+		case float64:
+			prevEscCount = int(n)
+		case int:
+			prevEscCount = n
+		}
+		if prevEscCount == 0 {
+			if to, ok := hm["escalated_to_profile"].(float64); ok && to > 0 {
+				prevEscCount = 1
+				prevToProfile = int64(to)
+			}
+		} else if to, ok := hm["escalated_to_profile"].(float64); ok && to > 0 {
+			prevToProfile = int64(to)
+		}
+	}
+	// Cap in-place escalations to 1 per intent unless the previous escalated
+	// profile became blocked (e.g. quota circuit breaker) and needs recovery.
+	if prevEscCount >= 1 && state != "blocked" {
+		return prevProfileID, state, fmt.Errorf("意图 #%d 已执行过原地升档（profile #%d -> #%d），单意图最多升档 1 次；若仍未突破请 kill_work 止损并在 <planner_memo> 标 PARKED 换正交面", intentID, prevProfileID, prevToProfile)
+	}
 	payload["pinned_profile_id"] = targetProfileID
 	if r := strings.TrimSpace(reason); r != "" {
 		payload["model_reason"] = r
 	}
 	payload["_handoff"] = map[string]any{
 		"terminal_only":          true,
+		"escalation_count":       prevEscCount + 1,
 		"escalated_from_profile": prevProfileID,
 		"escalated_to_profile":   targetProfileID,
 		"reason":                 strings.TrimSpace(reason),

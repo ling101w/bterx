@@ -13,8 +13,8 @@ import (
 
 const (
 	plannerMemoFileName      = "PLANNER_MEMO.md"
-	plannerMemoMaxRunes      = 600
-	plannerMemoMaxBytes      = 2400
+	plannerMemoMaxRunes      = 1000
+	plannerMemoMaxBytes      = 4000
 	plannerSharedIndexMaxBty = 320
 )
 

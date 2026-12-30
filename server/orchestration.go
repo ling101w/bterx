@@ -685,8 +685,14 @@ func (s *Server) retireLegacyAgents() {
 	}
 }
 
-// reporterToolCallMessage 聚焦真实证据、实测严重等级与独立可运行 Python 复现 PoC，不再要求 Reporter 查/绑流量库或计算 CVSS。
-const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_node_id（探索节点 ID），" +
+// reporterToolCallMessage 聚焦真实证据、实测严重等级与独立可运行 Python 复现 PoC，直连 run_dir/intent_id 免盘搜，同源重复走精炼快速通道。
+const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_node_id（探索节点 ID）、intent_id 与 run_dir，" +
+	"先用 get_task_node_detail(task_id, id=finding_node_id) 读取完整证据；如需回溯步骤直接用该 intent_id 或 run_dir（严禁 find / 全盘检索，无需查流量库或绑定流量）。" +
+	"若命中【同源/重复快速通道】或已有同根因主报告，限 ≤6 步工具调用完成精炼增量报告并注明关联主漏洞；低危/信息类保持精炼，严禁泛化最坏后果模板。" +
+	"独立漏洞报告必须包含清晰复现步骤与可直接运行的 Python 3 复现 PoC 脚本。" +
+	"最后调用 update_finding_report(finding_id=finding_node_id, report) 保存。不要和独立漏洞 finding_id 混用。"
+
+const reporterToolCallMessageV5 = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_node_id（探索节点 ID），" +
 	"先用 get_task_node_detail(task_id, id=finding_node_id) 读取完整证据并按需查阅任务执行轨迹（无需查流量库或绑定流量）。" +
 	"若为低危/信息类保持报告精炼，严禁套用与目标架构不符的泛化最坏后果模板。" +
 	"报告必须包含清晰的复现步骤与可直接独立运行的 Python 3 复现 PoC 脚本。" +
@@ -726,7 +732,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		if !t.OnToolCall || t.ToolCallMessage == reporterToolCallMessage {
 			continue
 		}
-		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || t.ToolCallMessage == reporterToolCallMessageV3 || t.ToolCallMessage == reporterToolCallMessageV4 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
+		if t.ToolCallMessage == reporterToolCallMessageV1 || t.ToolCallMessage == reporterToolCallMessageV2 || t.ToolCallMessage == reporterToolCallMessageV3 || t.ToolCallMessage == reporterToolCallMessageV4 || t.ToolCallMessage == reporterToolCallMessageV5 || strings.Contains(t.ToolCallMessage, "update_finding_reproduction") {
 			t.ToolCallMessage = reporterToolCallMessage
 			if err := s.m.pg.UpdateTrigger(t); err != nil {
 				log.Printf("[reporter] sync trigger %d failed: %v", t.ID, err)

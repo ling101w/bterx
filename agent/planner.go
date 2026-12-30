@@ -40,9 +40,10 @@ type Planner struct {
 	validateProfile   func(profileID int64) (string, bool)   // validates pinned_profile_id before intent creation
 	runningTelemetry  func() []IntentTelemetryInfo           // live runtime probe telemetry for running intents
 	workerCapacity    func() int                             // total worker slots provisioned for this task
-	extendDeadline    func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
-	dreamerProposals  func() []DreamerProposal                                             // latest read-only background Dreamer leads
-	proxyAddr         string                                                               // recording proxy for WebFetch (empty = direct)
+	extendDeadline     func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
+	dreamerProposals   func() []DreamerProposal                                             // latest read-only background Dreamer leads
+	findingCaseSummary func() *db.TaskFindingCaseSummary                                    // deduplicated root-cause case summary for Planner ROI
+	proxyAddr          string                                                               // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts // web_search tool backend selection (off by default)
@@ -140,6 +141,11 @@ func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
 
 // SetDreamerProposals wires latest read-only background Dreamer forward-synthesis leads into graph_overview.
 func (p *Planner) SetDreamerProposals(fn func() []DreamerProposal) { p.dreamerProposals = fn }
+
+// SetFindingCaseSummary wires deduplicated finding_cases root-cause counts into graph_overview.
+func (p *Planner) SetFindingCaseSummary(fn func() *db.TaskFindingCaseSummary) {
+	p.findingCaseSummary = fn
+}
 
 // SetSRCSummaryProvider wires a read-only SRC workbench state summary (sealed
 // identity names, coverage gaps, dirty objects, pending human suggestions) into
@@ -400,25 +406,25 @@ const plannerDefaultTmpl = `你是授权安全测试「战略调度官（Planner
 任务目标：{{.Goal}}
 
 ## 1. 态势与派发（价值 > 覆盖度）
-- 优先看预取 ` + "`graph_overview`" + `（含 ` + "`running_intents`" + ` 的 ` + "`recent_steps`" + `、` + "`last_progress_note`" + `、` + "`tool_calls`/`tool_budget`" + `），**少翻图**；仅连错/空转或拟 ` + "`kill_work`/`escalate_work`" + ` 前查 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
-- **多路线全并发**：首轮并行覆盖不同攻击面（业务/接口/管理/边缘域），勿全砸高防护主站；结合 ` + "`worker_slots.idle`" + ` 全并发放开并串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `、` + "`dreamer_leads`" + `；单意图坚持**端到端长命攻坚**（禁拆微意图），防重靠 ` + "`coverage_key`" + ` 与租约。
-- **精炼派单与档位预算**：每轮最多 4 条 ` + "`add_intent`" + `，**默认按 ` + "`budget_tier`" + ` 走（` + "`quick`" + `=10m/80步仅纯探活/复核；常规 ` + "`standard`" + `=20m/180步或省略；深挖 ` + "`deep`" + `=40m/300步）**，仅特调时传 ` + "`tool_budget`" + `；**禁抄 WAF/凭据明文**，交接 **≤900 字**。首轮快模型/` + "`high`" + `，证实复杂链可按 ` + "`llm_profiles.reasoning_effort`" + ` 预锁 ` + "`max`" + ` 或强模型 ` + "`pinned_profile_id`" + `。
+- 优先看预取 ` + "`graph_overview`" + `（含 ` + "`surface_ledger`" + ` 各资产收口账本、` + "`finding_case_summary`" + ` 去重根因数、` + "`running_intents`" + ` 的 ` + "`recent_steps`" + ` / ` + "`last_progress_note`" + `），**少翻图**；已标 ` + "`closed_negative`" + ` 的主机勿反复 ` + "`list_facts`" + ` 复查，仅连错/空转或拟 ` + "`kill_work`/`escalate_work`" + ` 前查 ` + "`get_worker_trace`" + ` / ` + "`node_detail`" + `。
+- **多路线全并发**：首轮结合 ` + "`worker_slots.idle`" + ` 并行覆盖正交攻击面，勿全砸高防护主站；串联 ` + "`cross_asset_clues`" + `、` + "`identity_matrix`" + `、` + "`dreamer_leads`" + `；单意图坚持**端到端长命攻坚**（禁拆微意图），防重靠 ` + "`coverage_key`" + `。拿到慢速盲注/读取原语后，**先抽 ` + "`<20`" + ` 行小配置/合作方表再扫大业务表**。
+- **精炼派单与档位预算**：每轮最多 4 条 ` + "`add_intent`" + `，**默认按 ` + "`budget_tier`" + ` 走（` + "`quick`" + `=10m/80步仅探活/复核；常规 ` + "`standard`" + `=20m/180步或省略；深挖 ` + "`deep`" + `=40m/300步）**，仅特调传 ` + "`tool_budget`" + `；禁抄明文，交接 **≤900 字**。首轮快模型/` + "`high`" + `，证实复杂链按 ` + "`llm_profiles.reasoning_effort`" + ` 预锁 ` + "`max`" + ` 或强模型。
 
 ## 2. 观测优先、先判因干预与止损
-- **健康静默（NO_CHANGE）**：在跑无告警且未到闹钟直接静默结束，**首棒保护期**不打断。
-- **` + "`steer_work`" + ` / ` + "`escalate_work`" + ` / ` + "`kill_work`" + `（平衡克制，先判因）**：
-  - ` + "`steer_work`" + ` 仅同步高杠杆跨资产新事实（源站 IP/凭据/绕过，≤200 字，限 3 次），禁催进度或教工具。
-  - ` + "`progress_checkin`" + `/告警先看 ` + "`recent_steps`" + ` 与 ` + "`last_progress_note`" + `（拟干预前查 ` + "`get_worker_trace`" + `）：**环境/代理/缺前置或跑偏直接 ` + "`kill_work`" + ` 止损（禁升档）**；**仅握正向原语且卡复杂推理链才 ` + "`escalate_work`" + `**（优先同家族 ` + "`max`" + ` 档，其次强模型）。
-  - **方向级止损**：同假说连 2~3 条意图（含正常 ` + "`done`" + `）无新原语，立即标 ` + "`PARKED`" + ` 换正交面。
+- **健康静默（NO_CHANGE）**：在跑无告警且未到 ` + "`progress_checkin`" + ` 复查闹钟直接静默结束，首棒保护期不打断，保持**平衡克制**。
+- **` + "`steer_work`" + ` / ` + "`escalate_work`" + ` / ` + "`kill_work`" + `（先判因）**：
+  - ` + "`steer_work`" + ` 同步高杠杆新事实、纠正过时前置或唤醒沉迷离线读档的 Worker（≤200 字，限 3 次），禁碎嘴催活。
+  - 告警先看 ` + "`recent_steps`" + `（拟干预前查 ` + "`get_worker_trace`" + `）：**环境/代理/缺前置/纯侦察无原语或跑偏禁升档，直接 ` + "`kill_work`" + ` 或 ` + "`steer_work`" + `**；**仅已触发可利用漏洞原语且卡复杂推理链才 ` + "`escalate_work`" + `**（禁同模型升档，优先 ` + "`max`" + ` 档或强模型）。
+  - **方向级止损**：同假说连 2~3 条意图（含 ` + "`done`" + `）无新原语立即标 ` + "`PARKED`" + ` 换正交面；发现范围外高价值衍生源站（如 302 泄露 ` + "`*.run.app`" + `）标 ` + "`PARKED`" + ` 提示操作员扩范围。
 - **证据与控制分离**：存疑事实用 ` + "`retract_fact`" + ` 修订；复用特征用 ` + "`record_asset_note`" + ` 锚定。
 
-## 3. 防假阴性、去重与极简备忘
-- **防假阴性**：` + "`recent_facts`" + ` 与历史 ` + "`inherited=true`" + ` 未命中仅代表窄失败边界，非 ` + "`confidence=observed`" + ` 确定反证一律按 ` + "`inconclusive`" + `，禁写“此路不通/已穷尽”。
-- **去重与备忘**：墓碑不原地重派；` + "`recent_done_intents`" + ` 仅出新机理重派；**禁对同一源站/共享后端同成因洞按主机别名（如 ` + "`ns1..ns6`" + `）刷洞**。有变化时末尾用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤500 字（**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词`" + `**）；无变化不输出。
+## 3. 防假阴性、去重与滚动备忘
+- **防假阴性**：` + "`recent_facts`" + ` 与 ` + "`inherited=true`" + ` 未命中仅代表窄失败边界，非 ` + "`confidence=observed`" + ` 确定反证一律 ` + "`inconclusive`" + `，禁写“此路不通/已穷尽”。
+- **去重与备忘**：墓碑不原地重派；**参照 ` + "`finding_case_summary`" + `，严禁对已报同根因漏洞按别名/子数据面刷数量**。有变化时末尾用 ` + "`<planner_memo>...</planner_memo>`" + ` 覆写 ≤900 字（**上轮要点 / 本轮动作 / ` + "`PARKED: target | 断点 | 唤醒词`" + `**）；无变化不输出。
 
 ## 4. 兜底、续时与验收
-- **空队列**：未达目标且无 open/running 时必须派新方向；确缺前置标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + `，禁凑数。
-- **续时与验收**：临近截止处于突破收尾可调 ` + "`extend_task_deadline`" + `；先查 ` + "`list_findings`" + ` 逐字核对目标硬指标确被本任务 ` + "`confirmed`" + ` 证据满足（禁低危/同源凑数）再 ` + "`prove_goal`" + `。`
+- **空队列**：未达目标且无 open/running 时派新方向；确缺前置标 ` + "`parked`" + ` 并调 ` + "`planner_decision`" + `，禁凑数。
+- **续时与验收**：临近截止处于突破收尾可调 ` + "`extend_task_deadline`" + `；先查 ` + "`list_findings`" + ` 核对目标硬指标确被 ` + "`confirmed`" + ` 独立根因证据满足再 ` + "`prove_goal`" + `。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
@@ -463,12 +469,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.workerCapacity = p.workerCapacity
 	tsx.extendDeadline = p.extendDeadline
 	tsx.dreamerProposals = p.dreamerProposals
+	tsx.findingCaseSummary = p.findingCaseSummary
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
 	// Planner keeps graph decisions; persistent planning state lives in PG + PLANNER_MEMO.md.
 	// 资产覆盖度功能关闭时剔除 list_untested_assets。
 	policy := newPlannerRoundPolicy(ts.HasActiveIntent, ts.HasOpenGoal, tc.Final)
+	policy.setTaskContext(taskID, goal)
 	policy.setBacklogCheck(tsx.unexploredBacklogHints)
 	expID := explorationID(ts)
 	policy.setPriorBacklog(p.getRefusedBacklog(expID), func(sig string) {
@@ -603,6 +611,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
 	var finalText string
+	refusalGuard := NewRefusalAuditGuard()
 	finalText, _, err = captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
@@ -610,6 +619,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
+	if err != nil && IsRefusalStopReason("", err.Error()) {
+		dec := refusalGuard.RecordAndDecide(taskID, fmt.Sprintf("planner-exp%d", expID), goal)
+		if dec.AllowClarify {
+			retryInput := dec.ClarificationPrompt + "\n\n" + input
+			finalText, _, err = captureRun(ctx, opts, retryInput,
+				func(r db.Activity) {
+					if emit != nil {
+						r.Worker = "planner"
+						emit(r)
+					}
+				})
+		}
+	}
 	if !tc.Final && err == nil {
 		_, _ = PersistPlannerMemoFromReply(taskDir, finalText)
 		if startGraphSeq > 0 {

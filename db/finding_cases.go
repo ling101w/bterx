@@ -56,6 +56,129 @@ type FindingCaseRow struct {
 	MatchedIDs []int64      `json:"matched_ids"`
 }
 
+// TaskFindingCaseTopCase summarizes one active multi-member duplicate cluster.
+type TaskFindingCaseTopCase struct {
+	CaseID   int64  `json:"case_id"`
+	Title    string `json:"title"`
+	Severity string `json:"severity,omitempty"`
+	Members  int    `json:"members"`
+}
+
+// TaskFindingCaseSummary provides deduplicated root-cause counts for a task so
+// Planner never mistakes same-root-cause finding farming for unique coverage.
+type TaskFindingCaseSummary struct {
+	RawFindings        int                      `json:"raw_findings"`
+	UniqueRootCauses   int                      `json:"unique_root_causes"`
+	ActiveCases        int                      `json:"active_cases"`
+	ClusteredFindings  int                      `json:"clustered_findings"`
+	DuplicateExcess    int                      `json:"duplicate_excess"`
+	UniqueBySeverity   map[string]int           `json:"unique_by_severity"`
+	TopDuplicateCases  []TaskFindingCaseTopCase `json:"top_duplicate_cases,omitempty"`
+}
+
+// TaskFindingCaseSummary computes active-case deduplicated vulnerability counts
+// for taskID in two lightweight queries.
+func (d *DB) TaskFindingCaseSummary(taskID int64) (*TaskFindingCaseSummary, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	out := &TaskFindingCaseSummary{
+		UniqueBySeverity: map[string]int{
+			"critical": 0,
+			"high":     0,
+			"medium":   0,
+			"low":      0,
+		},
+	}
+	// 1. Standalone (unclustered) findings — exclude false_positive/duplicate/ignored.
+	rows, err := d.Query(`
+SELECT lower(coalesce(f.severity,'')), count(*)
+FROM findings f
+LEFT JOIN finding_case_members m ON m.finding_id = f.id
+LEFT JOIN finding_cases fc ON fc.id = m.case_id AND fc.active
+WHERE f.task_id = $1
+  AND coalesce(f.status,'pending') NOT IN ('false_positive','duplicate','ignored')
+  AND fc.id IS NULL
+GROUP BY 1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	standalone := 0
+	for rows.Next() {
+		var sev string
+		var cnt int
+		if err := rows.Scan(&sev, &cnt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		standalone += cnt
+		if _, ok := out.UniqueBySeverity[sev]; ok {
+			out.UniqueBySeverity[sev] += cnt
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 2. Active cases: each case counts as 1 unique root cause at its effective severity.
+	crows, err := d.Query(`
+SELECT fc.id, fc.title,
+       coalesce(nullif(lower(fc.severity),''),
+         CASE
+           WHEN count(*) FILTER (WHERE lower(f.severity)='critical') > 0 THEN 'critical'
+           WHEN count(*) FILTER (WHERE lower(f.severity)='high') > 0 THEN 'high'
+           WHEN count(*) FILTER (WHERE lower(f.severity)='medium') > 0 THEN 'medium'
+           ELSE 'low'
+         END
+       ) AS eff_sev,
+       count(f.id) AS members
+FROM finding_cases fc
+JOIN finding_case_members m ON m.case_id = fc.id
+JOIN findings f ON f.id = m.finding_id
+WHERE fc.task_id = $1 AND fc.active
+  AND coalesce(f.status,'pending') NOT IN ('false_positive','duplicate','ignored')
+GROUP BY fc.id, fc.title, fc.severity
+ORDER BY count(f.id) DESC, fc.id DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var cid int64
+		var title, sev string
+		var members int
+		if err := crows.Scan(&cid, &title, &sev, &members); err != nil {
+			return nil, err
+		}
+		if members <= 0 {
+			continue
+		}
+		out.ActiveCases++
+		out.ClusteredFindings += members
+		if _, ok := out.UniqueBySeverity[sev]; ok {
+			out.UniqueBySeverity[sev]++
+		}
+		if members >= 2 && len(out.TopDuplicateCases) < 6 {
+			out.TopDuplicateCases = append(out.TopDuplicateCases, TaskFindingCaseTopCase{
+				CaseID:   cid,
+				Title:    title,
+				Severity: sev,
+				Members:  members,
+			})
+		}
+	}
+	if err := crows.Err(); err != nil {
+		return nil, err
+	}
+	out.RawFindings = standalone + out.ClusteredFindings
+	out.UniqueRootCauses = standalone + out.ActiveCases
+	if out.RawFindings > out.UniqueRootCauses {
+		out.DuplicateExcess = out.RawFindings - out.UniqueRootCauses
+	}
+	return out, nil
+}
+
 const caseColumns = `c.id,c.task_id,c.title,c.reason,c.severity,c.severity_reason,c.report,c.version,c.report_version,c.active,c.created_at`
 
 func scanCase(row interface{ Scan(...any) error }) (*FindingCase, error) {

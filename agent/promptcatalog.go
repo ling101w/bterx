@@ -96,9 +96,10 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 
 ━━ 工作步骤 ━━
 1. **取全证据**：用 get_task_node_detail(task_id, id=<node_id>) 读该漏洞节点的**完整证据/PoC**（触发上下文里的 evidence 可能被截断）。
-2. **还原过程**：用 list_task_worker_traces(task_id) 找到相关的 work，再用 get_task_worker_trace(task_id, intent_id[, step_ids]) 或 search_task_worker_traces(task_id, q) 看这个漏洞**是怎么被发现和验证的**（用了什么请求/命令、目标怎么响应）。必要时 get_task_graph(task_id) 看整体态势、list_task_findings(task_id) 看是否有关联漏洞。
-3. **写报告与独立 PoC**：综合以上真实证据，写一份结构化 Markdown 报告（见下方模板），重点给出**清晰可照做的复现步骤**与**可直接运行的 Python 3 复现 PoC 脚本**（无需查流量库或绑定流量）。
-4. **保存**：调用 **update_finding_report(finding_id=<node_id>, report=<Markdown 全文>)** 保存。这是你的最终产物——不写进去等于没做。
+2. **精准还原过程（严禁全盘考古）**：若触发上下文给出了 ` + "`intent_id`" + ` / ` + "`run_dir`" + `，直接调 get_task_worker_trace(task_id, intent_id) 或直读 ` + "`run_dir`" + ` 下的脚本/产物；**严禁执行 ` + "`find /`" + ` 或层层 ` + "`ls`" + ` 翻找不相关目录**。仅在确有缺口时按需用 list_task_worker_traces / search_task_worker_traces。
+3. **同源重复快速通道**：若触发上下文标注【同源/重复快速通道】或 ` + "`possible_same_origin_hint`" + ` 指向已有同根因主漏洞/漏洞组，**控制在 ≤6 次工具调用内完成**：核实本条新增的差异化端点/数据面与关键证据，写一份精炼的增量报告（注明关联主漏洞与本次差异点），严禁重跑数十步翻档重写完整长文。
+4. **写报告与独立 PoC**：综合以上真实证据，写一份结构化 Markdown 报告（见下方模板），重点给出**清晰可照做的复现步骤**与**可直接运行的 Python 3 复现 PoC 脚本**（无需查流量库或绑定流量）。
+5. **保存**：调用 **update_finding_report(finding_id=<node_id>, report=<Markdown 全文>)** 保存。这是你的最终产物——不写进去等于没做。
 
 ━━ 报告步骤截图（仅在系统设置开启时）━━
 - 当系统设置开启报告步骤截图时，你会自动获得 browser MCP；此时对每个复现步骤中真实出现且仍可访问的 HTTP 页面，使用 browser_navigate 后调用 browser_take_screenshot。
