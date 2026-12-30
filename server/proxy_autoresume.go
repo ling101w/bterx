@@ -312,6 +312,12 @@ func (s *Server) proxyReconnectTick() {
 	}
 	now := time.Now().Unix()
 	max, interval := s.proxyReconnectConfig()
+	type claimedReconnect struct {
+		task    *Task
+		round   uint64
+		attempt int
+	}
+	var claimed []claimedReconnect
 	for _, t := range s.m.List() {
 		st := t.lifecycleSnapshot()
 		if isTerminalStatus(st.Status) {
@@ -329,7 +335,7 @@ func (s *Server) proxyReconnectTick() {
 		}
 		attempt := st.ReconnectAttempt + 1
 		round := st.ReconnectGeneration
-		claimed := false
+		ok := false
 		t.updateLifecycle(func(v *taskLifecycleState) {
 			if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != round || v.ReconnectAttempt != st.ReconnectAttempt {
 				return
@@ -337,37 +343,57 @@ func (s *Server) proxyReconnectTick() {
 			v.ReconnectAttempt = attempt
 			v.ReconnectMax = max
 			v.ReconnectNextAt = 0
-			claimed = true
+			ok = true
 		})
-		if !claimed {
-			continue
+		if ok {
+			claimed = append(claimed, claimedReconnect{task: t, round: round, attempt: attempt})
 		}
-		res := s.runProxyProbe(serverContext(s), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
-		if res.OK {
-			// Reset active pool member health before resuming so the next
-			// proxyPoolTick does not see unhealthy-cooling and immediately re-pause.
-			if aid := s.m.proxyPoolActiveID(); aid != "" {
-				s.m.markProxyProbe(aid, res)
-			}
-			guards := s.snapshotProxyReconnectGuards(false)
-			guards[t.ID] = proxyReconnectGuard{generation: round, attempt: attempt, checkAttempt: true}
-			s.proxyReconnectSuccessWithGuards(guards, nil)
-			return
+	}
+	if len(claimed) == 0 {
+		return
+	}
+	// All tasks share the same global proxy route, so run a single shared probe
+	// per tick instead of N sequential probes that amplify load and drift
+	// attempt counts across tasks.
+	res := s.runProxyProbe(serverContext(s), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
+	if res.OK {
+		// Reset active pool member health before resuming so the next
+		// proxyPoolTick does not see unhealthy-cooling and immediately re-pause.
+		if aid := s.m.proxyPoolActiveID(); aid != "" {
+			s.m.markProxyProbe(aid, res)
 		}
-		err := res.Error
-		exhausted := attempt >= max
-		next := time.Now().Add(interval).Unix()
-		t.updateLifecycle(func(v *taskLifecycleState) {
-			if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != round || v.ReconnectAttempt != attempt {
+		guards := s.snapshotProxyReconnectGuardsWithExhausted(false, true)
+		for _, c := range claimed {
+			guards[c.task.ID] = proxyReconnectGuard{generation: c.round, attempt: c.attempt, checkAttempt: true}
+		}
+		s.proxyReconnectSuccessWithGuards(guards, nil)
+		return
+	}
+	err := res.Error
+	next := time.Now().Add(interval).Unix()
+	maxAttempt := 0
+	updatedIDs := make([]string, 0, len(claimed))
+	for _, c := range claimed {
+		exhausted := c.attempt >= max
+		updated := false
+		c.task.updateLifecycle(func(v *taskLifecycleState) {
+			if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != c.round || v.ReconnectAttempt != c.attempt {
 				return
 			}
 			v.ReconnectNextAt = next
 			v.ReconnectExhausted = exhausted
 			v.ReconnectLastError = err
+			updated = true
 		})
-		log.Printf("[proxy] reconnect attempt %d/%d failed: %s", attempt, max, err)
+		if !updated {
+			continue
+		}
+		if c.attempt > maxAttempt {
+			maxAttempt = c.attempt
+		}
+		updatedIDs = append(updatedIDs, c.task.ID)
 		if exhausted {
-			tid, _ := strconv.ParseInt(t.ID, 10, 64)
+			tid, _ := strconv.ParseInt(c.task.ID, 10, 64)
 			s.EnqueueOperationalNotifyWithCooldown(
 				s.ctx,
 				notify.EventProxyExhausted,
@@ -375,15 +401,26 @@ func (s *Server) proxyReconnectTick() {
 				"proxy_exhausted",
 				defaultOperationalNotifyCooldown,
 				"high",
-				fmt.Sprintf("出口代理全部失效，任务 #%s 重连耗尽已卡停", t.ID),
-				fmt.Sprintf("连续重连 %d/%d 次失败且无健康备用节点，任务保持暂停等待人工排查代理：%s", attempt, max, err),
+				fmt.Sprintf("出口代理全部失效，任务 #%s 重连耗尽已卡停", c.task.ID),
+				fmt.Sprintf("连续重连 %d/%d 次失败且无健康备用节点，任务保持暂停等待代理池恢复或人工排查：%s", c.attempt, max, err),
 			)
 		}
+	}
+	if len(updatedIDs) > 0 {
+		log.Printf("[proxy] reconnect attempt %d/%d failed: %s (tasks=%s)", maxAttempt, max, err, strings.Join(updatedIDs, ","))
 	}
 }
 
 func (s *Server) proxyReconnectSuccess() {
 	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuards(false), nil)
+}
+
+// proxyReconnectSuccessIncludingExhausted resumes all paused_by_proxy tasks,
+// including ones whose fast reconnect loop previously exhausted, once a live
+// egress probe proves a healthy proxy route is back. User/schedule pauses and
+// newer pause generations remain protected by admission guards.
+func (s *Server) proxyReconnectSuccessIncludingExhausted() {
+	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuardsWithExhausted(false, true), nil)
 }
 
 func (s *Server) proxyReconnectSuccessFor(taskID string, generation uint64, attempt int) {

@@ -837,3 +837,211 @@ func TestSyncBrowserMCPProxySkipsNoOpSave(t *testing.T) {
 		t.Fatalf("no-op syncBrowserMCPProxy unexpectedly wrote/logged: %q", got)
 	}
 }
+
+func TestProxyPoolRecoveryResumesExhaustedPausedByProxyTasks(t *testing.T) {
+	t.Run("active member recovers after cooldown", func(t *testing.T) {
+		m := proxyTestManager(t)
+		m.globalProxy = "http://a"
+		m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
+			ProxyPoolEntry: ProxyPoolEntry{
+				ID:                  "a",
+				Enabled:             true,
+				Health:              "unhealthy-cooling",
+				ConsecutiveFailures: defaultProxyHealthThreshold,
+				LastCheckedAt:       time.Now().Add(-10 * time.Minute),
+			},
+			RawURL: "http://a",
+		}}}
+		exhausted, err := m.CreateTask("exhausted proxy task", "goal", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userPaused, err := m.CreateTask("user paused task", "goal", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, _ = m.DeleteTask(exhausted.ID, DeleteTaskOptions{})
+			_, _ = m.DeleteTask(userPaused.ID, DeleteTaskOptions{})
+		}()
+		if err := m.ApplyProxyPause(exhausted.ID); err != nil {
+			t.Fatal(err)
+		}
+		exhausted.updateLifecycle(func(v *taskLifecycleState) {
+			v.ReconnectGeneration = 2
+			v.ReconnectAttempt = 5
+			v.ReconnectMax = 5
+			v.ReconnectExhausted = true
+			v.ReconnectLastError = "全部探测地址均失败"
+		})
+		if err := m.ApplyTaskPauseOrigin(userPaused.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{m: m, ctx: context.Background(), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency)}
+		s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
+			return egressProbeResult{OK: true, ExitIP: "46.202.253.203"}
+		}
+
+		outcome := s.proxyPoolTickLocked(false)
+		if !outcome.confirmed {
+			t.Fatalf("expected active proxy confirmation, got %+v", outcome)
+		}
+		if st := exhausted.lifecycleSnapshot(); st.PauseReason != "" || st.ReconnectExhausted || st.ReconnectAttempt != 0 {
+			t.Fatalf("exhausted paused_by_proxy task was not resumed on live recovery: %+v", st)
+		}
+		if st := userPaused.lifecycleSnapshot(); !st.Paused || st.PauseReason != "paused_by_user" {
+			t.Fatalf("user-paused task was unexpectedly modified: %+v", st)
+		}
+	})
+
+	t.Run("failover to live-probed healthy backup", func(t *testing.T) {
+		m := proxyTestManager(t)
+		m.globalProxy = "http://a"
+		m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{
+			{
+				ProxyPoolEntry: ProxyPoolEntry{
+					ID:                  "a",
+					Enabled:             true,
+					Health:              "unhealthy-cooling",
+					ConsecutiveFailures: defaultProxyHealthThreshold,
+					LastCheckedAt:       time.Now().Add(-10 * time.Minute),
+				},
+				RawURL: "http://a",
+			},
+			{
+				ProxyPoolEntry: ProxyPoolEntry{
+					ID:                  "b",
+					Enabled:             true,
+					Health:              "unhealthy-cooling",
+					ConsecutiveFailures: defaultProxyHealthThreshold,
+					LastCheckedAt:       time.Now().Add(-10 * time.Minute),
+				},
+				RawURL: "http://b",
+			},
+		}}
+		exhausted, err := m.CreateTask("exhausted failover task", "goal", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _, _ = m.DeleteTask(exhausted.ID, DeleteTaskOptions{}) }()
+		if err := m.ApplyProxyPause(exhausted.ID); err != nil {
+			t.Fatal(err)
+		}
+		exhausted.updateLifecycle(func(v *taskLifecycleState) {
+			v.ReconnectGeneration = 3
+			v.ReconnectAttempt = 5
+			v.ReconnectMax = 5
+			v.ReconnectExhausted = true
+		})
+		s := &Server{m: m, ctx: context.Background(), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency)}
+		s.proxyProbe = func(_ context.Context, raw string, _ string, _ []string, _ time.Duration) egressProbeResult {
+			if raw == "http://b" {
+				return egressProbeResult{OK: true, ExitIP: "198.105.102.86"}
+			}
+			return egressProbeResult{Error: "proxy a still down"}
+		}
+
+		outcome := s.proxyPoolTickLocked(false)
+		if !outcome.switched || m.proxyPoolActiveID() != "b" {
+			t.Fatalf("expected switch to b, outcome=%+v active=%q", outcome, m.proxyPoolActiveID())
+		}
+		if st := exhausted.lifecycleSnapshot(); st.PauseReason != "" || st.ReconnectExhausted || st.ReconnectAttempt != 0 {
+			t.Fatalf("exhausted task was not resumed on live-probed backup switch: %+v", st)
+		}
+	})
+}
+
+func TestProxyReconnectTickBatchesMultiTaskProbeAndResumesExhausted(t *testing.T) {
+	m := proxyTestManager(t)
+	if err := m.pg.SetSetting(settingProxyReconnectMax, "3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetSetting(settingProxyReconnectInterval, "10"); err != nil {
+		t.Fatal(err)
+	}
+	m.globalProxy = "http://shared-proxy"
+	m.proxyPool = nil
+	t1, err := m.CreateTask("paused-1", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := m.CreateTask("paused-2", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tExhausted, err := m.CreateTask("paused-exhausted", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tUser, err := m.CreateTask("user-paused", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = m.DeleteTask(t1.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(t2.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(tExhausted.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(tUser.ID, DeleteTaskOptions{})
+	}()
+	for _, task := range []*Task{t1, t2, tExhausted} {
+		if err := m.ApplyProxyPause(task.ID); err != nil {
+			t.Fatal(err)
+		}
+		task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectGeneration = 1; v.ReconnectMax = 3 })
+	}
+	tExhausted.updateLifecycle(func(v *taskLifecycleState) {
+		v.ReconnectAttempt = 3
+		v.ReconnectExhausted = true
+	})
+	if err := m.ApplyTaskPauseOrigin(tUser.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	s := newAdmissionTestServer(m, nil)
+	m.SetTaskControlMutex(&s.concMu)
+	for _, task := range []*Task{t1, t2, tExhausted} {
+		s.engine.Pause(task.ID, agent.AbortPausedByProxy)
+	}
+	s.engine.Pause(tUser.ID, agent.AbortPausedByUser)
+
+	// 1) Failure tick: must issue ONE shared probe for both due tasks (t1 & t2),
+	// advancing them together without attempt drift.
+	calls := 0
+	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
+		calls++
+		return egressProbeResult{Error: "proxy still down"}
+	}
+	s.proxyReconnectTick()
+	if calls != 1 {
+		t.Fatalf("expected 1 shared probe for 2 due tasks, got %d", calls)
+	}
+	st1 := t1.lifecycleSnapshot()
+	st2 := t2.lifecycleSnapshot()
+	if st1.ReconnectAttempt != 1 || st2.ReconnectAttempt != 1 || st1.ReconnectNextAt != st2.ReconnectNextAt {
+		t.Fatalf("due tasks drifted after shared failure probe: st1=%+v st2=%+v", st1, st2)
+	}
+	if stEx := tExhausted.lifecycleSnapshot(); !stEx.ReconnectExhausted || stEx.ReconnectAttempt != 3 {
+		t.Fatalf("exhausted task changed on failed tick: %+v", stEx)
+	}
+
+	// 2) Recovery tick: ONE shared probe succeeds -> resumes t1, t2, AND tExhausted,
+	// while keeping tUser paused.
+	t1.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectNextAt = 0 })
+	t2.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectNextAt = 0 })
+	calls = 0
+	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
+		calls++
+		return egressProbeResult{OK: true, ExitIP: "198.51.100.42"}
+	}
+	s.proxyReconnectTick()
+	if calls != 1 {
+		t.Fatalf("expected 1 shared recovery probe, got %d", calls)
+	}
+	for _, task := range []*Task{t1, t2, tExhausted} {
+		if st := task.lifecycleSnapshot(); st.Paused || st.PauseReason != "" || st.ReconnectExhausted || st.ReconnectAttempt != 0 {
+			t.Fatalf("task %s did not resume cleanly on live recovery: %+v", task.ID, st)
+		}
+	}
+	if st := tUser.lifecycleSnapshot(); !st.Paused || st.PauseReason != "paused_by_user" {
+		t.Fatalf("user-paused task was resumed: %+v", st)
+	}
+}

@@ -595,7 +595,7 @@ func (s *Server) proxyPoolTickLocked(forceHealth bool) proxyPoolTickOutcome {
 		if confirmed {
 			outcome.confirmed = true
 		}
-		if s.reconcileProxyPoolAfterProbe(confirmed) {
+		if s.reconcileProxyPoolAfterProbe(confirmed, probeResults) {
 			outcome.switched = true
 		}
 	}
@@ -631,7 +631,7 @@ func serverContext(s *Server) context.Context {
 	return context.Background()
 }
 
-func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
+func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool, probeResults map[string]bool) bool {
 	entries := s.m.proxyPoolEntries()
 	activeID := s.m.proxyPoolActiveID()
 	activeAvailable := false
@@ -642,7 +642,7 @@ func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
 		}
 	}
 	if activeAvailable && activeConfirmed {
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccessIncludingExhausted()
 		return false
 	}
 	if activeAvailable {
@@ -656,7 +656,11 @@ func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
 	}
 	s.m.proxyPool.mu.Unlock()
 	if err == nil && id != "" {
-		s.proxyReconnectSuccess()
+		if probeResults[id] {
+			s.proxyReconnectSuccessIncludingExhausted()
+		} else {
+			s.proxyReconnectSuccess()
+		}
 		return true
 	}
 	allCooling := false
@@ -1168,7 +1172,7 @@ func (s *Server) testProxyPoolEntry(w http.ResponseWriter, r *http.Request) {
 			res := s.runProxyProbe(r.Context(), e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
 			s.m.markProxyProbe(id, res)
 			if res.OK {
-				s.reconcileProxyPoolAfterProbe(id == s.m.proxyPoolActiveID())
+				s.reconcileProxyPoolAfterProbe(id == s.m.proxyPoolActiveID(), map[string]bool{id: true})
 			}
 			writeJSON(w, 200, map[string]any{"ok": res.OK, "result": res})
 			return
