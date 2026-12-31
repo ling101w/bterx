@@ -762,6 +762,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 			}
 			return fcs
 		})
+		if s.m != nil && s.m.pg != nil {
+			pl.SetWorkingDocStore(s.m.pg)
+		}
 	}
 	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
 		pl.SetSRCSummaryProvider(func(ctx context.Context) string {

@@ -52,7 +52,7 @@
 | 工具白名单与权限分区 | `agent/planner_policy.go` | `plannerToolNames`, `PlannerToolAuthority`, `plannerToolAllowed`, `plannerRoundPolicy` |
 | 运行中/历史 Worker 轨迹查看 | `agent/tools.go`, `server/supervisor_probe.go` | `get_worker_trace`, `RunningIntentTelemetryForPlanner` |
 | 目标验收与自主预算校验 | `agent/tools.go`, `agent/budget.go` | `proveGoal`, `addIntent`, `NormalizeToolBudget`, `MinToolBudget`, `MaxToolBudget` |
-| 三段滚动备忘与 PARKED 唤醒 | `agent/planner_memo.go` | `plannerMemoMaxRunes`(1000), `LoadPlannerMemo`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
+| 三段滚动备忘与 PARKED 唤醒 / 可选 Working Document（Phase 1） | `agent/planner_memo.go`, `agent/working_doc.go`, `db/working_doc.go` | `plannerMemoMaxRunes`(1000), `LoadPlannerMemo`, `PersistPlannerMemoFromReply`, `RenderWorkingDocumentContext`, `PatchWorkingDocument`, `UpdateWorkingDocToolName` |
 | 全局态势摘要、资产账本与去重 KPI | `agent/commander.go`, `agent/tools.go`, `db/finding_cases.go` | `buildLayeredChainView`, `buildSurfaceLedger`, `TaskFindingCaseSummary`, `extractCrossAssetClues`, `graphOverviewData` |
 | 提示词紧凑预算守卫 | `agent/src_planner_funnel_test.go` | `TestSRCPlannerUnifiedContractAndNoTodoWrite`（限制 ≤2,200 字符） |
 

@@ -24,8 +24,8 @@ var plannerToolNames = map[string]bool{
 	"add_intent": true, "prove_goal": true, "goal_met": true, "kill_work": true,
 	"steer_work": true, "list_assets": true,
 	"list_untested_assets": true, "planner_decision": true,
-	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction/challenge, asset-scoped intel, redacted materials list, bounded deadline extension).
-	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, ChallengeFactToolName: true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true,
+	// Unified SRC Commander tools (model tiering, in-place escalation relay, anti-hallucination retraction/challenge, asset-scoped intel, redacted materials list, bounded deadline extension, working document patch).
+	"list_llm_profiles": true, EscalateWorkToolName: true, "retract_fact": true, ChallengeFactToolName: true, "record_asset_note": true, ListMaterialsToolName: true, ExtendTaskDeadlineToolName: true, UpdateWorkingDocToolName: true,
 }
 
 // ChainReviewerKey is retained solely so legacy chain_reviewer hints, triggers,
@@ -41,7 +41,7 @@ func PlannerToolAuthority(name string) string {
 	switch name {
 	case "steer_work", "kill_work", "add_intent", EscalateWorkToolName:
 		return AuthorityExecutionControl
-	case "retract_fact", ChallengeFactToolName:
+	case "retract_fact", ChallengeFactToolName, UpdateWorkingDocToolName:
 		return AuthorityEvidenceRevision
 	case "prove_goal", "goal_met":
 		return AuthorityGoalVerification
@@ -105,6 +105,7 @@ type plannerRoundPolicy struct {
 	taskID          int64
 	goalSummary     string
 	refusalGuard    *RefusalAuditGuard
+	wdocPatchCount  int
 }
 
 func newPlannerRoundPolicy(active, goals func() (bool, error), final bool) *plannerRoundPolicy {
@@ -183,6 +184,20 @@ func (p *plannerRoundPolicy) hooks() *hook.Registry {
 					}
 				}
 			}
+		}
+		if ev.ToolName == UpdateWorkingDocToolName {
+			p.mu.Lock()
+			const maxWorkingDocPatchesPerRound = 2 // 1 normal write + at most 1 conflict/validation retry
+			if p.wdocPatchCount >= maxWorkingDocPatchesPerRound {
+				p.mu.Unlock()
+				return hook.Result{
+					Decision: "block",
+					Message:  "本轮已更新工作文档，请将多项认知修改合并到单次 update_working_doc 调用中，避免重复往返。",
+				}
+			}
+			p.wdocPatchCount++
+			p.mu.Unlock()
+			return hook.Result{}
 		}
 		broad := ev.ToolName == "list_facts" || ev.ToolName == "list_findings" || ev.ToolName == "search_all_worker_traces"
 		if !broad {

@@ -2870,6 +2870,23 @@ func (t *Task) NotifyRevisitTriggered(detail string) {
 	)
 }
 
+// NotifyDocReviewRequired wakes Planner when a retracted or superseded graph
+// node marks one or more Working Document entries as validity=needs_review.
+func (t *Task) NotifyDocReviewRequired(detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	t.enqueueRuntimeTrigger(
+		agent.TriggerEvent{
+			Kind:   "doc_review_required",
+			Detail: detail,
+		},
+		fmt.Sprintf("doc_review:%s", strings.ToLower(detail)),
+		2*time.Minute,
+	)
+}
+
 // NotifyDreamerAdvice wakes Planner when background read-only Dreamer synthesis
 // uncovers actionable forward cross-asset chain or subdomain transfer advice.
 func (t *Task) NotifyDreamerAdvice(detail string) {
