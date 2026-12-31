@@ -132,10 +132,6 @@ RETURNING `+nodeCols, state, string(updatedPayload), factID, s.expID, seq))
 	if err != nil {
 		return nil, err
 	}
-	staleReason := fmt.Sprintf("fact #%d 已标记 %s：%s", factID, state, reason)
-	if _, err := markWorkingDocStaleByNodeTx(context.Background(), tx, s.expID, factID, staleReason); err != nil {
-		return nil, err
-	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

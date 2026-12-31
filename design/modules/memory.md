@@ -35,7 +35,7 @@
 
 | 能力 | 源码位置 | 关键符号 |
 |---|---|---|
-| Planner 零工具三段备忘 / 可选结构化工作文档（Phase 1） | `agent/planner_memo.go`, `agent/working_doc.go`, `db/working_doc.go` | `plannerMemoMaxRunes`(1000), `LoadPlannerMemo`, `PersistPlannerMemoFromReply`, `RenderWorkingDocumentContext`, `PatchWorkingDocument`, `markWorkingDocStaleByNodeTx` |
+| Planner 零工具三段备忘 | `agent/planner_memo.go` | `plannerMemoMaxRunes`(1000), `LoadPlannerMemo`, `PersistPlannerMemoFromReply`, `MatchTaskParkedConditions` |
 | 同资产纯 PG 实时投影交接与目录产物清单 | `agent/asset_brief.go` | `ProjectAssetBriefs`, `RenderProjectedAssetBriefs`, `SaveIntentExitSummary`, `listRunDirArtifacts` |
 | Pi 确定性压缩检查点 | `agent/worker_pi.go` | `buildPiCheckpoint` |
 | 按需机理知识库、索引同步、前端浏览与动态沉淀 | `agent/kb_query.go`, `agent/kb_index.go`, `agent/kb_browse.go`, `agent/kb_distill.go`, `cmd/kb-sync/` | `NewKBQueryToolWithScope`, `BuildKnowledgeIndex`, `BrowseKnowledgeBase`, `ReadKnowledgeDoc`, `DistillFindingMechanismCard` |

@@ -42,13 +42,8 @@ type Planner struct {
 	workerCapacity    func() int                             // total worker slots provisioned for this task
 	extendDeadline     func(addSeconds int, reason string) (DeadlineExtensionResult, error) // bounded task deadline extension
 	dreamerProposals   func() []DreamerProposal                                             // latest read-only background Dreamer leads
-	findingCaseSummary func() *db.TaskFindingCaseSummary // deduplicated root-cause case summary for Planner ROI
-	workingDocStore    WorkingDocStore                   // structured Working Document store (ADR-008 / CHG-044)
-	workingDocEnabled  *bool                             // optional test/experiment override (nil = ARTEX_WORKING_DOC env)
-	coldHandoffEvery   *int                              // optional 2x2 experiment override (nil = ARTEX_PLANNER_COLD_HANDOFF_EVERY env)
-	roundCountMu       sync.Mutex
-	roundCounts        map[int64]int
-	proxyAddr          string // recording proxy for WebFetch (empty = direct)
+	findingCaseSummary func() *db.TaskFindingCaseSummary                                    // deduplicated root-cause case summary for Planner ROI
+	proxyAddr          string                                                               // recording proxy for WebFetch (empty = direct)
 	proxyAddrFn       func() string
 	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts // web_search tool backend selection (off by default)
@@ -150,39 +145,6 @@ func (p *Planner) SetDreamerProposals(fn func() []DreamerProposal) { p.dreamerPr
 // SetFindingCaseSummary wires deduplicated finding_cases root-cause counts into graph_overview.
 func (p *Planner) SetFindingCaseSummary(fn func() *db.TaskFindingCaseSummary) {
 	p.findingCaseSummary = fn
-}
-
-// SetWorkingDocStore wires the PG-backed Working Document store (ADR-008 / CHG-044).
-func (p *Planner) SetWorkingDocStore(s WorkingDocStore) { p.workingDocStore = s }
-
-// SetWorkingDocEnabled overrides ARTEX_WORKING_DOC for controlled tests/experiments.
-func (p *Planner) SetWorkingDocEnabled(on bool) { p.workingDocEnabled = &on }
-
-// SetColdHandoffEvery overrides ARTEX_PLANNER_COLD_HANDOFF_EVERY for 2x2 experiments.
-func (p *Planner) SetColdHandoffEvery(n int) { p.coldHandoffEvery = &n }
-
-func (p *Planner) useWorkingDoc() bool {
-	if p.workingDocEnabled != nil {
-		return *p.workingDocEnabled && p.workingDocStore != nil
-	}
-	return WorkingDocEnabled() && p.workingDocStore != nil
-}
-
-func (p *Planner) coldHandoffInterval() int {
-	if p.coldHandoffEvery != nil {
-		return *p.coldHandoffEvery
-	}
-	return PlannerColdHandoffEvery()
-}
-
-func (p *Planner) nextPlanRound(expID int64) int {
-	p.roundCountMu.Lock()
-	defer p.roundCountMu.Unlock()
-	if p.roundCounts == nil {
-		p.roundCounts = make(map[int64]int)
-	}
-	p.roundCounts[expID]++
-	return p.roundCounts[expID]
 }
 
 // SetSRCSummaryProvider wires a read-only SRC workbench state summary (sealed
@@ -311,8 +273,6 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【Host 风控/WAF 冷却】意图 #%d（%s）：%s —— 引擎已将该 Host 置入冷却期，claimNext 将自动跳过该 Host 的排队意图。请优先把算力切向其他健康高价值资产，或用 record_asset_note 沉淀触发特征与规避规范。", ev.IntentID, sm, ev.Detail))
 		case "revisit_triggered":
 			b.WriteString(fmt.Sprintf("\n- 【挂起分支重开条件命中】%s —— 此前标为 parked 的高价值假设前置条件已满足，请核对最新事实决定是否立即 add_intent 复开推进。", ev.Detail))
-		case "doc_review_required":
-			b.WriteString(fmt.Sprintf("\n- 【工作文档认知依据变更】%s —— 上游图事实已被撤回或替代，对应条目已标为 validity=needs_review（原业务状态保留）。请核对最新证据后调用 update_working_doc 修订或 ack_valid 确认。", ev.Detail))
 		case "dreamer_advice":
 			b.WriteString(fmt.Sprintf("\n- 【后台跨资产拼图线索（Dreamer）】%s —— 仅为带原文引用的只读正向建议（非已验证结论），请结合 graph_overview.dreamer_leads 核实后再决定是否派发串联验证。", ev.Detail))
 		case "escalation_ladder":
@@ -510,10 +470,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.extendDeadline = p.extendDeadline
 	tsx.dreamerProposals = p.dreamerProposals
 	tsx.findingCaseSummary = p.findingCaseSummary
-	useWDoc := p.useWorkingDoc()
-	if useWDoc {
-		tsx.SetWorkingDocStore(p.workingDocStore)
-	}
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -527,17 +483,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		p.setRefusedBacklog(expID, sig)
 	})
 	base := tsx.DropCoverageTools(tsx.PlannerTools())
-	if !useWDoc {
-		base = DropWorkingDocTool(base)
-	}
 	base = append(base, policy.decisionTool())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	tools = tsx.DropCoverageTools(tools)
-	if !useWDoc {
-		tools = DropWorkingDocTool(tools)
-	}
 	// Scope the cache to this round; fresh evidence invalidates every entry.
 	readCache := newPlannerReadCache(ts.PlannerReadRevision)
 	readCache.traceRevision = ts.PlannerTraceReadRevision
@@ -547,11 +497,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	startGraphSeq, _ := ts.GraphSeq()
-	overview := plannerCompactOverview(tsx.graphOverviewData())
-	if n := p.coldHandoffInterval(); !tc.Final && n > 0 && p.nextPlanRound(expID)%n == 0 {
-		overview = coldHandoffOverview(overview)
-	}
-	situational := renderGraphOverview(overview)
+	situational := renderGraphOverview(plannerCompactOverview(tsx.graphOverviewData()))
 	if p.srcSummaryFn != nil {
 		if srcSum := strings.TrimSpace(p.srcSummaryFn(ctx)); srcSum != "" {
 			situational += "\n\n" + newDataEnvelope().wrap("src_workbench_state", srcSum)
@@ -576,9 +522,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录已在上方建好，直接注入审计上下文。
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
-	if useWDoc {
-		sysBody = AdaptPlannerSystemForWorkingDoc(sysBody)
-	}
 	if !tc.Final {
 		sysBody += plannerDispatchInstruction + plannerCommanderInstruction
 	}
@@ -657,24 +600,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		}
 		// 路径 A：静态前缀（SystemPrompt + Tool Schema）保持逐字节不变；
-		// 每次唤醒把最新记忆块（Working Document 或传统 PLANNER_MEMO.md）尾挂在快照末尾。
-		sharedIdx := BuildSharedIndex(p.workDir, taskDir)
-		var memBlock string
-		if useWDoc && taskID > 0 {
-			wdoc, _ := p.workingDocStore.LoadWorkingDocument(ctx, taskID)
-			wdocTail := RenderWorkingDocumentContext(wdoc, WorkingDocRenderOptions{
-				SharedIndex: sharedIdx,
-			})
-			memBlock = env.wrap("working_document", wdocTail)
-		} else {
-			memo, _ := LoadPlannerMemo(taskDir)
-			memoTail := renderPlannerMemoTail(memo, sharedIdx)
-			memBlock = env.wrap("planner_memo", memoTail)
-		}
+		// 每次唤醒把最新滚动备忘 PLANNER_MEMO.md 尾挂在快照末尾。
+		memo, _ := LoadPlannerMemo(taskDir)
+		memoTail := renderPlannerMemoTail(memo, BuildSharedIndex(p.workDir, taskDir))
 		input = lead + env.intro() + "\n\n" +
 			env.wrap("situational_overview", situational) +
 			"\n\n请按系统纪律完成本轮决策（达成目标调 prove_goal；健康推进无告警直接结束）。\n" +
-			memBlock
+			env.wrap("planner_memo", memoTail)
 	}
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
@@ -701,9 +633,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 	}
 	if !tc.Final && err == nil {
-		if !useWDoc {
-			_, _ = PersistPlannerMemoFromReply(taskDir, finalText)
-		}
+		_, _ = PersistPlannerMemoFromReply(taskDir, finalText)
 		if startGraphSeq > 0 {
 			_ = ts.SetLastDecidedSeq(startGraphSeq)
 		}

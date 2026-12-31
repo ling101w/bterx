@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"strconv"
-	"strings"
 	"time"
 
 	"zhixu/agent"
@@ -204,15 +203,6 @@ func (e *Engine) runChallengerOnce(ctx context.Context, t *Task, provFn func() (
 	})
 	if mutated {
 		log.Printf("[challenger] task %s %s", t.ID, summary)
-		if len(res.SupersededIDs) > 0 && agent.WorkingDocEnabled() && e.m != nil && e.m.pg != nil && taskIDInt > 0 {
-			if stale, serr := e.m.pg.ListWorkingDocNeedsReview(ctx, taskIDInt); serr == nil && len(stale) > 0 {
-				keys := make([]string, 0, len(stale))
-				for _, item := range stale {
-					keys = append(keys, fmt.Sprintf("%s(%s)", item.Key, item.Status))
-				}
-				t.NotifyDocReviewRequired(fmt.Sprintf("Challenger 淘汰节点 %v 影响工作文档条目：%s", res.SupersededIDs, strings.Join(keys, "、")))
-			}
-		}
 		e.touch(t.ID)
 		t.Notify()
 	}

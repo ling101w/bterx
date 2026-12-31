@@ -1826,22 +1826,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				}
 			}
 		}
-		// Match newly persisted facts against parked decisions (Working Document when enabled, else PLANNER_MEMO.md).
+		// Match newly persisted facts against parked branches in PLANNER_MEMO.md.
 		if r.Kind == "tool_result" && !r.IsError && (r.Tool == "record_fact" || r.Tool == "report_finding") && e.m != nil && strings.TrimSpace(e.m.dir) != "" {
 			taskDir := filepath.Join(e.m.dir, "tasks", t.ID)
-			factPayloadText := r.Summary + " " + r.Detail
-			var hits []agent.MemoParkedEntry
-			if agent.WorkingDocEnabled() && e.m.pg != nil {
-				if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
-					if parked, lerr := e.m.pg.ListWorkingDocParkedDecisions(ctx, tid); lerr == nil && len(parked) > 0 {
-						hits = agent.MatchWorkingDocParkedConditions(parked, factPayloadText)
-					}
-				}
-			}
-			if len(hits) == 0 {
-				hits = agent.MatchTaskParkedConditions(taskDir, factPayloadText)
-			}
-			if len(hits) > 0 {
+			if hits := agent.MatchTaskParkedConditions(taskDir, r.Summary+" "+r.Detail); len(hits) > 0 {
 				var notices []string
 				for _, h := range hits {
 					key := strings.ToLower(h.TargetID + "\x00" + h.Path)

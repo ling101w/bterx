@@ -1849,33 +1849,3 @@ CREATE TABLE IF NOT EXISTS asset_monitor_runs (
     finished_at    TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_asset_monitor_runs_monitor ON asset_monitor_runs(monitor_id, id DESC);
-
--- Working Document (ADR-008 / CHG-044): structured per-task cognitive state
--- layered cleanly atop the Exploration Graph. Business status and truth
--- validity are stored as strictly orthogonal columns; storage is unbounded
--- while Context rendering applies priority-tiered budgeting.
-CREATE TABLE IF NOT EXISTS task_working_docs (
-    task_id    BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    revision   BIGINT NOT NULL DEFAULT 0,
-    graph_seq  BIGINT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS working_doc_entries (
-    id           BIGSERIAL PRIMARY KEY,
-    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    entry_key    TEXT NOT NULL,
-    section      TEXT NOT NULL CHECK (section IN ('understanding','hypothesis','decision','open_question')),
-    status       TEXT NOT NULL,
-    validity     TEXT NOT NULL DEFAULT 'valid' CHECK (validity IN ('valid','needs_review','stale')),
-    summary      TEXT NOT NULL,
-    body         JSONB NOT NULL DEFAULT '{}'::jsonb,
-    ref_node_ids BIGINT[] NOT NULL DEFAULT '{}',
-    stale_reason TEXT NOT NULL DEFAULT '',
-    revision     BIGINT NOT NULL DEFAULT 1,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (task_id, entry_key)
-);
-CREATE INDEX IF NOT EXISTS idx_wdoc_entries_task_sec ON working_doc_entries(task_id, section, status, validity);
-CREATE INDEX IF NOT EXISTS idx_wdoc_entries_refs_gin ON working_doc_entries USING GIN (ref_node_ids);

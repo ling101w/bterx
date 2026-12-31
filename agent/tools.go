@@ -116,7 +116,6 @@ type ToolSet struct {
 	extendDeadline     func(addSeconds int, reason string) (DeadlineExtensionResult, error)
 	dreamerProposals   func() []DreamerProposal
 	findingCaseSummary func() *db.TaskFindingCaseSummary
-	workingDocStore    WorkingDocStore
 	verifier           *evidence.Verifier
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
@@ -213,9 +212,6 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
-
-// SetWorkingDocStore wires the structured Working Document PG store into the toolset.
-func (t *ToolSet) SetWorkingDocStore(s WorkingDocStore) { t.workingDocStore = s }
 
 // SetTaskDir wires <workDir>/tasks/<taskID> so peek_intent_evidence can inspect
 // host-persisted .tool-results/ and pi session logs safely inside the task dir.
@@ -3295,6 +3291,5 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.challengeFactTool(),
 		t.recordAssetNoteTool(),
 		t.extendTaskDeadlineTool(),
-		t.updateWorkingDocTool(),
 	}
 }

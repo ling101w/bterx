@@ -1,6 +1,7 @@
-# CHG-044：Working Document 独立模块 Phase 1（单工具 + 正交状态/有效性 + 三层容量分离 + 2×2 实验基建）
+# CHG-044：Working Document 独立模块 Phase 1（已实测否决并干净回退）
 
-- **日期**：2026-12-30
+- **日期**：2026-12-30（2026-12-31 经 `EXP-003`/`EXP-003b` 实测否决并全量回退至 `CHG-043` 基线）
+- **状态**：**已回退淘汰（代码、单测与 2 张 PG 表已完全移除，零残留）**
 - **分支**：`main`
 - **关联决策与实验**：[ADR-008](../decisions/ADR-008.md) · [EXP-003](../experiments/EXP-003-working-doc-2x2.md)
 - **原始需求**：在现有 Exploration Graph 之上引入独立、可单变量验证的 **Working Document** 认知层（Phase 1，暂不改前端、暂不联动 Dreamer/Challenger、暂不瘦身 `compactOverview`），落地 4 项评审拍板要求：① 单工具 `update_working_doc`；② 业务 `Status` 与数据 `Validity` 正交分离；③ `Storage / Working Set / Context` 三层容量分离（绝不因渲染预算迫使模型删改有效知识）；④ 防止 `Understanding` 退化为过程流水账，并补齐完整 2×2（A/B/C/D）失忆对照实验开关。

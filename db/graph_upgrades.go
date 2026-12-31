@@ -265,10 +265,6 @@ WHERE id=$3 AND exploration_id=$4`, nextState, string(jsonbClean(updatedPayload)
 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, s.expID, newFactID, RelSupersedes, oldID); err != nil {
 			return nil, err
 		}
-		staleReason := fmt.Sprintf("%s #%d 已被新事实 #%d 替代：%s", kind, oldID, newFactID, reason)
-		if _, err := markWorkingDocStaleByNodeTx(ctx, tx, s.expID, oldID, staleReason); err != nil {
-			return nil, err
-		}
 		superseded = append(superseded, oldID)
 	}
 	if err := tx.Commit(); err != nil {
@@ -349,10 +345,6 @@ SET state=$1, payload=$2, content_version=content_version+1, updated_seq=GREATES
 WHERE id=$3 AND exploration_id=$4 RETURNING `+nodeCols,
 		nextState, string(jsonbClean(updatedPayload)), nodeID, s.expID, seq))
 	if err != nil {
-		return nil, err
-	}
-	staleReason := fmt.Sprintf("%s #%d 已被 %s 淘汰：%s", kind, nodeID, by, reason)
-	if _, err := markWorkingDocStaleByNodeTx(ctx, tx, s.expID, nodeID, staleReason); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
