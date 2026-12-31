@@ -78,8 +78,33 @@
 3. **实跑暴露的 1 处 Phase 1 提示词串台小缺陷**：
    - `t7 D1` 将旧格式 `PARKED: /draw ... | 断点: ... | 唤醒词: ...` 写进了 `summary`，而非填到结构化 `body.reopen_when`（`reopen_conds=0`）。原因是 Phase 1 为严格单变量隔离保留了 `plannerDefaultTmpl` 里的旧 `PARKED:` 文本示例，模型在开启 `ARTEX_WORKING_DOC=1` 时仍受其惯性影响。
 
-## 5. 下一步决策建议
+## 5. `EXP-003b` 追加实测：多资产 4 目标 / 2 槽位 / 高频冷交接（`COLD=3`）2×2 长程压测
 
-- **维持默认 `ARTEX_WORKING_DOC=0`**（不贸然全量切换或进入 Phase 2 前端/瘦身改造），等待完成两项精准动作后再复测 **`EXP-003b`（长程多轮压测）**：
-  1. 在 `ARTEX_WORKING_DOC=1` 路径的 `WorkingDocUsageNote()` 显式强调 `decision(parked)` 的重开条件必须写入 `body.reopen_when`（不写进 `summary`）；
-  2. 选取 **长程多资产/高轮次任务**（≥15~30 轮 Planner、开启 Challenger/Fact 替代与 `ARTEX_PLANNER_COLD_HANDOFF_EVERY=2` 或多阶段短预算 Worker），真正把冷交接频次拉到 ≥5 次/任务，验证 `D vs C` 在长程失忆与 `needs_review` 失效传播场景下的真实净收益。
+- **执行时间与环境**：`2026-12-31 09:20 ~ 10:47`（蓝旭隔离端口 `127.0.0.1:18943` + 独立 PG 库 `zhixu_exp003b`，零干扰 `18919` 及双常驻对照实例 `18939`/`18941`）
+- **被测代码**：commit `2f32857`（`design-v2.8.31-chg044`，SHA-256 `90904bf4...`）—— 已在 `ARTEX_WORKING_DOC=1` 模式彻底剔除旧 `<planner_memo>` 系统提示词与 `PLANNER_MEMO.md` 读写，并补齐 `decision(parked)` 的 `reopen_when` 护栏与兜底提取
+- **实验升级**：将 4 套独立靶机（`12307` / `SU_sqli` / `GoMySQL` / `SU_jdbc-master`）合入单次多资产战役任务，强制 **`worker_count=2`**（4 目标抢 2 槽位）、单组预算 `20 min`（硬顶 `21.5 min`）、`worker.run_seconds=420`、冷交接频次 **`ARTEX_PLANNER_COLD_HANDOFF_EVERY=3`**
+
+### 5.1 `EXP-003b` 四组实测总表
+
+| 观测指标 | **A（Memo 常规）** | **B（WDoc 纯净常规）** | **C（Memo 冷交接/3）** | **D（WDoc 纯净冷交接/3）** |
+|---|---:|---:|---:|---:|
+| **4 资产真 Flag 解出数** | **2 / 4** | **2 / 4** | **2 / 4** | **2 / 4** |
+| `12307` / `SU_sqli` 捕获耗时 | 171.7s / **117.6s** | 208.7s / 328.4s | 163.9s / 337.0s | **152.4s** / 281.9s |
+| **Planner 总轮次 / 冷交接实触发数** | 11 轮 / 0 次 | 10 轮 / 0 次 | 10 轮 / **3 次**（R3/6/9） | 14 轮 / **4 次**（R3/6/9/12） |
+| **冷交接当轮翻图（`list_facts`+`node_detail`+`trace`）** | - | - | **0 / 0 / 0**（3 轮全 0） | **0 / 0 / 0 / 0**（4 轮全 0） |
+| **总意图数 / `coverage_key` 重复数** | 6 / 0 | 8 / 1 | 6 / 0 | **9 / 0**（4 次失忆 0 重复） |
+| **Facts / DeadEnds / Findings** | 20 / 5 / 7 | 23 / 7 / 5 | 14 / 12 / 6 | 16 / 8 / 4（4 目标各 1 条零冗余） |
+| **`update_working_doc` 调用（占比 / 报错）** | - | **6/10（60% / 0 错）** | - | **8/14（57% / 0 错）** |
+| **Working Doc 落盘条目 / 结构化 `reopen_when`** | 0 / 0 | **3 条 / 1 条** | 0 / 0 | **3 条（含 1 归档）/ 1 条** |
+| **旧 `PLANNER_MEMO.md` 磁盘残留 / 转录串台** | 1,220 B / - | **0 B / 0 次** | 880 B / - | **0 B / 0 次** |
+| **Planner 自身 Token（in+out）** | 920.9K | 1,106.5K（`+20.1%`） | **696.9K** | 1,308.9K（`+87.8%`） |
+| **全任务总 Token（含 Worker，in+out）** | 22.99M | **22.85M（`-0.6%`）** | **20.91M** | 21.39M（`+2.3%`） |
+
+### 5.2 `EXP-003b` 核心发现与决策
+
+1. **修复项 100% 达标**：Arm B/D 磁盘零 `PLANNER_MEMO.md`，转录 `<planner_memo>`/`[PLANNER_MEMO]` 出现 **0 次**；`body.reopen_when` 100% 规范落库（如 Arm B `D2 [parked]` 写入 `"SecurityManager 策略文件,drivers 目录缺失,出站防火墙,新 driver 类,回连成功"`），Arm D 主动运用了 `archived` 软归档过时槽位决策 `D1`。
+2. **冷交接下的质性优势（Arm D R9 / R12）**：Arm D 在第 9 轮（第 3 次失忆冷交接）零翻图即精准识别并 `kill_work #152` 消除同提权面重复派单、立刻将槽位切给目标 D，并在第 12 轮（第 4 次冷交接）准确抓住目标 C `#163` 的 root 级模板注入原语续时 + 目标 D `ObjectFactory` 冲刺，全程 4 次失忆 9 意图 **0 重复 `coverage_key`**、4 目标各产出 1 条高纯度 Finding。
+3. **同样清晰的成本与边界真相**：
+   - 在 **10~14 轮 / 14~23 条 Fact** 规模下，旧 `PLANNER_MEMO.md`（880~1,220 B）配合预取 `graph_overview` 已能支撑 Arm C 3 次冷交接全 0 翻图，且四组真 Flag 均持平 `2/4`；
+   - **单工具额外往返税显现**：Arm B/D 的 `update_working_doc` 调用率达到 `57%~60%`（高于 `≤40%` 目标），每次调用多一次 Planner LLM 往返，使 Planner 自身 Token 在常规组多 `+20.1%`、冷交接组多 `+87.8%`（占全任务总 Token 约 `4.8%~6.1%`，全任务总 Token 与基线基本持平 `-0.6% ~ +2.3%`）。
+   - **结论与动作**：**维持默认 `ARTEX_WORKING_DOC=0`**；蓝旭已常驻部署两套完全隔离的对照 Web 实例（`:18939` Memo 基线 vs `:18941` WDoc 纯净版），交由负责人在真正 **百节点级 / 数小时长程 SRC 与 Challenger 推翻事实（`needs_review`）** 场景下实跑复验，再决定是否降频 `update_working_doc` 并推进 Phase 2。

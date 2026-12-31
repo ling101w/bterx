@@ -52,7 +52,7 @@
 | 全仓孤岛与幽灵静态复查 | `已通过测试` | Schema `69/69` 张表 0 幽灵表；`5` 个披露子域 0 幽灵名；CVSS 3.1 / `cvss_evaluate` / `strong_signature` / `reports-retest` 代码层 0 残留（仅保留防复活单测与触发器升级旧常量） |
 | WebUI 类型检查与静态构建 | `已通过测试` | `cd web && npx tsc --noEmit` 0 错误；`npm run build:static` 34/34 静态页全绿通过（已移除漏洞详情页 CVSS 3.1 UI）并同步至 `server/webui/dist` |
 | 嵌入式单二进制与实机冒烟（`INV-012`/`INV-013`） | `已通过测试` | `go build -trimpath -tags embedui -ldflags='-s -w -X main.version=design-v2.8.30-chg043' ./cmd/artex`（macOS + Linux amd64）成功；临时 PG 实机启动验证 `/`、`/api/health` 均 HTTP `200` |
-| 远端实例升级与 Benchmark 实跑 | `双机已升级 v2.8.30-chg043；EXP-003 首轮 16 场已完成` | 蓝旭 `18919` 与 `jkt-236` `18787` 已热更 `design-v2.8.30-chg043`；蓝旭隔离实例 `18939`（`zhixu_exp003`）已完成 `CHG-044` Working Document 2×2 首轮 16 场实跑（详见 [EXP-003](../experiments/EXP-003-working-doc-2x2.md)），发现：① 工具零错、语义高质量且 Planner Token 仅 `+1.3%`；② 18 分钟单目标短程下 `COLD=5` 仅各触发 1 次冷交接，短程与旧 `PLANNER_MEMO.md` 难分伯仲；③ `t7 D1` 受旧模板惯性把唤醒词写进 `summary` 而非 `body.reopen_when` |
+| 远端实例升级与 Benchmark 实跑 | `双机已升级 v2.8.30-chg043；蓝旭 EXP-003 + EXP-003b 共 20 场已完成并常驻双对照实例` | 蓝旭 `18919` 与 `jkt-236` `18787` 运行 `design-v2.8.30-chg043`；蓝旭已完成 `CHG-044` 两轮 2×2 实跑（[EXP-003 & EXP-003b](../experiments/EXP-003-working-doc-2x2.md)）：WDoc 纯净版（去旧 `PLANNER_MEMO.md` + `reopen_when` 护栏）零报错、零旧模板串台、4 次冷交接 0 重复，但 10~14 轮内 `update_working_doc` 调用率 `57%~60%` 带来 Planner 额外往返税且与旧 Memo 持平 `2/4`，暂维持默认 `ARTEX_WORKING_DOC=0`；蓝旭已部署常驻隔离双对照服务 `zhixu-ab-memo.service`（`:18939`）与 `zhixu-ab-wdoc.service`（`:18941`）供百节点长程实测 |
 | `design-v2.8` 真实 SRC 目标长跑与评测 | `尚未验证` | 待真实目标长跑实测与对照实验后补充至 `design/experiments/` |
 
 ## 2. 明确暂不引入项（项目负责人拍板）
